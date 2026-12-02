@@ -26,7 +26,7 @@ assert.ok(parseFloat(input.parentElement.style.width) > initialWidth); assert.eq
 press(input, 'Enter'); await tick();
 assert.equal((await plugin.store.load()).nodes[0].title, '实际发布包节点');
 const card = view.contentEl.querySelector('.obsb-core-node.task');
-assert.equal(card.style.height, '24px'); assert.equal(card.querySelector('small'), null); assert.equal(card.dataset.importance, 'medium');
+assert.equal(card.style.height, '22px'); assert.equal(card.querySelector('small'), null); assert.equal(card.dataset.importance, 'medium');
 const importance = view.contentEl.querySelector('[data-field=importance]'); importance.value = 'high'; importance.dispatchEvent(new dom.window.Event('change')); await tick();
 assert.equal(card.dataset.importance, 'high'); assert.match(card.title, /重要程度：高/);
 card.querySelector('[data-map-complete]').click(); await tick(); assert.equal((await plugin.store.load()).nodes[0].status, 'done');

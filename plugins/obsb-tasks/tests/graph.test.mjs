@@ -58,14 +58,37 @@ test('wide fork layout packs complete branches without overlaps', () => {
   }
 });
 
-test('compact map uses title-sized single-line nodes and 28px sibling pitch', () => {
+test('compact map uses title-sized single-line nodes and 24px sibling pitch', () => {
   const short = titleSize('下一步', true), long = titleSize('很长的任务名称'.repeat(30), true);
-  assert.equal(short.height, 24); assert.ok(short.width < 80);
-  assert.equal(long.height, 24); assert.equal(long.width, 420);
+  assert.equal(short.height, 22); assert.ok(short.width < 80);
+  assert.equal(long.height, 22); assert.equal(long.width, 420);
   const area = node('项目', 'area'), tasks = Array.from({ length: 100 }, (_, i) => node(`任务${i}`, 'task', area.id));
   const nodes = [area, ...tasks], g = layoutGraph(new Tree(nodes), new Set(nodes.map(n => n.id)), new Set(), undefined, 'right');
-  assert.ok(g.bounds.height <= 2800);
-  for (let i = 1; i < tasks.length; i++) assert.equal(g.nodes.get(tasks[i].id).box.y - g.nodes.get(tasks[i - 1].id).box.y, 28);
+  assert.ok(g.bounds.height <= 2400);
+  for (let i = 1; i < tasks.length; i++) assert.equal(g.nodes.get(tasks[i].id).box.y - g.nodes.get(tasks[i - 1].id).box.y, 24);
+});
+
+test('centered curves meet both row centers and complete subtrees have distinct gaps', () => {
+  const project = node('项目', 'area'), a = node('技能', 'area', project.id), b = node('界面', 'area', project.id);
+  const aTasks = Array.from({ length: 12 }, (_, i) => node(`技能任务 ${i}`, 'task', a.id));
+  const bTasks = Array.from({ length: 6 }, (_, i) => node(`界面任务 ${i}`, 'task', b.id));
+  const other = node('个人', 'area'), otherTask = node('记录', 'task', other.id);
+  const nodes = [project, a, ...aTasks, b, ...bTasks, other, otherTask], tree = new Tree(nodes);
+  for (const direction of ['mindmap', 'right']) {
+    const g = layoutGraph(tree, new Set(nodes.map(n => n.id)), new Set(), undefined, direction);
+    for (const child of g.order.filter(n => n.parent)) {
+      const parent = child.parent, curve = g.curves.get(child.id)[0];
+      const values = curve.d.match(/-?\d+(?:\.\d+)?/g).map(Number);
+      assert.equal(values[1], parent.box.y + parent.box.height / 2);
+      assert.equal(values[7], child.box.y + child.box.height / 2);
+      assert.equal(values[6], child.direct === 'left' ? child.box.x + child.box.width : child.box.x);
+      assert.ok(Math.abs(values[6] - values[0]) >= 52);
+      assert.ok(curve.width <= 1.6); assert.doesNotMatch(curve.d, /L/);
+    }
+    const bottomA = Math.max(...aTasks.map(n => { const box = g.nodes.get(n.id).box; return box.y + box.height; }));
+    const topB = Math.min(...bTasks.map(n => g.nodes.get(n.id).box.y));
+    assert.ok(topB - bottomA >= 16);
+  }
 });
 test('right pan continues outside viewport and context suppression/cleanup work', () => {
   const { element, camera, calls, v } = viewport();

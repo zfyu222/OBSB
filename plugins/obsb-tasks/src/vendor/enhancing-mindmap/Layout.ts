@@ -1,6 +1,7 @@
 // @ts-nocheck — pinned upstream implementation; task adapter is strictly checked.
 // Extracted from zfyu222/obsidian-enhancing-mindmap, 0.2.6-beta.41 (7c39cf6).
 // Copyright (c) 2021 Mark. MIT; see LICENSE.md in this directory.
+// Task adaptations include centered row connections and separate subtree spacing.
 import type { LayoutNode as Node, LayoutHost as MindMap } from './types'
 
 const randomColor = () => '#6580b8';
@@ -20,7 +21,9 @@ export default class Layout {
     rights:Node[]=[];
     colors:string[]=[];
     lineWidth=2;
-    constructor(node:Node,direct?:string,colors?:string[],spacing?:{levelDis:number,nodeDis:number,firstLevelDis:number,firstNodeDis:number}){
+    centered = false;
+    groupDis = 0;
+    constructor(node:Node,direct?:string,colors?:string[],spacing?:{levelDis:number,nodeDis:number,firstLevelDis:number,firstNodeDis:number,centered?:boolean,groupDis?:number,lineWidth?:number}){
        this.root = node||null;
        this.mind = node?.mindmap||null;
        this.direct = direct||'mindmap';
@@ -167,8 +170,11 @@ export default class Layout {
             const gap = level === 0 ? this.firstNodeDis : this.nodeDis;
             const { disHeight, height } = this._getNodesHeight(nodes), h = height / nodes.length;
             const x = Math.trunc(pos.x + box.width + dis);
-            let y = Math.trunc(pos.y + (level < 2 ? box.height / 2 : box.height) - disHeight / 2 - (level === 0 ? 0 : h / 2) - (level === 1 ? this.lineWidth / 2 : 0));
-            for (const child of nodes) { child.setPosition(x, y); y += Math.trunc(child.getBox().height + gap); }
+            let y = this.centered ? Math.round(pos.y + box.height / 2 - disHeight / 2) : Math.trunc(pos.y + (level < 2 ? box.height / 2 : box.height) - disHeight / 2 - (level === 0 ? 0 : h / 2) - (level === 1 ? this.lineWidth / 2 : 0));
+            for (let i = 0; i < nodes.length; i++) {
+                const child = nodes[i]; child.setPosition(x, y);
+                y += child.getBox().height + this.siblingGap(child, nodes[i + 1], gap);
+            }
             for (let i = nodes.length - 1; i >= 0; i--) if (nodes[i].isExpand) pending.push({ nodes: nodes[i].children, parent: nodes[i] });
         }
     }
@@ -183,10 +189,18 @@ export default class Layout {
             const gap = level === 0 ? this.firstNodeDis : this.nodeDis;
             const { disHeight, height } = this._getNodesHeight(nodes), h = height / nodes.length;
             const x = Math.trunc(pos.x - dis);
-            let y = Math.trunc(pos.y + (level < 2 ? box.height / 2 : box.height) - disHeight / 2 - (level === 0 ? 0 : h / 2) - (level === 1 ? this.lineWidth / 2 : 0));
-            for (const child of nodes) { child.setPosition(Math.trunc(x - child.getBox().width), Math.trunc(y)); y += child.getBox().height + gap; }
+            let y = this.centered ? Math.round(pos.y + box.height / 2 - disHeight / 2) : Math.trunc(pos.y + (level < 2 ? box.height / 2 : box.height) - disHeight / 2 - (level === 0 ? 0 : h / 2) - (level === 1 ? this.lineWidth / 2 : 0));
+            for (let i = 0; i < nodes.length; i++) {
+                const child = nodes[i]; child.setPosition(Math.trunc(x - child.getBox().width), Math.trunc(y));
+                y += child.getBox().height + this.siblingGap(child, nodes[i + 1], gap);
+            }
             for (let i = nodes.length - 1; i >= 0; i--) if (nodes[i].isExpand) pending.push({ nodes: nodes[i].children, parent: nodes[i] });
         }
+    }
+
+    siblingGap(node: Node, next: Node | undefined, gap: number): number {
+        const branch = node.isExpand && node.children.length || next?.isExpand && next.children.length;
+        return next && branch ? Math.max(gap, this.groupDis) : gap;
     }
 
     _getNodesHeight(nodes:Node[]){
@@ -209,7 +223,7 @@ export default class Layout {
             h += height;
             h1 += height;
             if (index != nodes.length - 1) {
-                h += dis;
+                h += this.siblingGap(item, nodes[index + 1], dis);
             }
         });
         return {
@@ -386,7 +400,7 @@ export default class Layout {
 			var children = node.getChildren();
 			var pos = node.getPosition();
 			var box = node.getBox();
-			box.height = box.height + lineWidth;
+			if (!me.centered) box.height = box.height + lineWidth;
 
 			var level = node.getLevel();
 			children.length && children.forEach(function (child) {
@@ -396,7 +410,7 @@ export default class Layout {
 					...child.getBox()
 				};
 
-				childBox.height = childBox.height + lineWidth;
+				if (!me.centered) childBox.height = childBox.height + lineWidth;
 
 				let _stroke =  node.stroke?node.stroke:(child.stroke?child.stroke:randomColor());
 
@@ -466,6 +480,11 @@ export default class Layout {
 				}
 
 
+                if (me.centered) {
+                    const offset = node === root && !node.task ? 0 : 12;
+                    from = { x: direct === 'right' ? pos.x + box.width + offset : pos.x - offset, y: pos.y + box.height / 2 };
+                    to = { x: direct === 'right' ? childPos.x : childPos.x + childBox.width, y: childPos.y + childBox.height / 2 };
+                }
 				if (lineWidth % 2 == 1) {
 
 					var x1 = parseInt(from.x+'') - 0.5;
@@ -484,7 +503,7 @@ export default class Layout {
 				if (level == rootLevel) {
 					var line1 = me.svgDom.path().stroke({
 						color: _stroke,
-						width: lineWidth + 1,
+						width: lineWidth + (me.centered ? 0.4 : 1),
 						linecap: 'round',
 						linejoin: 'round'
 					}).fill('none');

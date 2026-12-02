@@ -15,7 +15,7 @@ export function bounds(nodes: LayoutNode[]): Box {
 }
 export function titleSize(title: string, task = false, measure?: (text: string) => number, maxWidth = 420): { width: number; height: number } {
   const textWidth = measure ? measure(title) : [...title].reduce((w, c) => w + (/[^\x00-\xff]/.test(c) ? 13 : 7), 0);
-  return { width: Math.min(maxWidth, Math.max(44, textWidth + (task ? 32 : 14))), height: 24 };
+  return { width: Math.min(maxWidth, Math.max(44, textWidth + (task ? 32 : 18))), height: 22 };
 }
 export function layoutGraph(tree: Tree, include: Set<string>, collapsed: Set<string>, focus?: string,
   direction: 'mindmap' | 'right' = 'mindmap', measure?: (text: string) => number, editing?: { id: string; title: string; maxWidth: number }): GraphGeometry {
@@ -70,6 +70,7 @@ export function layoutGraph(tree: Tree, include: Set<string>, collapsed: Set<str
     for (let i = children.length - 1; i >= 0; i--) pending.push({ task: children[i], parent: node });
   }
   // Fork's actual balanced layout and cubic connection implementation, behind a DOM-free host.
-  new Layout(root, direction, colors, { levelDis: 24, nodeDis: 4, firstLevelDis: 40, firstNodeDis: 10 });
+  new Layout(root, direction, colors, { levelDis: 64, nodeDis: 2, firstLevelDis: 80, firstNodeDis: 24,
+    centered: true, groupDis: 16, lineWidth: 1.2 });
   return { root, nodes, curves, bounds: bounds(order), order };
 }

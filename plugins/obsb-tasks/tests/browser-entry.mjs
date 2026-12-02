@@ -11,6 +11,22 @@ const nodes = [node('project', 'AAA 项目', 'area'), node('registration', '完�
   node('requirements', '确认注册需求', 'task', 'registration', { status: 'done', completed: date }), node('frontend', '完成前端开发', 'task', 'registration'),
   node('backend', '完成后端开发', 'task', 'registration', { importance: 'high' }), node('game', '游戏技能系统', 'area'), node('cooldown', '实现技能冷却', 'task', 'game', { importance: 'low' }),
   node('sync', '修复技能同步', 'task', 'game', { importance: 'high' }), node('personal', '个人生活', 'area'), node('exercise', '制定运动计划', 'task', 'personal', { importance: 'low' }), node('env', '更新开发环境', 'task')];
+if (new URLSearchParams(location.search).get('demo') === 'dense') {
+  nodes.length = 0;
+  nodes.push(node('work', '工作', 'area'), node('project', '游戏项目', 'area', 'work'), node('skills', '技能系统', 'area', 'project'));
+  const groups = [
+    ['workflow', 'AI 工作流', ['接入需求评审', '生成接口测试', '检查异常分支', '补齐任务清单', '整理回归结果']],
+    ['timeline', 'Timeline', ['新增时间轴预览', '支持事件触发', '保存曲线数据', '补齐动画轨道', '处理资源引用', '检查跳转条件', '修复播放状态', '录制演示视频']],
+    ['blackboard', '黑板', ['新增调试面板', '整理属性读写', '验证共享数据', '处理初始化顺序']],
+    ['heroes', '英雄技能', ['确认技能需求', '实现护盾吸收', '处理投掷效果', '补齐连招条件', '验证打断逻辑', '调整冷却时间']],
+    ['tools', '开发工具', ['增加节点搜索', '检查资源路径', '完善错误提示', '清理测试数据']]
+  ];
+  for (const [id, title, tasks] of groups) {
+    nodes.push(node(id, title, 'area', 'skills'));
+    tasks.forEach((title, i) => nodes.push(node(`${id}-${i}`, title, 'task', id, i < tasks.length - 2
+      ? { status: 'done', completed: date } : { importance: i === tasks.length - 1 ? 'high' : 'medium' })));
+  }
+}
 window.preview = await openPlugin(module.exports.default, nodes);
 // Optional visible fixture replay keeps the real bundle's drag overlay on screen
 // for CSS inspection. It never releases a drop or changes any persisted node.

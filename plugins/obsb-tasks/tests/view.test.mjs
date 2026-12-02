@@ -345,7 +345,7 @@ test('compact title-only map keeps priority, status and tooltip synchronized thr
     find(view.contentEl, '○ 任务1').click(); await tick();
     const id = view.board.nodes.find(n => n.title === '任务1').id;
     const card = () => view.contentEl.querySelector(`.obsb-core-node[data-node-id="${id}"]`);
-    assert.equal(card().style.height, '24px'); assert.equal(card().querySelector('small'), null);
+    assert.equal(card().style.height, '22px'); assert.equal(card().querySelector('small'), null);
     assert.equal(card().dataset.importance, 'medium');
     inputValue(field(view, 'importance'), 'high'); await tick();
     assert.equal(card().dataset.importance, 'high'); assert.match(card().title, /重要程度：高/);
@@ -360,7 +360,7 @@ test('compact title-only map keeps priority, status and tooltip synchronized thr
     inputValue(field(view, 'kind'), 'task'); await tick();
     assert.equal(card().dataset.importance, 'high'); assert.equal(card().querySelector('small'), null);
     inputValue(field(view, 'status'), 'cancelled'); await tick();
-    assert.equal(card().dataset.status, 'cancelled'); assert.equal(card().style.height, '24px');
+    assert.equal(card().dataset.status, 'cancelled'); assert.equal(card().style.height, '22px');
   } finally { await view.onClose(); view.contentEl.remove(); }
 });
 
@@ -459,7 +459,7 @@ test('branch dots toggle descendants without changing selection or persisted tas
     assert.equal(dot().textContent, ''); assert.equal(dot().getAttribute('aria-expanded'), 'true');
     assert.equal(dot().getAttribute('aria-label'), '收起 1 个子节点');
     assert.match(dot().parentElement.style.getPropertyValue('--branch-color'), /^#/);
-    assert.equal(dot().parentElement.style.getPropertyValue('--fold-y'), 'calc(50% + 1px)');
+    assert.equal(dot().parentElement.style.getPropertyValue('--fold-y'), '50%');
     assert.equal(key(dot(), 'Enter').defaultPrevented, false, 'dot keeps native button activation instead of creating a task');
     assert.equal(key(dot(), ' ').defaultPrevented, false);
     await tick(); assert.equal(view.board.nodes.length, before.nodes.length);
