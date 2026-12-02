@@ -1,5 +1,7 @@
 # GitHub 单仓库发布与迁移
 
+2026-12-02 [0.3.13 Release](https://github.com/zfyu222/obsb-tasks/releases/tag/0.3.13) 已发布。主库源码提交 `0f45d5c`，发行镜像提交 `1085b90`。[CI](https://github.com/zfyu222/obsb-tasks/actions/runs/46800261867) 通过 87 项测试、类型检查、构建和实际包检查，三个安装附件下载 SHA-256 与本地一致。任务导图扩大横向展开、收紧同组任务、增加子树间距，连线和小圆点对齐行中部，领域采用灰色层级字重，完成按钮显示小复选框。布局核心任务适配修改已保留 MIT 来源说明。实际包浏览器验证混合状态密集示例、点击完成和折叠并截图，Obsidian／Android 实机待验收。BRAT 更新后重新加载并重开面板生效。
+
 2026-11-23 [0.3.12 Release](https://github.com/zfyu222/obsb-tasks/releases/tag/0.3.12) 已发布，主库源码提交 `04bd6f4`，发行镜像提交 `9c8c8e9`。[CI](https://github.com/zfyu222/obsb-tasks/actions/runs/45103604078) 通过 86 项测试、类型检查、构建和实际包检查；下载三个安装附件 SHA-256 与本地构建一致。按用户反馈撤回 0.3.11 的节点展示文字拖黑复制和文字选区快捷键拦截，恢复名称按钮、名称拖动和双击改名；改名输入框保留原生文字选择与编辑。保留画布框选、多选和“上周／本周／今天”日期快捷筛选。新增回归覆盖名称拖动及双击、编辑器选区和原生编辑按键，实际包也验证双击进入编辑及文字选区；未在 Obsidian／Android 实机验收。BRAT 更新 `zfyu222/obsb-tasks` 后重新加载插件并重开任务面板，无需迁移；未安装正式客户端或修改 vault。
 
 2026-11-23 [0.3.11 Release](https://github.com/zfyu222/obsb-tasks/releases/tag/0.3.11) 已发布，功能源码提交 `811ef8a`，版本提交 `23cf3e0`，发行镜像提交 `219109e`。[CI](https://github.com/zfyu222/obsb-tasks/actions/runs/45103061975) 通过 86 项测试、类型检查、构建及实际包检查；下载 `main.js`、`manifest.json`、`styles.css` 的 SHA-256 均与本地构建一致。完成日期筛选用于当前／归档／休眠，新增“上周、本周、今天”，周按本地周一至周日的自然周计算；节点文字可拖选并复制，双击文字选词，节点边缘保留拖动和双击改名。实际包浏览器夹具已用鼠标拖选并核验 Ctrl+C 剪贴板，另通过纽约时区边界测试；Obsidian／Android 实机体验待验收。BRAT 更新 `zfyu222/obsb-tasks` 后重新加载插件并重开任务面板，无需迁移；未安装正式客户端或修改 vault。用户明确后续任务插件的“提交并推送”以 BRAT 可更新为交付终点，发行路由已记录。
