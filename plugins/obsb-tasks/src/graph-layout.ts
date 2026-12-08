@@ -2,7 +2,12 @@ import Layout from './vendor/enhancing-mindmap/Layout';
 import { Box, LayoutHost, LayoutNode } from './vendor/enhancing-mindmap/types';
 import { TaskNode, Tree } from './model';
 
-export interface Curve { owner: string; d: string; color: string; width: number; }
+export interface Curve {
+  d: string;
+  color: string;
+  width: number;
+  bounds: { left: number; top: number; right: number; bottom: number };
+}
 export interface GraphNode extends LayoutNode { parent?: GraphNode; children: GraphNode[]; task?: TaskNode; box: Box; level: number; }
 export interface GraphGeometry { root: GraphNode; nodes: Map<string, GraphNode>; curves: Map<string, Curve[]>; bounds: Box; order: GraphNode[]; }
 export const GRAPH_ROOT = '__task_root__';
@@ -23,9 +28,28 @@ export function layoutGraph(tree: Tree, include: Set<string>, collapsed: Set<str
   const recorder = {
     clear() { curves.clear(); }, group() { return this; },
     path() {
-      const curve: Curve = { owner, d: '', color: '', width: 2 };
-      const shape = { stroke(style: { color: string; width: number }) { curve.color = style.color; curve.width = style.width; return shape; },
-        fill(_value: string) { return shape; }, plot(d: string) { curve.d = d; const list = curves.get(curve.owner) ?? []; list.push(curve); curves.set(curve.owner, list); return shape; } };
+      const childId = owner;
+      let color = '', width = 2;
+      const shape = {
+        stroke(style: { color: string; width: number }) { ({ color, width } = style); return shape; },
+        fill(_value: string) { return shape; },
+        plot(d: string) {
+          // The layout emits one cubic Bézier per edge. Its endpoints and
+          // control points bound the entire curve before applying the stroke.
+          const [x1, y1, cx1, cy1, cx2, cy2, x2, y2] = d.match(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi)!.map(Number);
+          const radius = width / 2;
+          const bounds = {
+            left: Math.min(x1, cx1, cx2, x2) - radius,
+            top: Math.min(y1, cy1, cy2, y2) - radius,
+            right: Math.max(x1, cx1, cx2, x2) + radius,
+            bottom: Math.max(y1, cy1, cy2, y2) + radius
+          };
+          const list = curves.get(childId) ?? [];
+          list.push({ d, color, width, bounds });
+          curves.set(childId, list);
+          return shape;
+        }
+      };
       return shape;
     },
     // The fork draws decorative baselines below labels through line(). Keep

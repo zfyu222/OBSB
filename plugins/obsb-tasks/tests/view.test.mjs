@@ -146,6 +146,7 @@ test('50k rows and map nodes create bounded DOM; root tasks need no area', async
   const start = performance.now(); const { view } = await setup(50000);
   const initialMs = performance.now() - start;
   assert.ok(view.contentEl.querySelectorAll('.obsb-task-card').length < 100);
+  assert.ok(view.contentEl.querySelectorAll('.obsb-map-paths path').length < 100);
   find(view.contentEl, '切换列表').click(); await tick();
   assert.ok(view.contentEl.querySelectorAll('.obsb-task-row').length < 50);
   assert.match(view.contentEl.textContent, /任务1/);

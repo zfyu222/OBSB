@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import { newNode, emptyBoard, Tree, upsert, moveTasks, deleteTasks, layoutGraph, titleSize, GRAPH_ROOT, GraphViewport, zoomCamera, TaskHistory } from '../.test-build/view.mjs';
+import { newNode, emptyBoard, Tree, upsert, moveTasks, deleteTasks, layoutGraph, titleSize, GRAPH_ROOT, GraphCanvas, GraphViewport, zoomCamera, TaskHistory } from '../.test-build/view.mjs';
 const dom = new JSDOM('<!doctype html><body></body>', { pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window), cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window) });
 const node = (title, kind = 'task', parent = null) => ({ ...newNode(kind, parent), title });
@@ -88,6 +88,51 @@ test('centered curves meet both row centers and complete subtrees have distinct 
     const bottomA = Math.max(...aTasks.map(n => { const box = g.nodes.get(n.id).box; return box.y + box.height; }));
     const topB = Math.min(...bTasks.map(n => g.nodes.get(n.id).box.y));
     assert.ok(topB - bottomA >= 16);
+  }
+});
+test('canvas renders curves crossing the viewport when either or both endpoint nodes are unmounted', () => {
+  const area = node('项目', 'area');
+  const tasks = Array.from({ length: 121 }, (_, i) => node(`任务 ${i}`, 'task', area.id));
+  const nodes = [area, ...tasks], tree = new Tree(nodes), ids = new Set(nodes.map(n => n.id));
+  const geometry = layoutGraph(tree, ids, new Set(), undefined, 'right');
+  const parent = geometry.nodes.get(area.id), child = geometry.nodes.get(tasks[0].id);
+  const branch = geometry.curves.get(child.id)[0];
+  const camera = { x: 0, y: 0, scale: 1, initialized: true };
+  const container = document.createElement('div'); document.body.append(container);
+  const canvas = new GraphCanvas(container, geometry, camera, {
+    render: (card, n) => { card.dataset.nodeId = n.id; }, selected: () => new Set(),
+    select() {}, move() {}, scaleChanged() {}, edit() {}
+  });
+  Object.defineProperties(canvas.viewport, { clientWidth: { value: 800 }, clientHeight: { value: 500 } });
+  const hasCard = n => !!container.querySelector(`[data-node-id="${n.id}"]`);
+  const hasBranch = () => [...container.querySelectorAll('svg.obsb-map-paths path')]
+    .some(path => path.getAttribute('d').split(/ (?=M)/).includes(branch.d));
+  try {
+    camera.y = 250 - parent.box.y; canvas.paint();
+    assert.equal(hasCard(parent), true);
+    assert.equal(hasCard(child), false);
+    assert.equal(hasBranch(), true, 'a visible parent keeps its connection to an offscreen child');
+
+    camera.y = 250 - child.box.y; canvas.paint();
+    assert.equal(hasCard(parent), false);
+    assert.equal(hasCard(child), true);
+    assert.equal(hasBranch(), true, 'a visible child keeps its connection to an offscreen parent');
+
+    camera.scale = 1.5;
+    camera.y = 250 - (parent.box.y + child.box.y) / 2 * camera.scale; canvas.paint();
+    assert.equal(hasCard(parent), false);
+    assert.equal(hasCard(child), false);
+    assert.equal(hasBranch(), true, 'the curve stays visible between two offscreen nodes at a different zoom');
+
+    camera.x = 2000; canvas.paint();
+    assert.equal(hasBranch(), false, 'a curve entirely outside the viewport is culled');
+
+    camera.x = 0;
+    camera.y = 250 - parent.box.y * camera.scale;
+    canvas.setGeometry(layoutGraph(tree, ids, new Set([area.id]), undefined, 'right'));
+    assert.equal(hasBranch(), false, 'collapsing the branch removes its connections');
+  } finally {
+    canvas.destroy(); container.remove();
   }
 });
 test('right pan continues outside viewport and context suppression/cleanup work', () => {

@@ -93,8 +93,10 @@ export class GraphCanvas {
     if (this.disposed) return;
     const c = this.camera, transform = `translate(${c.x}px, ${c.y}px) scale(${c.scale})`;
     this.layer.style.transform = transform; this.paths.setAttribute('transform', `translate(${c.x} ${c.y}) scale(${c.scale})`);
-    const top = -c.y / c.scale - 180, bottom = top + (this.viewport.clientHeight || 500) / c.scale + 360;
-    const left = -c.x / c.scale - 300, right = left + (this.viewport.clientWidth || 800) / c.scale + 600;
+    const viewTop = -c.y / c.scale, viewBottom = viewTop + (this.viewport.clientHeight || 500) / c.scale;
+    const viewLeft = -c.x / c.scale, viewRight = viewLeft + (this.viewport.clientWidth || 800) / c.scale;
+    const top = viewTop - 180, bottom = viewBottom + 180;
+    const left = viewLeft - 300, right = viewRight + 300;
     let low = 0, high = this.sorted.length;
     while (low < high) { const middle = (low + high) >>> 1; if (this.sorted[middle].box.y < top) low = middle + 1; else high = middle; }
     const visible = new Set<string>();
@@ -111,11 +113,25 @@ export class GraphCanvas {
       card.classList.toggle('is-selected', this.actions.selected().has(n.id) || !this.actions.selected().size && n === this.geometry.root);
     }
     for (const [id, card] of this.mounted) if (!visible.has(id) && (!this.geometry.nodes.has(id) || !card.contains(document.activeElement))) { card.remove(); this.mounted.delete(id); }
-    this.paths.replaceChildren();
-    for (const id of visible) for (const curve of this.geometry.curves.get(id) ?? []) {
-      const path = document.createElementNS(NS, 'path'); path.setAttribute('d', curve.d); path.setAttribute('stroke', curve.color);
-      path.setAttribute('stroke-width', String(curve.width)); path.setAttribute('fill', 'none'); path.setAttribute('stroke-linecap', 'round'); this.paths.append(path);
+    // A large fan of edges may cross the viewport even if most nodes are offscreen.
+    const strokes = new Map<string, { color: string; width: number; commands: string[] }>();
+    for (const curves of this.geometry.curves.values()) for (const curve of curves) {
+      const b = curve.bounds;
+      if (b.bottom < viewTop || b.top > viewBottom || b.right < viewLeft || b.left > viewRight) continue;
+      const key = `${curve.color}/${curve.width}`;
+      let stroke = strokes.get(key);
+      if (!stroke) {
+        stroke = { color: curve.color, width: curve.width, commands: [] };
+        strokes.set(key, stroke);
+      }
+      stroke.commands.push(curve.d);
     }
+    this.paths.replaceChildren(...Array.from(strokes.values(), stroke => {
+      const path = document.createElementNS(NS, 'path');
+      path.setAttribute('d', stroke.commands.join(' ')); path.setAttribute('stroke', stroke.color);
+      path.setAttribute('stroke-width', String(stroke.width)); path.setAttribute('fill', 'none'); path.setAttribute('stroke-linecap', 'round');
+      return path;
+    }));
     this.actions.scaleChanged(c.scale);
   }
   destroy(): void {
