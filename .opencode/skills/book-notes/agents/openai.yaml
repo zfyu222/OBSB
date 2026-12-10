@@ -1,0 +1,3 @@
+interface:
+  display_name: "读书笔记"
+  short_description: "按原书章节整理有层次的 Obsidian 读书导图，保留原理与例子"

@@ -1,11 +1,34 @@
 ---
 name: mindmap-reading
-description: Read and interpret Enhancing Mindmap Markdown notes, including pages, hierarchy, independent summary trees, shared member IDs, virtual grafted subtrees, directed relation lines, folding metadata, and escaped content. Use when answering, summarizing, or editing a mind map note, or when retrieved Markdown contains mm:page, mm:node, mm:summaries, mm:grafts, or mm:relations markers. This is a note-reading skill, not plugin development or deployment.
+description: Read, create, and edit Enhancing Mindmap Markdown notes. Use for mind map writing, reading, and summaries, or when a note contains the mindmap-plugin YAML property, mm:page, mm:node, mm:summaries, mm:grafts, mm:relations, mm:style, or data-mm-text-preset markers. Covers single-page trees and structured edits that preserve links and stable IDs.
 ---
 
-# 读取和理解思维导图
+# 读取和写入思维导图
 
-适用于 OpenCode 读取以 Markdown 保存的思维导图笔记。读取原始 Markdown，在理解层级及概括关联后，再从回答中省略内部标记；不要先删除所有 HTML 注释或反斜杠。仅有截图时，不猜测不可见的 ID、概括成员或折叠后代。
+适用于以 Markdown 保存的 Enhancing Mindmap 笔记。通过 YAML 属性 `mindmap-plugin` 或正文的 `mm:*` 结构标记识别导图。读取原始 Markdown，在理解层级及概括关联后，再从回答中省略内部标记；不要先删除所有 HTML 注释或反斜杠。仅有截图时，不猜测不可见的 ID、概括成员或折叠后代。
+
+## 新建和修改
+
+1. 按 [note-editing](../note-editing/SKILL.md) 查找相关笔记并选择保存位置。用户要求将新内容记成导图时，直接创建 UTF-8 `.md`。普通单页使用 `mindmap-plugin: basic`、一个根标题、下级标题和缩进列表。
+
+   ```md
+   ---
+   mindmap-plugin: basic
+   ---
+
+   # 战斗原型
+
+   ## 玩法验证
+   - 攻击手感
+     - 命中反馈
+
+   ## 技术风险
+   - 多人同步
+   ```
+
+2. 更新已有导图时，先定位页签和节点。改正文时保留 YAML 属性、链接和稳定 ID。新增普通分支沿用相邻分支的标题或列表形式。移动子树时保留其全部后代、续行和附件引用，检查受影响的概括、关系线和嫁接。
+3. 涉及页签、概括、关系线或嫁接的新增、删除或重排时，使用 [结构写入示例](references/structured-writing.md)。单页普通分支只需要上例的 Markdown 结构。
+4. 保存后重新读取 Markdown，核对根节点、目标页签、缩进和变更范围。修改结构引用时检查 ID 唯一性、引用端点和页作用域。有 Obsidian 访问条件时，在导图视图重开验证并检查涉及的关系；只检查了文件时，按文件检查报告结果。
 
 ## 主树与节点含义
 
@@ -31,7 +54,7 @@ description: Read and interpret Enhancing Mindmap Markdown notes, including page
 | 标记 | 含义与读取方式 |
 | --- | --- |
 | `<!-- mm:node {"id":"n-a"} -->` | 原节点的稳定身份，建立 ID 到原节点的映射；ID 不是正文知识 |
-| `<!-- mm:summaries:start {"version":1} -->` 与 `<!-- mm:summaries:end -->` | 文件末尾概括子树区的边界；区内标题和列表不挂入原主树，不能仅凭“概括子树区”标题划分 |
+| `<!-- mm:summaries:start {"version":1} -->` 与 `<!-- mm:summaries:end -->` | 当前页末尾概括子树区的边界；区内标题和列表不挂入原主树，不能仅凭“概括子树区”标题划分 |
 | `<!-- mm:summary {"id":"s-1","members":["n-a","n-b"],"expanded":true} -->` | 所在标题是概括根，后续列表是它自己的子树；`members` 引用原节点 ID，概括对象是这些原节点及各自完整后代 |
 | `<!-- mm:item {"id":"s-child","expanded":false} -->` | 概括子树节点的身份和显示状态，不是正文内容 |
 | 结构行末尾的 `^id`、元数据中的 `expanded` | 插件折叠/身份信息；不把它当作正文、不因此跳过后代，现有块引用仍有引用意义 |
@@ -54,6 +77,14 @@ description: Read and interpret Enhancing Mindmap Markdown notes, including page
 - 来源的文字、样式和子树修改会同步到所有引用处，虚拟节点上的编辑也作用于来源。用户要求修改虚拟分支内容时修改来源正文；要求解除嫁接时仅删除相应 `links` 项，不删除来源子树。删除来源或目标前检查并处理受影响的引用。
 - beta.34–38 的每处虚拟分支可保存独立的 `folds` 数组；每项的 `node` 是来源节点 ID，`path` 是外层引用内部经过的嵌套嫁接 ID，`expanded` 是该显示位置的展开状态。beta.39 起不再持久化此数组，但同一视图中的折叠仍与来源及其他副本独立。旧字段不代表正文或后代内容不同；普通正文编辑保留未知元数据，不自行批量清理历史标记，插件下次正常保存会去掉已识别的折叠字段。
 - 缺失来源、重复 ID、未知版本或循环引用时保留原元数据，说明无法确定或展开关联，不按同名节点猜配，不递归展开循环。理解引用后在日常回答中省略内部注释。
+
+## 文字样式与预设
+
+- 节点行尾的 `<!-- mm:style {"name":"循环"} -->` 是节点样式预设引用，`overrides` 保存这个节点的单独设置。节点样式按属性合并，单独设置优先于节点预设，再回退到默认节点样式。选中文字明确设置的颜色或字号通常优先于继承的节点值。部分重叠的行内格式和主题对特定元素的直接设值，按实际嵌套和 CSS 层叠判断。
+- 文字预设作用于编辑时选中的文字，包含字号、颜色、粗体、斜体、下划线或删除线。每项独立应用，未指定的属性沿用原格式。`*文字*` 和 `_文字_` 表示斜体，颜色按各自的样式设置计算。只选中节点时使用节点样式预设。
+- beta.61 起，保存或应用文字预设时写入 `<span data-mm-text-preset="变量">文字</span>`。引用替换选区内由该预设接管的修饰符，其余格式保留。读取时保留标签中的正文和链接，普通回答省略标签。显示按当前设备的预设定义解析，编辑定义会更新引用处，改名后的旧引用由别名解析。定义缺失时读取可见正文，保留引用并按已知证据说明格式。
+- 普通正文编辑保留已有的成对标签和预设名。beta.60 已展开的修饰符按原有 Markdown 和行内样式读取。用户要求换成命名引用时，按指定选区和预设重新应用，保留其他行内格式。
+- beta.62 起，右键菜单和右侧面板提供复制样式和粘贴样式。编辑节点时可在文字选区之间传递行内格式和文字预设引用。节点模式可把一个节点的预设与局部样式粘贴到多个节点，并一次撤销。两种样式在本次插件会话内独立保存，正文和节点关系按原格式保留。
 
 ## 显示标记与转义
 
