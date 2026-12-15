@@ -16,7 +16,10 @@ const hash = token => createHash('sha256').update(token).digest('hex');
 const derive = promisify(scrypt);
 const passwordKey = (password, salt) => derive(password, salt, 32, { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 ** 2 });
 const secret = () => randomBytes(32).toString('base64url');
+export const validNewPassword = value => typeof value === 'string' && value.length <= 256 &&
+  [...value].length >= 8 && /[A-Za-z]/.test(value) && /[0-9]/.test(value) && !/[\r\n]/.test(value);
 export const validName = name => typeof name === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(name);
+export const validRole = role => ['user', 'developer', 'admin'].includes(role);
 export const validId = id => typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id);
 
 export function paths(root, id) {
@@ -35,12 +38,19 @@ export function openStore(directory) {
   const db = new DatabaseSync(join(control, 'accounts.sqlite'));
   db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;' +
     'CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,salt TEXT NOT NULL,key BLOB NOT NULL,developer INTEGER NOT NULL);' +
+    'CREATE TABLE IF NOT EXISTS pending_sync(owner TEXT PRIMARY KEY REFERENCES users(id));' +
+    'CREATE TABLE IF NOT EXISTS administrators(owner TEXT PRIMARY KEY REFERENCES users(id));' +
+    "CREATE TABLE IF NOT EXISTS account_holds(owner TEXT PRIMARY KEY REFERENCES users(id),state TEXT NOT NULL CHECK(state IN ('disabled','deleted')),changed INTEGER NOT NULL);" +
     'CREATE TABLE IF NOT EXISTS preferences(owner TEXT PRIMARY KEY REFERENCES users(id),revision INTEGER NOT NULL,prefs TEXT NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS sync_origins(owner TEXT PRIMARY KEY REFERENCES users(id),source TEXT NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS usage_totals(owner TEXT REFERENCES users(id),agent TEXT,model TEXT,metric TEXT,total INTEGER NOT NULL,PRIMARY KEY(owner,agent,model,metric));' +
     'CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id),label TEXT NOT NULL,digest TEXT UNIQUE NOT NULL,expires INTEGER NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,device TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,state TEXT NOT NULL);');
-  const lookup = db.prepare('SELECT users.id,users.name,users.developer,devices.id AS device FROM devices JOIN users ON users.id=devices.owner WHERE digest=? AND expires>?');
+  // Keep existing account data. Admin membership takes precedence over the legacy developer flag.
+  const lookup = db.prepare('SELECT u.id,u.name,(u.developer OR a.owner IS NOT NULL) AS developer,d.id AS device ' +
+    'FROM devices d JOIN users u ON u.id=d.owner LEFT JOIN administrators a ON a.owner=u.id WHERE d.digest=? AND d.expires>? AND NOT EXISTS(SELECT 1 FROM account_holds WHERE owner=u.id)');
+  const hold = db.prepare('SELECT state FROM account_holds WHERE owner=?');
+  const status = id => hold.get(id)?.state ?? 'active';
   const dummySalt = secret();
   return {
     root,
@@ -50,20 +60,90 @@ export function openStore(directory) {
       if (!row) throw new Error('账号不存在');
       return row.id;
     },
+    status,
+    isAdmin: id => status(id) === 'active' && !!db.prepare('SELECT 1 FROM administrators WHERE owner=?').get(id),
+    setAdmin(name, enabled) {
+      const id = this.owner(name);
+      db.prepare(enabled ? 'INSERT OR IGNORE INTO administrators VALUES(?)' : 'DELETE FROM administrators WHERE owner=?').run(id);
+    },
+    accounts() {
+      return db.prepare("SELECT u.id,u.name,CASE WHEN a.owner IS NOT NULL THEN 'admin' WHEN u.developer THEN 'developer' ELSE 'user' END role," +
+        "count(d.id) devices,coalesce(h.state,'active') status,h.changed FROM users u LEFT JOIN administrators a ON a.owner=u.id " +
+        'LEFT JOIN account_holds h ON h.owner=u.id ' +
+        'LEFT JOIN devices d ON d.owner=u.id AND d.expires>? GROUP BY u.id ORDER BY u.name').all(Date.now());
+    },
+    changeStatus(name, id, action, authorize) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const current = status(id);
+        const next = {
+          active: { disable: 'disabled', delete: 'deleted' },
+          disabled: { enable: 'active', delete: 'deleted' },
+          deleted: { restore: 'disabled', purge: 'purged' }
+        }[current];
+        if (!Object.hasOwn(next, action) || this.owner(name) !== id) throw Error('账号状态已变化');
+        authorize(id);
+        const state = next[action];
+        // Revocation also drops the device-bound chats. Recovery never reactivates old tokens.
+        db.prepare('DELETE FROM devices WHERE owner=?').run(id);
+        if (state === 'purged') {
+          // Only the OBSB identity and application state. Vaults and backups are keyed by
+          // immutable UUID and must never be assigned to a replacement with the same name.
+          for (const table of ['pending_sync', 'administrators', 'preferences', 'sync_origins', 'usage_totals', 'account_holds']) {
+            db.prepare('DELETE FROM ' + table + ' WHERE owner=?').run(id);
+          }
+          db.prepare('DELETE FROM users WHERE id=?').run(id);
+        } else if (state === 'active') {
+          db.prepare('DELETE FROM account_holds WHERE owner=?').run(id);
+        } else {
+          db.prepare('INSERT OR REPLACE INTO account_holds VALUES(?,?,?)').run(id, state, Date.now());
+        }
+        db.exec('COMMIT');
+        return state;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    setRole(name, role, authorize) {
+      if (!validRole(role)) throw new Error('无效角色');
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const id = this.owner(name);
+        authorize(id);
+        db.prepare('UPDATE users SET developer=? WHERE id=?').run(Number(role === 'developer'), id);
+        this.setAdmin(name, role === 'admin');
+        db.exec('COMMIT');
+        return id;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
     setDeveloper(name, enabled) {
       if (!validName(name) || !db.prepare('UPDATE users SET developer=? WHERE name=?').run(Number(enabled), name).changes) {
         throw new Error('账号不存在');
       }
     },
-    async add(name, developer = false) {
+    pendingSync: id => !!db.prepare('SELECT 1 FROM pending_sync WHERE owner=?').get(id),
+    syncReady: id => db.prepare('DELETE FROM pending_sync WHERE owner=?').run(id),
+    async add(name, role = 'user', authorize = () => {}, pendingSync = false) {
       if (!validName(name)) throw new Error('账号名仅允许小写字母、数字、短横线和下划线，长度 1 至 32');
-      const id = randomUUID(), salt = secret(), password = secret();
+      if (!validRole(role)) throw new Error('无效角色');
+      const id = randomUUID(), salt = secret();
+      let password;
+      do { password = secret(); } while (!validNewPassword(password));
       const key = await passwordKey(password, salt);
       db.exec('BEGIN IMMEDIATE');
       try {
+        authorize(); // Check again after scrypt, under the write lock.
         if (db.prepare('SELECT id FROM users WHERE name=?').get(name)) throw new Error('账号已存在');
         const { vault, skills, home } = paths(root, id);
-        for (const parent of ['users', 'vaults']) mkdirSync(join(root, parent), { recursive: true, mode: 0o700 });
+        for (const parent of ['users', 'vaults']) {
+          const dir = join(root, parent);
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          if (!fs.lstatSync(dir).isDirectory() || realpathSync(dir) !== dir) throw Error('账号目录异常');
+        }
         // Never bind a pre-existing directory to a newly created account.
         mkdirSync(join(root, 'users', id), { mode: 0o700 });
         mkdirSync(vault, { mode: 0o700 });
@@ -73,21 +153,58 @@ export function openStore(directory) {
         for (const dir of [skills, home, ...['Raw', 'InBox', 'Assets', 'Drived'].map(d => join(vault, d))]) {
           mkdirSync(dir, { recursive: true, mode: 0o700 });
         }
-        db.prepare('INSERT INTO users VALUES(?,?,?,?,?)').run(id, name, salt, key, Number(developer));
+        db.prepare('INSERT INTO users VALUES(?,?,?,?,?)').run(id, name, salt, key, Number(role === 'developer'));
+        if (role === 'admin') db.prepare('INSERT INTO administrators VALUES(?)').run(id);
+        if (pendingSync) db.prepare('INSERT INTO pending_sync VALUES(?)').run(id);
         db.exec('COMMIT');
-        return { id, name, developer, password };
+        return { id, name, developer: role !== 'user', password };
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    async verify(name, password) {
+      const user = db.prepare('SELECT * FROM users WHERE name=?').get(name);
+      const key = await passwordKey(password, user?.salt ?? dummySalt);
+      if (!user || !timingSafeEqual(key, user.key) || status(user.id) !== 'active' ||
+          !db.prepare('SELECT 1 FROM users WHERE id=? AND salt=?').get(user.id, user.salt)) return null;
+      return user.id;
+    },
+    async changePassword(owner, current, next, authorize) {
+      const user = db.prepare('SELECT salt,key FROM users WHERE id=?').get(owner);
+      if (!user || !timingSafeEqual(await passwordKey(current, user.salt), user.key)) return false;
+      const salt = secret();
+      const key = await passwordKey(next, salt);
+      // A logout, role change or concurrent password change can occur during scrypt.
+      authorize();
+      return db.prepare('UPDATE users SET salt=?,key=? WHERE id=? AND salt=?')
+        .run(salt, key, owner, user.salt).changes === 1;
+    },
+    async resetPassword(id, next, authorize) {
+      const previous = db.prepare('SELECT salt FROM users WHERE id=?').get(id);
+      if (!previous) return false;
+      const salt = secret();
+      const key = await passwordKey(next, salt);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        authorize();
+        // A concurrent reset must not overwrite a more recent password.
+        const changed = db.prepare('UPDATE users SET salt=?,key=? WHERE id=? AND salt=?')
+          .run(salt, key, id, previous.salt).changes === 1;
+        if (changed) db.prepare('DELETE FROM devices WHERE owner=?').run(id);
+        db.exec('COMMIT');
+        return changed;
       } catch (error) {
         db.exec('ROLLBACK');
         throw error;
       }
     },
     async login(name, password, label) {
-      const user = db.prepare('SELECT * FROM users WHERE name=?').get(name);
-      const key = await passwordKey(password, user?.salt ?? dummySalt);
-      if (!user || !timingSafeEqual(key, user.key)) return null;
+      const id = await this.verify(name, password);
+      if (!id) return null;
       const token = secret(), device = randomUUID(), expires = Date.now() + 30 * 86400000;
       db.prepare('DELETE FROM devices WHERE expires<=?').run(Date.now());
-      db.prepare('INSERT INTO devices VALUES(?,?,?,?,?)').run(device, user.id, label, hash(token), expires);
+      db.prepare('INSERT INTO devices VALUES(?,?,?,?,?)').run(device, id, label, hash(token), expires);
       return { token, device, expires };
     },
     auth: token => lookup.get(hash(token), Date.now()),

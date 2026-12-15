@@ -6,6 +6,7 @@ RUN docker --version
 WORKDIR /opt/obsb
 COPY core/ core/
 COPY server/ server/
+RUN if [ -d server/releases ]; then chmod -R a+rX server/releases; fi
 COPY tools/ tools/
 COPY tests/ tests/
 COPY docs/ docs/

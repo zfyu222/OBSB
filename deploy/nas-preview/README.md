@@ -1,8 +1,33 @@
 # OBSB 在 NAS 上的独立测试环境
 
-适用 x86_64 Linux 和本机 Docker。开发机在工程根目录执行 `npm --prefix plugins/obsb-chat ci` 和 `node deploy/nas-preview/build.mjs`，把 `artifacts/obsb-nas-preview/` 目录整体带到 NAS 上的独立测试目录。每次构建有独立编号。重复安装同一包保留其数据卷，改用新包会得到新的测试环境。无需在 NAS 上安装 Node 或各 CLI。
+适用 x86_64 Linux 和本机 Docker。开发机在工程根目录执行 `npm --prefix plugins/obsb-chat ci` 和 `node deploy/nas-preview/build.mjs`，把 `artifacts/obsb-nas-preview/` 目录整体带到 NAS 上的独立测试目录。每次构建有独立编号。重复安装同一包保留其数据卷，改用新包会得到新的测试环境。无需在 NAS 上安装 Node 或各 CLI。 启动前先在 NAS 独立安装公共 CLI 运行环境。运行镜像为 `nas-cli:1`，安装目录示例为 `/volume2/nas-cli`，见工程内 `deploy/nas-cli/README.md`。这套环境在同一台机器只安装一次。
 
 管理容器能访问本机 Docker 套接字，权限相当于宿主机管理员。仅使用自己构建且已核对来源的包，管理员保管目录，避免其他人替换镜像或脚本。SHA256SUMS 用于校验传输。Agent 容器没有 Docker 套接字。详见 [Docker 安全说明](https://docs.docker.com/engine/security/)。
+
+## 完整部署包
+
+构建机预先准备下文指定摘要的 CouchDB、同版 LiveSync CLI 和公共 CLI 镜像。先运行 `npm --prefix plugins/obsb-chat ci` 和 `docker build -t nas-cli:1 deploy/nas-cli`，再执行 `node deploy/nas-preview/build.mjs artifacts/obsb-full --full`。目标目录必须不存在。构建时需要访问 GitHub 校验三个独立插件。只在构建成功后复制完整输出目录。包用于新建独立环境，不包含账号、已有笔记、订阅登录或证书。请私下保管，不要上传至公共发行页。
+
+在新 NAS 的独立目录执行以下命令。已有公共 CLI 环境时跳过公共镜像导入、安装和登录。同步镜像包含全局标签 `obsidiansb/livesync-cli:1.0.30`，已有相应服务时先确认镜像一致，避免替换其他服务的镜像。
+
+```sh
+sha256sum -c SHA256SUMS
+sudo docker load -i nas-cli/images.tar.gz
+sudo sh nas-cli/nas-cli install
+sudo sh nas-cli/nas-cli login
+sudo docker load -i sync-images.tar.gz
+sudo sh preview.sh install
+sudo sh preview.sh test
+sudo sh preview.sh add pilot
+sudo sh preview.sh admin pilot on
+sudo sh sync.sh --database
+sudo sh preview.sh start
+sudo sh sync.sh pilot
+sudo sh preview.sh health
+sudo sh preview.sh releases
+```
+
+首次安装会在空卷写入构建阶段核验的五个包，重复安装保留 NAS 现有清单。核对 `packages.json` 后按下文配置 HTTPS。用户通过 `/install` 下载空白库，另附的 `obsb-chat.zip` 只含管家三个文件。导入镜像与初始化插件清单可以断网完成。真实订阅登录、模型请求和后续 GitHub 更新需要联网。
 
 ## 断网验收
 
@@ -23,22 +48,28 @@ sudo sh preview.sh health
 sudo sh preview.sh stop
 ```
 
-当前 NAS 管理镜像通过 `OBSB_AGENT_TOOLS=codebuddy` 仅启用 CodeBuddy。日常服务、登录、状态检查和验收均遵循此设置。桌面本地 CLI 独立配置。要调整服务器工具，在管理镜像的 Dockerfile 中修改逗号分隔的 CLI 名称并重新构建管理镜像。切换管理镜像时保留原数据卷。
+当前 NAS 通过 `OBSB_AGENT_TOOLS=codebuddy` 启用 CodeBuddy。打开聊天或刷新时，服务在 NAS CLI 镜像里检查已启用工具的版本和公共登录状态。未安装的工具不会出现，未登录的工具不可选。桌面独立探测本机安装。添加其他共享工具前需为其适配独立授权目录及状态检查。
 
 `offline` 使用模拟 CodeBuddy 检查读写和续接。独立的 `test` 回归套件覆盖三个适配器，不使用订阅。start-offline 启动真实服务，所有模型不可用。只监听宿主机回环地址 14160，health 检查接口拒绝匿名请求。stop 只停止本包服务，保留账号、CLI 状态和镜像。
+
+## 管理账号
+
+首个账号由 NAS 管理员通过 `sh preview.sh add alice` 创建，密码只显示一次。执行 `sh preview.sh admin alice on` 开通网页管理权限，用 `off` 撤回。管理员用浏览器访问同一 HTTPS 入口的 `/admin` 并单独登录，可在建号时指定角色、查看用量和公共工具状态、修改其他账号的角色。管理员同时具备开发者资格。按下方步骤准备独立同步服务后，网页建号会自动启动每人独立的 LiveSync。
+
+管理后台的「删除账号」会先移入回收站。停用时服务停止该账号的同步进程，保留 NAS 知识库和同步数据。详见[设备、停用和回收站](../../server/README.md#设备停用和回收站)。有停用或回收站账号时，旧版管理服务无法识别停用状态，不要直接回退管理服务。
 
 ## 订阅验收
 
 先在 NAS 出站策略中限制测试容器对宿主机管理端口和内网的访问。脚本创建独立 Docker bridge 并关闭容器间直连，这项设置不能代替内网隔离。请用交互式 SSH 终端登录。不要把密码、验证码或 CLI 登录文件发到聊天中。
 
 ```sh
-sudo sh preview.sh login pilot codebuddy
-sudo sh preview.sh status pilot codebuddy
+sudo /volume2/nas-cli/nas-cli login
+sudo /volume2/nas-cli/nas-cli status
 sudo sh preview.sh verify pilot codebuddy
 sudo sh preview.sh start
 ```
 
-CodeBuddy 按提示选择所属站点并完成登录，必要时用 /login，结束后用 /exit。只使用本人或获授权的账号。每个 OBSB 账号分别登录，登录状态只保存在管理卷内。status 离线检查本机登录状态，实际可用性以 verify 为准。服务已启动时跳过 start，在管家中刷新即可。
+在受信终端完成一次 CodeBuddy 国内站授权。已有登录可跳过 login。授权保存在独立的 `nas-cli-codebuddy-auth` 卷内。所有获准使用该服务的账号共用这份登录和额度，各自保留会话和工作目录。status 仅检查登录状态，实际可用性以 verify 为准。服务已启动时跳过 start，在管家中刷新即可。
 
 verify 会消耗对应的订阅额度。它临时创建一份随机编号笔记，用两轮对话核对检索、原生会话续接和编辑，完成后清理临时工作目录。它不挂载原有笔记库，CLI 自己可能保留测试对话。验收期间请不要同时对同一账号发起其他请求。
 
@@ -60,7 +91,7 @@ sudo docker run -d --name "$project-relay" --network host --read-only \
   --entrypoint node "$project:manager" /https-relay.mjs
 ```
 
-转发容器只挂载该脚本。它在 TCP 连接阶段拒绝外机来源，只接受指定 Host 和已列出的 OBSB 方法及路径。服务端负责设备鉴权。登录在管家的「账号与设备」内完成，根路径没有网页。用另一台电脑验证 HTTPS 的 `GET /v1/me` 匿名返回 401，根路径返回 404，直连 14096 无法得到 HTTP 响应。测试结束或更换后端前应先运行 `sudo docker stop "$project-relay"`，`preview.sh stop` 只停止管理容器。
+转发容器只挂载该脚本。它在 TCP 连接阶段拒绝外机来源，只接受指定 Host 和已列出的 OBSB 方法及路径。设备在管家的「账号与设备」登录，管理员在 `/admin` 登录，两个入口的令牌互不通用。根路径没有网页。用另一台电脑验证 HTTPS 的 `GET /v1/me` 匿名返回 401，根路径返回 404，直连 14096 无法得到 HTTP 响应。测试结束或更换后端前应先运行 `sudo docker stop "$project-relay"`，`preview.sh stop` 只停止管理容器。
 
 ## NAS 安装包与更新
 
@@ -83,7 +114,7 @@ sudo sh preview.sh releases
 
 NAS 只从指定仓库获取发行附件，核验附件摘要、版本和文件名。失败时保留上次完整清单，停止切换。检查结果、推荐清单与内容寻址包位于管理卷的 `server/releases`。已安装版本不会自动降级。更新时只核验新增包，已缓存包下载时再复核摘要。当前版本未实现自动清理历史包。
 
-使用相同版本的 HTTPS 转发脚本。`GET /install`、`/install/OBSB.zip` 和 `/install/obsb-chat.zip` 是公开的初装入口，只包含管家发行文件和可选的启用列表。需要允许公开分发这些程序文件后再开放此入口。`GET /v1/releases` 和 `/v1/releases/<SHA-256>` 仅供已授权设备使用。普通客户端只连接受信 NAS。若替换已有容器，先核对已部署的脚本和镜像版本，勿启动其他项目编号的管理容器指向旧数据。
+使用相同版本的 HTTPS 转发脚本。`GET /install`、`/install/OBSB.zip` 和 `/install/obsb-chat.zip` 是公开的初装入口，管家包只含三个发行文件。空白库另含启用列表，配套 HTTPS 入口会附加仅含公开地址的 `server.json`。转发容器只使用已核对的 RELAY_HOST，忽略外部传入的预填地址。需要允许公开分发这些程序文件后再开放此入口。`GET /v1/releases` 和 `/v1/releases/<SHA-256>` 仅供已授权设备使用。普通客户端只连接受信 NAS。若替换已有容器，先核对已部署的脚本和镜像版本，勿启动其他项目编号的管理容器指向旧数据。
 
 ## 整理、恢复与回退
 
@@ -106,7 +137,7 @@ sh preview.sh restore-backup alice before-switch recovered
 
 ## 托管 LiveSync 测试库
 
-仅用于独立空库。前置条件为已启动本版预览服务、已建测试账号、NAS 有 Python 3、curl 和下列两个本机镜像。预览包未打包它们，`sync.sh` 不联网拉取。CouchDB 镜像摘要固定在脚本中，CLI 由 LiveSync 1.0.30 源码和工程的 `deploy/livesync/Dockerfile` 构建。运行目录由管理员独占，不能放在 Git、笔记目录或共享同步目录内。
+仅用于独立空库。以下步骤供基础包使用，完整包按上文执行即可。前置条件为已启动本版预览服务、已建测试账号、NAS 有 Python 3、curl 和下列两个本机镜像。基础包需另行准备镜像，`sync.sh` 不联网拉取。CouchDB 镜像摘要固定在脚本中，CLI 由 LiveSync 1.0.30 源码和工程的 `deploy/livesync/Dockerfile` 构建。运行目录由管理员独占，不能放在 Git、笔记目录或共享同步目录内。
 
 ```sh
 sudo docker image inspect couchdb:3.5.2.1@sha256:199ff89f9a930df6032a216570ae0169fcc36c449bb02b40fafeb6efecdb606f obsidiansb/livesync-cli:1.0.30 >/dev/null
@@ -116,7 +147,7 @@ sudo sh preview.sh start
 sudo sh sync.sh pilot
 ```
 
-第一步创建本包专用的 Docker 内部网络、CouchDB 和 `sync-state`，不发布数据库端口。管理容器重启时读取私网地址。如果数据库地址发生变化，重新启动管理容器。最后一条命令按用户名绑定已有的 OBSB 账号。增加另一位用户只需对其空库运行最后一条命令。每位用户有独立数据库、[数据库成员](https://docs.couchdb.org/en/stable/api/database/security.html)、加密口令、CLI 和索引。配置文件在管理卷的 `server/livesync/`，仅挂载到对应的同步容器。任务容器和客户端均不接收数据库管理员凭据。未完成的初始化遇到同名库会停止，请人工核对后再处理，不能删除原库重试。
+第一步创建本包专用的 Docker 内部网络、CouchDB 和 `sync-state`，不发布数据库端口。管理容器重启时读取私网地址。如果数据库地址发生变化，重新启动管理容器。最后一条命令按用户名绑定已有的 OBSB 账号。后续从管理面板建号时无需重复运行脚本。管理服务启动时通过标准输入将管理员密码写入管理容器独享的 tmpfs 文件，仅该容器的服务用户可读。管理服务按固定项目名、镜像与独立网络启动对应账号的工作进程。面板开通的索引在管理卷的 `users/<账号 ID>/runtime/sync`，原脚本创建的索引仍留在 `sync-state` 内。每位用户有独立数据库、[数据库成员](https://docs.couchdb.org/en/stable/api/database/security.html)、加密口令、CLI 和索引。配置文件在管理卷的 `server/livesync/`，仅挂载到对应的同步容器。任务容器和客户端均不接收数据库管理员凭据。中断后若存在本账号创建的待完成记录且数据库仍为空，可在管理面板重试。没有匹配记录的同名库会停止，请人工核对，不要删除原库。
 
 管家通过 `GET /v1/livesync` 取得当前设备专用同步凭据和本人的库口令。同步经 `/v1/couch/` 访问受限接口，不能使用管理 API。每次请求检查设备归属和有效期。退出或撤权同时中断长轮询，其他设备不受影响。仅接入配套客户端的原生请求模式。更换已部署的服务时也要同步更新 HTTPS 转发脚本。
 

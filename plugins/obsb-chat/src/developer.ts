@@ -45,6 +45,34 @@ function desktop(): Host {
   return { fs, path, base, git };
 }
 
+// Only install into a fresh checkout. Never let npm ci replace an existing
+// developer's node_modules or run lifecycle scripts from the cloned project.
+async function prepareMetadata(host: Host, root: string, fresh: boolean) {
+  const { fs, path } = host;
+  const dir = path.join(root, 'plugins', 'obsb-chat');
+  const script = path.join(dir, 'scripts', 'metadata.mjs');
+  if (!fs.existsSync(script)) return;
+  const load = window.require!;
+  const { execFile } = load('node:child_process') as typeof import('node:child_process');
+  const { env, platform } = load('node:process') as typeof import('node:process');
+  const node = (env.PATH ?? '').split(path.delimiter).map(p => p.replace(/^"|"$/g, '')).filter(p => path.isAbsolute(p))
+    .map(p => path.join(p, platform === 'win32' ? 'node.exe' : 'node'))
+    .find(p => fs.statSync(p, { throwIfNoEntry: false })?.isFile());
+  if (!node) throw Error('未找到 Node.js，请安装 Node.js 和 npm 后重试');
+  const run = (args: string[]) => new Promise<void>((resolve, reject) => {
+    execFile(node, args, { cwd: dir, windowsHide: true, shell: false, timeout: 120000 },
+      e => e ? reject(Error('公共库依赖未就绪，请在工作副本 plugins/obsb-chat 下检查 npm 依赖后重新初始化')) : resolve());
+  });
+  if (fresh) {
+    if (fs.realpathSync(dir) !== dir || fs.realpathSync(script) !== script ||
+        fs.lstatSync(path.join(dir, 'node_modules'), { throwIfNoEntry: false })) throw Error('公共库依赖目录异常');
+    const npm = platform === 'win32' ? path.join(path.dirname(node), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+      : fs.realpathSync(path.join(path.dirname(node), 'npm'));
+    await run([npm, 'ci', '--include=dev', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline']);
+  }
+  await run(['--input-type=module', '--eval', "import { parse } from 'yaml'; parse('check: true')"]);
+}
+
 export class DeveloperMode {
   private running = false;
   private stopped = false;
@@ -161,11 +189,17 @@ export class DeveloperMode {
         await run('restore', '--source=HEAD', '--staged', '--worktree', '--', '.');
         await this.authorize(binding);
         if (fs.existsSync(dest)) throw Error('开发目录已存在，请检查后重试');
+        await prepareMetadata(host, root, true);
+        await this.authorize(binding);
         fs.renameSync(root, dest);
         temporary = undefined;
       }
       const core = this.source(host, dest);
       if (action === 'initialize') {
+        if (!fresh) {
+          await prepareMetadata(host, dest, false);
+          await this.authorize(binding);
+        }
         this.app.saveLocalStorage(storage, { ...mode, ready: true });
         selectSource(core);
         return { root: dest, branch, head, files: [] as string[] };

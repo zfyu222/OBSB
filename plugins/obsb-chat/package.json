@@ -1,14 +1,12 @@
 {
   "name": "obsb-chat",
-  "version": "0.3.0-beta.9",
+  "version": "0.3.0-beta.13",
   "private": true,
   "description": "Obsidian native chat for OBSB server and desktop agents",
   "scripts": {
     "build": "node scripts/build.mjs",
     "check": "tsc --noEmit",
-    "test": "node scripts/test.mjs",
-    "smoke": "node scripts/live-smoke.mjs",
-    "smoke:features": "node scripts/live-features.mjs"
+    "test": "node scripts/test.mjs"
   },
   "devDependencies": {
     "@types/node": "22.20.8",

@@ -44,12 +44,65 @@ export OBSB_AGENT_IMAGE=obsb-agent:fixture
 
 - 拿到每条建号命令返回的用户 ID 和一次性显示的随机密码，妥善保存。密码可重复登录。设备每次登录得到独立令牌，有效期 30 天。控制库保存加盐 scrypt 密码派生值和令牌摘要。密码、令牌不要写入笔记或命令历史。
 - 服务默认地址为 `http://127.0.0.1:4160`，端口可用 `OBSB_PORT` 修改。只运行一个服务实例。不要向公网或局域网直接暴露该端口。接入真实设备前需要 HTTPS 和访问控制。
-- 在同一数据根目录执行 `node server/main.mjs developer bob on` 或 `off` 切换角色。新状态可从本人信息接口读取。目前只有角色标记，Git 开发者初始化和写权限核验待接入。
+- 在同一数据根目录执行 `node server/main.mjs developer bob on` 或 `off` 切换角色。新状态可从本人信息接口读取。开发者模式仅在桌面提供，管家在克隆、提交和推送前检查权限。
 - 模拟 CLI 固定读取 `vaults/<用户ID>/Raw/示例.md`，请在测试库放入这篇笔记。发送“编辑”时它会给正文追加 ` edited` 并写入自己的 `skills/test.md`。发送“等待”用于测试中断。其他消息返回样例正文。测试账号、测试库与正式数据务必分开。
 
 ## 从 Obsidian 测试
 
 在临时 Vault 中安装配套开发版插件，点击 AI 管家顶部的「账号与设备」。电脑同机测试可用 `http://127.0.0.1:4160`，输入建号时返回的账号与密码。手机和其他设备须通过可信 HTTPS 反向代理访问，转发请求时保留 Authorization 并允许长请求。应用服务请继续监听本机，勿直接暴露 Docker 或服务控制目录。服务端和插件请使用同一预览包，旧预览包缺少停止接口。
+
+## 账号管理
+
+在独立 NAS 部署目录执行 `sh preview.sh admin alice on`，为已存在的 alice 账号授予管理员权限。用 `off` 撤销。直接运行服务时使用同一数据根目录执行 `node server/main.mjs admin alice on`。默认没有管理员。网站单独校验管理员密码，设备令牌没有后台权限。
+
+用浏览器打开 NAS 的 HTTPS 地址加 `/admin`。创建账号时选择角色，默认为普通用户。修改已有角色时，展开其他账号，选择角色，点击「保存角色」并确认。自己的角色只能由另一位管理员在网页上修改。失去管理员角色后，该账号的后台会话立即失效，设备授权和笔记同步保持不变。
+
+| 角色 | 权限 |
+| --- | --- |
+| 普通用户 | 使用本人的知识库、设备、同步和 AI 服务 |
+| 开发者 | 包含普通用户权限，可启用桌面开发者模式，GitHub 写权限单独核验 |
+| 管理员 | 包含开发者权限，可登录后台、创建账号、管理其他人的角色和密码、开通同步和查看用量 |
+
+角色不会改变知识库的归属。后台不展示他人的笔记、密码或对话。管理员能够重置其他账号的密码并以该账号登录，请仅将管理员角色授予信任的人。
+
+新账号密码由服务端随机生成，只在建号响应中返回一次，请当场安全保存并清除。账号列表不返回笔记、对话、设备令牌、同步口令或既有密码。用量累计值只包含 CLI 实际上报的字段，未上报的项目不能按零计算。
+
+### 设备、停用和回收站
+
+在后台按账号名或角色筛选，展开后可查看设备名称、授权到期日和用量。设备丢失时点「撤销设备」，只中断该设备的同步和任务。后台会话单独管理。有效设备数表示授权仍有效，不代表当前在线。
+
+| 操作 | 效果 |
+| --- | --- |
+| 停用账号 | 阻止登录、退出后台、撤销全部设备及其聊天会话，中止正在执行的服务器任务，停止专属同步进程。已写入的内容和设备上的笔记保留。 |
+| 启用账号 | 按当前角色恢复登录，已配置的托管同步会重新启动。原设备需重新登录，旧令牌始终失效。 |
+| 删除账号 | 输入目标账号名确认。账号移入回收站，效果包含停用。账号名仍保留，不自动清空。 |
+| 恢复账号 | 从回收站恢复到「已停用」，核对角色后手动启用。 |
+| 永久删除 | 仅在回收站中可用。输入目标账号名和当前管理员密码。永久删除 OBSB 登录身份、角色、偏好、同步绑定和用量记录，释放账号名。 |
+
+不能停用或删除自己。若同步进程未能停止，账号仍禁止访问，展开后可重试。永久删除前会再次检查该账号的同步进程。永久删除账号不会清理 NAS 上按原账号 ID 隔离的知识库、个人 Skills、Git 历史、同步配置、已停止的同步容器、CouchDB 数据或备份。需要保留可恢复的登录身份时请使用回收站。同名新账号使用新的 ID 和独立存储，原设备应使用新库绑定。
+
+### 为其他账号重置密码
+
+在「使用中」或「已停用」展开目标账号，点击「重置密码」。核对账号名，输入操作人自己的管理员密码，再输入两次对方的新密码，点击「确认重置密码」。无需对方的旧密码。新密码至少 8 个字符，包含英文字母和数字。请用安全渠道单独交付。
+
+该操作适用于普通用户、开发者和其他管理员。成功后，目标账号的旧设备授权、关联聊天会话和后台会话全部失效，进行中的 AI 任务中止。笔记、同步库、角色和启用状态保留。已停用的账号需先启用才能登录，回收站中的账号需恢复后才能重置。管理员本人改密请使用顶部的「修改密码」。
+
+### 修改自己的管理员密码
+
+登录网页后台，在顶部选择「修改密码」，输入当前密码，再输入两次新密码，点击「保存新密码」。新密码至少 8 个字符，包含英文字母和数字，不能与当前密码相同。成功后该账号的所有后台会话退出，请用新密码重新登录。已登录的 Obsidian 设备保留授权和同步，新设备使用新密码。若设备丢失，请在「账号与设备」单独撤销该设备。
+
+只有管理员本人的后台会话能调用 `POST /admin/password`。服务根据会话识别账号，校验当前密码，在写入前复核权限。管理员无法在此修改其他人的密码。
+
+### 开通家庭成员账号
+
+1. 在配置好[独立同步服务](../deploy/nas-preview/README.md#托管-livesync-测试库)的 NAS 上，管理员在后台网页创建普通账号。新行会自动展开。先保存初始密码，再等「同步开通中」变为「同步已配置」。
+2. 如出现「同步开通失败」，查看镜像、私网和数据库状态，点击「重试开通同步」。原账号及密码不变。若管理服务重启，未完成的建号仍会显示待重试状态。已有账号可用「检查同步服务」核对并启动已停止的专属同步容器。
+3. 查看公共工具状态。若 CodeBuddy 未就绪，由 NAS 管理员在[独立运行环境](../deploy/nas-cli/README.md)检查登录及网络，新增用户无需单独授权。
+4. 把 NAS 的 `/install` 地址和 OBSB 账号交给家庭成员，密码单独安全交付。对方使用独立空白库登录。请用一条消息和一篇临时笔记复核实际可用性，登录状态无法保证订阅额度。
+
+只有在已配置同步后端的 NAS 部署中，面板建号才自动开通同步。直接执行 `sh preview.sh add` 创建的账号可在面板点击「开通同步」，也可使用 `sh sync.sh alice`。
+
+后台使用 `POST /admin/login` 和 `POST /admin/logout`。登录令牌只保存在网页内存中，最长有效 30 分钟。使用 `GET /admin/agents` 查看工具，使用 `GET /admin/accounts` 查看账号。对 `/admin/accounts` POST 时指定 name 和 action，除 create 外还需列表中对应的 id，避免误操作同名新账号。创建时 role 可选，变更角色时必填，取值为 user、developer 或 admin。支持 role、sync、disable、enable、delete、restore、purge、pause、revoke 和 reset-password。delete 和 purge 需用 confirm 重复账号名，purge 还需提交操作人的当前 password。revoke 需指定 device。reset-password 需操作人的当前 password 和目标账号的新密码 next。每次请求复核管理员身份。
 
 ## 管家接口
 
@@ -61,7 +114,7 @@ export OBSB_AGENT_IMAGE=obsb-agent:fixture
 | GET `/v1/me` | 返回本人 id、name、developer 和当前 device。 |
 | GET `/v1/devices` | 仅列出本账号有效设备。 |
 | DELETE `/v1/devices/<设备ID>` | 撤销本人的指定设备，清除该设备的服务端对话状态，终止运行中任务。已写入的内容不会回滚。 |
-| GET `/v1/agents` | 当前镜像可启动的工具、版本及管理员配置的模型列表。ready 为 false 时管家禁止发送。就绪要求当前用户的 CLI 登录检查通过且配置了专用网络，不保证订阅额度、授权有效期或实际网络连通。 |
+| GET `/v1/agents` | 当前镜像可启动的工具、版本及管理员配置的模型列表。ready 为 false 时管家禁止发送。就绪要求NAS 公共 CLI 登录检查通过且配置了专用网络，不保证订阅额度、授权有效期或实际网络连通。 |
 | POST `/v1/turn` | 首次发送 `{"agent":"codex","model":"","question":"问题"}`，返回 chatId、text、resumed 和 cached。新管家每轮另带唯一 UUID 字段 requestId，后续带上同一 chatId。model 留空沿用默认模型，cached 为 null 表示未知。 |
 | POST `/v1/stop` | 发送 `{"requestId":"当前请求的 UUID"}`。只停止本设备对应的任务，接受时返回 202。原请求终止后返回 409，code 为 `stopped`。若停止请求先到，短暂记住该设备最后一个取消编号，避免迟到的发送启动任务。 |
 
@@ -102,42 +155,20 @@ export OBSB_AGENT_IMAGE=obsb-agent:fixture
 | `node server/image.mjs --codex-test` | `obsb-agent:codex-test` | 真实 Linux Codex 0.177.4，离线模拟模型响应，终端实际读写临时笔记 |
 | `node server/image.mjs` | `obsb-agent:preview` | Codex 0.177.4、CodeBuddy 2.191.1、Antigravity 1.5.30，使用各自的订阅登录 |
 
-请先重建镜像。两个测试镜像只能离线运行，不能登录。管理员在 NAS 终端按用户配置 CLI。管家只需要登录 OBSB，客户端不接收模型凭据。每个账号在每种 CLI 下保留一份登录，不支持切换同一工具下的多个订阅。管理员统一安排有权使用的席位，个人账号只供本人使用，参见 [OpenAI 账号共享说明](https://help.openai.com/en/articles/10471989-openai-account-sharing-policy)。不要复制桌面登录文件。
+前述镜像用于适配器开发和离线验收。NAS 服务使用独立的 `nas-cli:1` 镜像。安装与更新由 NAS 管理员统一负责。请先确认所用订阅允许预期的服务和用户范围。
 
 ### 在 NAS 上首次登录
 
-以下命令用于独立的 Linux 测试环境。已有测试账号时沿用原 `OBSB_ROOT` 并跳过建号。管理员先限制到 NAS 管理端口、局域网和其他内部服务的流量，再开放必要的登录与模型服务出口。关闭容器间直连不会阻止访问宿主机和内网，见 [Docker bridge 选项](https://docs.docker.com/engine/network/drivers/bridge/)。
-
-```sh
-export OBSB_ROOT="$(mktemp -d)"
-export OBSB_AGENT_IMAGE=obsb-agent:preview
-export OBSB_AGENT_NETWORK=obsb-egress
-node server/image.mjs
-docker network create --driver bridge --opt com.docker.network.bridge.enable_icc=false obsb-egress
-node server/main.mjs add alice
-node server/main.mjs login alice codex
-node server/main.mjs login alice codebuddy
-node server/main.mjs login alice antigravity
-node server/main.mjs status alice codex
-node server/main.mjs serve
-```
-
-只需登录打算使用的工具。用同一个非 root 系统账号启动服务和执行登录命令。长期运行须把 `OBSB_ROOT` 设为服务账号独享的持久目录，不能放在临时目录或同步库。保管好建号时显示的 OBSB 密码。登录授权码仅在官方页面与受信终端之间使用。
-
-| 工具 | 管理员需要完成的操作 | 登录检查 |
-| --- | --- | --- |
-| [Codex](https://developers.openai.com/codex/auth/) | 按 `codex login --device-auth` 的提示在浏览器用 ChatGPT 授权。账号或组织可能需要先开启设备码登录。 | `codex login status` 必须报告 ChatGPT 登录 |
-| [CodeBuddy](https://www.codebuddy.ai/docs/cli/quickstart) | 在交互界面选择所属站点并按提示登录，必要时执行 `/login`，完成后用 `/exit` 退出。无浏览器的 NAS 仍需实测站点的回调流程。 | 通过 ACP 初始化并建立空会话，不提交模型问题，可能产生空会话记录 |
-| [Antigravity](https://antigravity.google/docs/cli/headless/) | 按 `agy login --no-browser` 的提示选择 Google 账号订阅，使用浏览器完成授权。不要选云项目按量付费。 | `agy login --status` 的退出状态 |
-
-登录结束后可用 `node server/main.mjs status alice <CLI>` 复查。服务器和管家不保存 API Key，不提供 API 计费回退。续期由原 CLI 处理。过期时重新登录并刷新管家，不用重启服务。检查仅确认本机登录状态，无法证明账号的套餐或剩余额度。未配置出站网络时所有真实工具均不可用。可选的 `OBSB_AGENT_MODELS` 指向模型列表 JSON 文件，如 `{"codex":["模型ID"]}`，未指定时沿用各 CLI 默认模型。
+1. 按[公共 CLI 安装说明](../deploy/nas-cli/README.md)执行 install。使用受信终端完成一次国内站登录。已有登录时只需检查 status。
+2. 按[部署说明](../deploy/nas-preview/README.md)安装 OBSB 服务。管理进程将任务代码以只读方式挂入 CLI 镜像，使用独立的出站网络。需要限制与宿主机和内网之间的流量，见 [Docker bridge 选项](https://docs.docker.com/engine/network/drivers/bridge/)。
+3. 在后台查看已发现的工具和状态。管家打开聊天或刷新时重新检测。过期时在 NAS 上续登并刷新。OBSB 不保存 API Key。登录状态不代表剩余额度。可用 `OBSB_AGENT_MODELS` 指向模型列表 JSON 文件，如 `{"codebuddy":["模型ID"]}`，未指定时使用 CLI 默认模型。
 
 ### 任务隔离与验收范围
 
-1. 登录和状态检查使用无知识库挂载的临时容器。控制容器只挂载当前用户对应 CLI 的目录。工作进程的输入只包含任务、模型选项和当前会话。信任边界包含管理员、Docker 守护进程、任务镜像和 CLI。
+1. 登录和状态检查使用无知识库挂载的临时容器。控制容器挂载当前用户的独立会话目录和机器级 CodeBuddy 授权卷。工作进程的输入只包含任务、模型选项和当前会话。信任边界包含管理员、Docker 守护进程、任务镜像和 CLI。
 2. 执行容器仅挂载本人笔记、个人 Skills 和运行目录。两个容器共享本轮网络和回环地址，文件与进程相互隔离，不发布端口。Codex 使用[原生实验性执行服务](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/exec-server/README.md)。
 3. [CodeBuddy](https://www.codebuddy.ai/docs/cli/cli-reference) 控制端禁用内置工具和外部 MCP。[Antigravity](https://antigravity.google/docs/subagents/?app=cli) 选择无默认工具的专用 Agent。模型可请求在执行容器里运行完整的 Shell 命令，命令结果经原生会话返回。每次请求须输出一条 JSON 命令或最终回答。一轮最多 16 次模型调用，格式异常、超时或会话不匹配会终止任务。工具可访问执行容器网络，需单独配置网络限制。
-4. 三个真实 Linux CLI 已验证未登录状态。CodeBuddy 国内站已在 NAS 通过真实订阅测试，覆盖重启后复用、正文检索、引用、会话续接、缓存统计和编辑。Codex 用真实 CLI 和离线模型完成双用户读写，Antigravity 的命令转交使用模拟 CLI 验证。授权过期后的续期、多用户的真实订阅隔离和其余两种服务器订阅尚待验证。升级工具后需重新验收，停止不回滚已写入的文件。
+4. 三个真实 Linux CLI 已验证未登录状态。CodeBuddy 国内站已在 NAS 通过真实订阅测试，覆盖重启后复用、正文检索、引用、会话续接、缓存统计和编辑。Codex 用真实 CLI 和离线模型完成双用户读写，Antigravity 的命令转交使用模拟 CLI 验证。另已验证两个临时用户同时共用 CodeBuddy 授权读取各自的随机编号。授权过期后的续期和其余两种服务器订阅尚待验证。升级工具后需重新验收，停止不回滚已写入的文件。
 
 ## 回归测试
 

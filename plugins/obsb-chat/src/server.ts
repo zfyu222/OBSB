@@ -158,9 +158,7 @@ export class ServerAccount {
     const list = await this.call<Agent[]>('agents');
     if (!Array.isArray(list) || !list.length || !list.every(item => typeof item?.agent === 'string' &&
       Array.isArray(item.models) && item.models.every((m: unknown) => typeof m === 'string'))) throw new Error('服务器未提供可用 Agent');
-    const ready = list.filter(item => item.ready !== false);
-    if (!ready.length) throw new Error('服务器暂无可用 Agent，请管理员检查 CLI 的订阅登录和网络。');
-    return ready;
+    return list;
   }
   liveSync(source?: string) { return this.call<SyncGrant | null>('livesync', source ? { source } : undefined); }
   releases() { return this.call<{ packages: Release[] }>('releases'); }
@@ -203,7 +201,7 @@ export class ServerAccount {
 export class AccountModal extends Modal {
   private closed = false;
   private finishChoice?: () => void;
-  constructor(app: App, private account: ServerAccount, private developer: DeveloperMode) { super(app); }
+  constructor(app: App, private account: ServerAccount, private developer: DeveloperMode, private retrySync?: () => Promise<void>) { super(app); }
   onOpen(): void { this.closed = false; void this.draw(); }
   onClose(): void { this.closed = true; this.finishChoice?.(); this.contentEl.empty(); }
   private chooseDeveloper(): Promise<void> {
@@ -238,6 +236,16 @@ export class AccountModal extends Modal {
       };
     });
   }
+  private async prefill(input: HTMLInputElement) {
+    const { configDir, adapter } = this.app.vault;
+    const path = configDir + '/plugins/obsb-chat/server.json';
+    try {
+      if (!await adapter.exists(path)) return;
+      const { url } = JSON.parse(await adapter.read(path));
+      if (!this.closed && !this.account.binding && !input.value && typeof url === 'string' &&
+          url.startsWith('https://') && new URL(url).origin === url) input.value = url;
+    } catch { /* Manually entered addresses remain available. */ }
+  }
   private async draw(): Promise<void> {
     if (this.closed) return;
     const root = this.contentEl;
@@ -257,6 +265,7 @@ export class AccountModal extends Modal {
       };
       const url = field('服务器地址', account.binding?.url ?? '', 'url');
       url.placeholder = 'https://…';
+      if (!account.binding) void this.prefill(url);
       const name = field('账号', account.binding?.name ?? '');
       url.readOnly = name.readOnly = !!account.binding;
       const password = field('密码', '', 'password');
@@ -281,7 +290,15 @@ export class AccountModal extends Modal {
       if (this.closed) return;
       status.setText(me.name + (me.developer ? ' · 开发者' : '') + ' · ' + account.binding?.url);
       this.developer.render(root, me.developer === true);
-      if (account.syncStatus) root.createEl('p', { text: account.syncStatus });
+      const sync = root.createEl('p', { text: account.syncStatus });
+      if (this.retrySync) {
+        const retry = root.createEl('button', { text: '检查笔记同步' });
+        retry.onclick = async () => {
+          retry.disabled = true;
+          try { await this.retrySync?.(); sync.setText(account.syncStatus); }
+          finally { retry.disabled = false; }
+        };
+      }
       for (const device of devices) {
         const current = device.id === me.device;
         const row = root.createDiv('obsb-device');

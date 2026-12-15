@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { openStore } from './store.mjs';
 import { dockerRunner } from './docker.mjs';
+import { syncInstaller } from './signup.mjs';
 import { createApi } from './http.mjs';
 import { releaseStore } from './releases.mjs';
 
@@ -15,7 +16,7 @@ try {
   store = openStore(env.OBSB_ROOT);
   if (action === 'add' && name && (!option || option === '--developer') && !extra.length) {
     // The admin CLI prints this generated password once. Never log login bodies.
-    console.log(JSON.stringify(await store.add(name, option === '--developer')));
+    console.log(JSON.stringify(await store.add(name, option === '--developer' ? 'developer' : 'user')));
     store.close();
   } else if (['backup','verify-backup','restore-backup'].includes(action) && name &&
         /^[a-z0-9][a-z0-9_-]{0,48}$/.test(option ?? '') && extra.length === Number(action === 'restore-backup')) {
@@ -38,8 +39,9 @@ try {
   } else if (action === 'usage' && name && !option) {
     console.log(JSON.stringify(store.usage(store.owner(name))));
     store.close();
-  } else if (action === 'developer' && name && ['on', 'off'].includes(option) && !extra.length) {
-    store.setDeveloper(name, option === 'on');
+  } else if (['admin', 'developer'].includes(action) && name && ['on', 'off'].includes(option) && !extra.length) {
+    if (action === 'admin') store.setAdmin(name, option === 'on');
+    else store.setDeveloper(name, option === 'on');
     store.close();
   } else if (['login', 'status'].includes(action) && name && option && !extra.length) {
     const owner = store.owner(name);
@@ -56,7 +58,9 @@ try {
     const runner = await dockerRunner(store.root, {
       image: env.OBSB_AGENT_IMAGE, network: env.OBSB_AGENT_NETWORK, tools: env.OBSB_AGENT_TOOLS, models
     });
-    const server = createApi(store, runner, Number(env.OBSB_SYNC_PORT), env.OBSB_SYNC_HOST);
+    const port = Number(env.OBSB_SYNC_PORT);
+    const install = syncInstaller(store, env.OBSB_SYNC_PROJECT, env.OBSB_SYNC_HOST, port);
+    const server = createApi(store, runner, port, env.OBSB_SYNC_HOST, install);
     if (env.OBSB_RELEASES === '1') {
       const releases = releaseStore(store.root);
       const refresh = () => releases.refresh().catch(() => console.warn('NAS 更新失败，保留现有推荐版本'));
@@ -76,7 +80,7 @@ try {
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
   } else {
-    throw new Error('用法：node server/main.mjs add <账号> [--developer]、developer <账号> on|off、login|status <账号> codex|codebuddy|antigravity 或 serve');
+    throw new Error('用法：node server/main.mjs add <账号> [--developer]、admin|developer <账号> on|off、login|status <账号> codex|codebuddy|antigravity 或 serve');
   }
 } catch (error) {
   store?.close();

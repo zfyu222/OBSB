@@ -71,7 +71,13 @@ export async function firstSource(app: App, url: string, owner: string) {
   const contents = await adapter.list('');
   if (!contents.files.length && !contents.folders.some(folder => folder !== config)) return;
   if (!app.secretStorage || !app.saveLocalStorage) unavailable();
-  return crypto.randomUUID();
+  // A lost reply after NAS claim must be retried with the same source ID.
+  const key = 'obsb-sync-origin-' + owner;
+  const pending = app.loadLocalStorage?.(key);
+  if (pending?.url === url && typeof pending.source === 'string') return pending.source;
+  const source = crypto.randomUUID();
+  app.saveLocalStorage(key, { url, source });
+  return source;
 }
 
 // 1.0.30 activates its selected sls+ profile after decrypting legacy fields.
@@ -96,9 +102,22 @@ export async function provisionSync(app: App, account: ServerAccount): Promise<s
   }
   const { url, owner, device } = binding;
   const database = 'obsb_' + owner.replace(/-/g, '');
-  const old = app.loadLocalStorage(bindingKey) as Source | null;
+  const pendingKey = bindingKey + '-pending';
+  const pending = app.loadLocalStorage(pendingKey) as Source | null;
+  let old = app.loadLocalStorage(bindingKey) as Source | null;
   const path = app.vault.configDir + '/plugins/' + id + '/data.json';
   const exists = await adapter.exists(path);
+  // Recover only our matching encrypted file. All normal checks below still apply.
+  if (exists && pending?.url === url && pending.owner === owner && pending.database === database &&
+      (!old || (old.suffix === pending.suffix && old.owner === owner && old.url === url))) {
+    const written = JSON.parse(await adapter.read(path));
+    if (written.additionalSuffixOfDatabaseName === pending.suffix) {
+      const key = window.localStorage.getItem(keyName);
+      if (!key) unavailable();
+      const saved = JSON.parse(await decryptWithEphemeralSalt(String(written.encryptedCouchDBConnection), key + salt));
+      if (saved.couchDB_USER === pending.device) old = pending;
+    }
+  }
   const assertEmpty = async () => {
     const contents = await adapter.list('');
     if (contents.files.length || contents.folders.some(folder => folder !== app.vault.configDir)) unavailable();
@@ -138,6 +157,10 @@ export async function provisionSync(app: App, account: ServerAccount): Promise<s
             profile(uri, database, saved.couchDB_USER, saved.couchDB_PASSWORD)) unavailable();
     }
     if (saved.couchDB_USER === device && saved.couchDB_PASSWORD === grant.password && host.plugins[id]) {
+      if (old === pending && pending) {
+        app.saveLocalStorage(bindingKey, pending);
+        app.saveLocalStorage(pendingKey, null);
+      }
       await setupFolders(app, account);
       return settings.versionUpFlash || !settings.liveSync ? 'LiveSync 已配置，请检查同步开关或兼容性提示'
         : 'LiveSync 已配置 · 已开启笔记加密';
@@ -164,10 +187,13 @@ export async function provisionSync(app: App, account: ServerAccount): Promise<s
   if (local.getItem(keyName) !== key) unavailable();
   if (!account.loggedIn || account.binding !== binding) unavailable();
   const source: Source = { owner, url, database, device, suffix };
+  app.saveLocalStorage(pendingKey, source);
   await adapter.write(path, data);
   app.saveLocalStorage(bindingKey, source);
+  app.saveLocalStorage(pendingKey, null);
+  if (!account.loggedIn || account.binding !== binding) unavailable();
   if (!host.plugins[id]) await host.enablePluginAndSave(id);
   if (!host.plugins[id]) throw new Error('LiveSync 未启动，请检查插件状态');
   await setupFolders(app, account);
-  return 'LiveSync 已配置 · 请检查首次同步的兼容性提示';
+  return 'LiveSync 已配置 · 已开启笔记加密';
 }

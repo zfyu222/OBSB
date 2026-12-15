@@ -145,6 +145,8 @@ test('独立包只包含运行文件，校验摘要并离开开发仓库运行',
   const dir = path.join(root, 'core');
   await buildCore(dir);
   const manifest = JSON.parse(await readFile(path.join(dir, 'manifest.json'), 'utf8'));
+  const chat = JSON.parse(await readFile(new URL('../../plugins/obsb-chat/manifest.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.version, chat.version);
   assert.deepEqual(Object.keys(manifest.sha256).sort(), [
     'adapters/cli.mjs', 'cli.mjs', 'index.mjs', 'skills/assign-tags/SKILL.md', 'skills/book-notes/SKILL.md',
     'skills/knowledge-qa/SKILL.md', 'skills/mindmap-reading/SKILL.md', 'skills/note-editing/SKILL.md',

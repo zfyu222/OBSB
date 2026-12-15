@@ -24,7 +24,7 @@ proto.createDiv = function (options) { return this.createEl('div', options); };
 proto.createSpan = function (options) { return this.createEl('span', options); };
 const { default: Plugin } = await import('../.test-build/main.mjs');
 const { Platform } = await import('../.test-build/main.mjs');
-const { Modal, FormCards } = await import('../.test-build/main.mjs');
+const { Modal } = await import('../.test-build/main.mjs');
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 await import('./nas.mjs');
 await import('./updates.mjs');
@@ -57,7 +57,17 @@ test('管理空库的加密同步，重启不重复配置，重新登录更换�
   raw = '{}';
   await assert.rejects(provisionSync(app, account), /原配置已保留/);
   raw = undefined;
+  const persist = app.saveLocalStorage;
+  app.saveLocalStorage = (k, v) => {
+    if (k === 'obsb-livesync-v1') throw Error('中断');
+    persist(k, v);
+  };
+  await assert.rejects(provisionSync(app, account), /中断/);
+  assert.ok(raw && !app.plugins.plugins[id]);
+  app.saveLocalStorage = persist;
+  writes = 0;
   await provisionSync(app, account);
+  assert.equal(local.get('obsb-livesync-v1-pending'), null);
   assert.equal(writes, 1);
   const settings = JSON.parse(raw);
   assert.ok(settings.liveSync && settings.encrypt && !settings.usePluginSync && !settings.syncInternalFiles);
@@ -253,170 +263,20 @@ test('settings and capture draft writes are serialized and persist the latest va
   const { plugin } = await captureSetup(); let inFlight = 0; const saved = [];
   plugin.saveData = async data => { assert.equal(inFlight++, 0); await tick(); saved.push(data); inFlight--; };
   plugin.settings.capture.draft = '我的灵感'; const first = plugin.save();
-  plugin.settings.serverUrl = 'https://example.test'; const second = plugin.save(); await Promise.all([first, second]);
-  assert.equal(saved.at(-1).capture.draft, '我的灵感'); assert.equal(saved.at(-1).serverUrl, 'https://example.test'); plugin.onunload();
+  plugin.settings.capture.draft += '！'; await Promise.all([first, plugin.save()]);
+  assert.equal(saved.at(-1).capture.draft, '我的灵感！'); plugin.onunload();
 });
 
-test('pending forms retain input through polling and submit choices, custom text, false and numbers', async () => {
-  const { view, client, sent } = await setup();
-  const form = { id: 'frm_one', sessionID: 'ses_one', title: '选择方案', fields: [
-    { key: 'single', type: 'string', required: true, options: [{ value: 'a', label: '甲' }], custom: true },
-    { key: 'many', type: 'multiselect', required: true, options: [{ value: 'a', label: '甲' }, { value: 'b', label: '乙' }], custom: true },
-    { key: 'text', type: 'string', required: true }, { key: 'flag', type: 'boolean', required: true }, { key: 'number', type: 'integer', required: true, minimum: 0 },
-  ] };
-  let forms = [form]; const replies = [];
-  client.forms = async () => forms;
-  client.answerForm = async (id, formID, answer) => { replies.push({ id, formID, answer }); forms = []; };
-  try {
-    await view.refresh();
-    assert.equal(view.contentEl.querySelector('.obsb-status').textContent, 'AI 正在等待你的回答');
-    const card = view.contentEl.querySelector('.obsb-form-card');
-    const fields = card.querySelectorAll('.obsb-form-field');
-    fields[0].querySelector('input').click(); fields[0].querySelector('textarea').value = '自定义方案';
-    fields[1].querySelectorAll('input')[1].click(); fields[1].querySelector('textarea').value = '额外选项';
-    fields[2].querySelector('textarea').value = '理由'; fields[3].querySelector('select').value = 'false'; fields[4].querySelector('input').value = '0';
-    await view.refresh(); assert.equal(view.contentEl.querySelector('.obsb-form-card'), card);
-    view.contentEl.querySelector('.obsb-composer textarea').value = '不应该发出'; await view.send(); assert.equal(sent.length, 0);
-    card.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); await tick();
-    assert.deepEqual(replies, [{ id: 'ses_one', formID: 'frm_one', answer: { single: '自定义方案', many: ['b', '额外选项'], text: '理由', flag: false, number: 0 } }]);
-    assert.equal(view.contentEl.querySelector('.obsb-form-card'), null);
-  } finally { await view.onClose(); view.unload(); }
-});
-
-test('form validation, conditions, duplicate submission and failed replies preserve answers', async () => {
-  const parent = document.createElement('div'); const calls = []; let fail = true;
-  document.body.append(parent);
-  const cards = new FormCards(parent, async (_, answer) => { calls.push(answer); if (fail) throw new Error('offline'); });
-  const form = { id: 'frm_test', sessionID: 'ses_one', title: '问题', fields: [
-    { key: 'choice', type: 'string', required: true, options: [{ value: 'a', label: '甲' }, { value: 'b', label: '乙' }] },
-    { key: 'extra', type: 'string', required: true, when: [{ key: 'choice', op: 'eq', value: 'b' }] },
-  ] };
-  cards.update([form]); const body = parent.querySelector('form');
-  const submit = () => body.dispatchEvent(new window.Event('submit', { cancelable: true }));
-  submit(); await tick(); assert.equal(calls.length, 0); assert.match(parent.querySelector('.obsb-error').textContent, /请回答/);
-  parent.querySelector('input[value="b"]').click();
-  assert.equal(parent.querySelectorAll('.obsb-form-field')[1].hidden, false);
-  submit(); await tick(); assert.equal(calls.length, 0);
-  parent.querySelector('textarea').value = '保留我的输入';
-  submit(); submit(); await tick(); assert.equal(calls.length, 1); assert.equal(parent.querySelector('textarea').value, '保留我的输入');
-  assert.equal(parent.querySelector('.obsb-error').textContent, 'offline');
-  cards.update([form]); assert.equal(parent.querySelector('form'), body);
-  parent.querySelector('input[value="a"]').click(); fail = false; submit(); await tick();
-  assert.deepEqual(calls[1], { choice: 'a' });
-  cards.update([form]); assert.equal(parent.querySelector('form'), null, 'late stale poll must not resurrect a settled form');
-  parent.remove();
-});
-
-test('cancel form, unsupported fields and switching sessions cannot send an answer to another session', async () => {
-  const { view, client } = await setup(); let forms = [{ id: 'frm_one', sessionID: 'ses_one', title: '问题', fields: [{ key: 'text', type: 'string' }] }];
-  const cancelled = []; client.forms = async () => forms;
-  client.cancelForm = async (...args) => { cancelled.push(args); forms = []; };
-  try {
-    await view.refresh();
-    Array.from(view.contentEl.querySelectorAll('.obsb-forms button')).find(button => button.textContent === '取消提问').click(); await tick();
-    assert.deepEqual(cancelled, [['ses_one', 'frm_one']]);
-    forms = [{ id: 'frm_unknown', sessionID: 'ses_one', title: '外部字段', fields: [{ key: 'external', type: 'external' }] }]; await view.refresh();
-    assert.equal(view.contentEl.querySelector('.obsb-forms button[type=submit]').disabled, true);
-    view.contentEl.querySelector('.obsb-forms form').dispatchEvent(new window.Event('submit', { cancelable: true })); await tick();
-    assert.match(view.contentEl.querySelector('.obsb-forms .obsb-error[role=alert]').textContent, /暂不支持/);
-    await view.choose(''); assert.equal(view.contentEl.querySelector('.obsb-form-card'), null);
-  } finally { await view.onClose(); view.unload(); }
-});
-
-test('/compact and compression button call compaction API and preserve drafts on failure', async () => {
-  const { view, client, sent } = await setup(); const compacted = [];
-  client.compact = async id => { compacted.push(id); };
-  try {
-    const input = view.contentEl.querySelector('.obsb-composer textarea');
-    assert.ok(Array.from(view.contentEl.querySelector('.obsb-actions select').options).some(option => option.value === 'compact'));
-    input.value = '/compact'; await view.send(); assert.deepEqual(compacted, ['ses_one']); assert.equal(sent.length, 0); assert.equal(input.value, '');
-    await view.refresh(); client.compact = async () => { throw new Error('offline'); };
-    input.value = '/compact'; await assert.rejects(() => view.send(), /offline/); assert.equal(input.value, '/compact');
-    input.value = '/compact extra'; await assert.rejects(() => view.send(), /不接受参数/);
-    input.value = '/compact'; view.attach({ path: 'Raw/笔记.md' }); await assert.rejects(() => view.send(), /移除附加/);
-  } finally { await view.onClose(); view.unload(); }
-});
-
-test('session deletion requires confirmation; active children and other projects are protected', async () => {
-  const { view, client, sessions } = await setup(); const removed = [];
-  client.remove = async id => { removed.push(id); sessions.splice(sessions.findIndex(item => item.id === id), 1); };
-  try {
-    view.confirmClear(); assert.equal(removed.length, 0); const confirm = Modal.opened.at(-1);
-    assert.match(confirm.contentEl.textContent, /子对话/); confirm.close(); assert.equal(removed.length, 0);
-    await assert.rejects(() => view.deleteSessions([{ id: 'ses_other', location: { directory: '/other' } }]), /当前项目/);
-    sessions.push({ id: 'ses_child', parentID: 'ses_one', location: { directory: '/workspace' } });
-    client.active = async () => ({ ses_child: {} });
-    await assert.rejects(() => view.deleteSessions([sessions[0]]), /子对话正在运行/); assert.deepEqual(removed, []);
-  } finally { for (const modal of [...Modal.opened]) modal.close(); await view.onClose(); view.unload(); }
-});
-
-test('clear deletes the current session and starts an empty server session; batch failures reconcile successes', async () => {
-  const { view, client, sessions } = await setup(); const removed = [];
-  client.remove = async id => { removed.push(id); sessions.splice(sessions.findIndex(item => item.id === id), 1); };
-  client.create = async () => { const session = { id: 'ses_new', title: '新对话', location: { directory: '/workspace' } }; sessions.unshift(session); return session; };
-  try {
-    await view.deleteSessions([sessions[0]], true); assert.deepEqual(removed, ['ses_one']); assert.equal(view.session, 'ses_new');
-    sessions.push({ id: 'ses_fail', location: { directory: '/workspace' } });
-    client.remove = async id => { if (id === 'ses_fail') throw new Error('offline'); removed.push(id); sessions.splice(sessions.findIndex(item => item.id === id), 1); };
-    await assert.rejects(() => view.deleteSessions([...sessions]), /已删除 1 个对话.*offline/);
-    assert.equal(view.session, 'ses_fail'); assert.equal(view.submitting, false); assert.equal(sessions.length, 1);
-  } finally { await view.onClose(); view.unload(); }
-});
-
-test('manager loads all pages before select-all and confirms exact targets', async () => {
-  const { view, client, sessions } = await setup(); const deleted = [];
-  sessions.push({ id: 'ses_older', title: '旧对话', location: { directory: '/workspace' } });
-  view.deleteSessions = async targets => { deleted.push(targets.map(item => item.id)); };
-  try {
-    view.manageSessions(); await tick(); const manager = Modal.opened.at(-1);
-    const buttons = () => Array.from(manager.contentEl.querySelectorAll('button'));
-    buttons().find(button => button.textContent === '全选当前项目').click();
-    buttons().find(button => button.textContent.startsWith('删除选中')).click();
-    assert.equal(deleted.length, 0); const confirm = Modal.opened.at(-1);
-    assert.match(confirm.contentEl.textContent, /测试/); assert.match(confirm.contentEl.textContent, /旧对话/);
-    Array.from(confirm.contentEl.querySelectorAll('button')).find(button => button.textContent === '确认删除').click(); await tick();
-    assert.deepEqual(deleted, [['ses_one', 'ses_older']]);
-  } finally { for (const modal of [...Modal.opened]) modal.close(); await view.onClose(); view.unload(); }
-});
-
-test('manager stays usable after deletion rebuilds the client with the same connection', async () => {
-  const { view, plugin, client, sessions } = await setup(); const removed = [];
-  sessions.push({ id: 'ses_older', title: '旧对话', location: { directory: '/workspace' } });
-  client.remove = async id => { removed.push(id); sessions.splice(sessions.findIndex(item => item.id === id), 1); };
-  plugin.client = () => ({ ...client, connection: { ...client.connection } });
-  try {
-    view.manageSessions(); await tick(); const manager = Modal.opened.at(-1);
-    for (const title of ['旧对话', '测试']) {
-      Array.from(manager.contentEl.querySelectorAll('.obsb-session-row')).find(row => row.textContent === title).querySelector('input').click();
-      Array.from(manager.contentEl.querySelectorAll('button')).find(button => button.textContent.startsWith('删除选中')).click();
-      const confirm = Modal.opened.at(-1);
-      Array.from(confirm.contentEl.querySelectorAll('button')).find(button => button.textContent === '确认删除').click();
-      await tick(); await tick(); assert.equal(Modal.opened.includes(confirm), false);
-    }
-    assert.deepEqual(removed, ['ses_older', 'ses_one']); assert.equal(view.session, '');
-  } finally { for (const modal of [...Modal.opened]) modal.close(); await view.onClose(); view.unload(); }
-});
-
-test('a lost deletion response reconciles server state instead of leaving a deleted conversation selected', async () => {
-  const { view, client, sessions } = await setup();
-  client.remove = async () => { sessions.splice(0); throw new Error('response lost'); };
-  try {
-    await assert.rejects(() => view.deleteSessions([...sessions]), /response lost/);
-    assert.equal(view.session, ''); assert.equal(view.contentEl.querySelectorAll('.obsb-message').length, 0);
-    assert.equal(view.submitting, false);
-  } finally { await view.onClose(); view.unload(); }
-});
-
-test('a detached form after switching conversations cannot submit against the new selection', async () => {
-  const { view, client } = await setup(); const replies = [];
-  client.forms = async () => [{ id: 'frm_one', sessionID: 'ses_one', title: '回答', fields: [{ key: 'answer', type: 'string', required: true }] }];
-  client.answerForm = async (...args) => replies.push(args);
-  try {
-    await view.refresh(); const form = view.contentEl.querySelector('.obsb-form-card form'); form.querySelector('textarea').value = '旧答案';
-    await view.choose('');
-    form.dispatchEvent(new window.Event('submit', { cancelable: true })); await tick();
-    assert.deepEqual(replies, []); assert.match(form.querySelector('.obsb-error').textContent, /对话已切换/);
-  } finally { await view.onClose(); view.unload(); }
+test('升级清除旧密码并保留草稿和未完成记录', async () => {
+  const plugin = new Plugin({ workspace: {} });
+  const capture = { draft: '未写入', pending: { path: 'InBox/1.md', text: '记录' } };
+  plugin.loadData = async () => ({ password: 'old', serverUrl: 'https://old.example', capture });
+  let saved;
+  plugin.saveData = async data => { saved = data; };
+  await plugin.onload();
+  assert.deepEqual(saved, { capture });
+  assert.equal(plugin.client, undefined);
+  plugin.onunload();
 });
 
 test('mobile opens a main tab and replaces a restored sidebar; desktop keeps its sidebar', async () => {
@@ -438,7 +298,7 @@ test('mobile extras start collapsed and composer grows only to 104px; desktop ex
     const extras = view.contentEl.querySelector('details');
     assert.equal(extras.open, false);
     extras.open = true;
-    assert.ok(extras.querySelector('select[aria-label="OpenCode 命令"]'));
+    assert.ok(extras.querySelector('select[aria-label="服务器命令"]'));
     const input = view.contentEl.querySelector('textarea');
     Object.defineProperty(input, 'scrollHeight', { value: 500 });
     input.dispatchEvent(new window.Event('input'));
@@ -450,25 +310,29 @@ test('mobile extras start collapsed and composer grows only to 104px; desktop ex
   try { assert.equal(desktop.view.contentEl.querySelector('details').open, true); }
   finally { await desktop.view.onClose(); desktop.view.unload(); }
 });
-async function setup() {
-  const opened = []; const sent = []; let network = true;
+async function setup(mock = true) {
+  const opened = []; const sent = [];
   const app = { workspace: { openLinkText: async (...args) => { opened.push(args); }, getActiveFile: () => null }, metadataCache: { getFirstLinkpathDest: path => path === 'Raw/笔记' ? file : null } };
   const plugin = new Plugin(app); await plugin.onload();
   const view = plugin.factory({ app });
   const { createMockFile } = await import('../.test-build/main.mjs');
   const file = createMockFile('Raw/笔记.md');
-  const messages = [{ id: 'msg_one', type: 'assistant', time: { created: 1, completed: 2 }, content: [{ type: 'text', text: '[[Raw/笔记#标题|引用]] `vault/Raw/笔记.md#^block` [[Raw/不存在]]' }] }];
-  plugin.settings.password = 'test';
-  plugin.settings.serverUrl = 'https://example.test';
-  const sessions = [{ id: 'ses_one', title: '测试', location: { directory: '/workspace' } }];
-  const client = { connection: { directory: '/workspace' }, info: async () => ({ version: '2.0.7' }), sessions: async () => ({ data: sessions }), allSessions: async () => sessions, session: async id => sessions.find(item => item.id === id), forms: async () => [], commands: async () => [{ name: 'run-nightly' }], messages: async () => { if (!network) throw new Error('offline'); return { data: messages }; }, active: async () => ({}), permissions: async () => [], subscribe: async () => { throw new Error('CORS'); }, prompt: async (id, text) => { sent.push({ id, text }); }, command: async (id, name, text) => { sent.push({ id, name, text }); } };
-  plugin.client = () => client;
+  const initial = '[[Raw/笔记#标题|引用]] `vault/Raw/笔记.md#^block` [[Raw/不存在]]';
+  Object.defineProperty(plugin.account, 'loggedIn', { configurable: true, get: () => true });
+  plugin.account.binding = { owner: 'offline', name: 'demo', url: 'https://example.org' };
+  plugin.account.me = async () => ({});
+  plugin.account.agents = async () => [{ agent: 'codex', models: [] }];
+  plugin.account.turn = async ({ question }) => {
+    sent.push({ text: question });
+    return { chatId: crypto.randomUUID(), text: initial, cached: 0, resumed: false };
+  };
+  plugin.personal.sync = async () => {};
+  if (mock) plugin.local = { discover: localDiscover };
   await view.onOpen();
-  return { view, plugin, opened, sent, messages, sessions, client, offline: () => { network = false; }, online: () => { network = true; } };
+  await view.renderMessage('assistant', initial);
+  return { view, plugin, opened, sent, initial };
 }
 async function switchAgent(view, name) {
-  // Legacy view fixtures use a mock local bridge and a separate legacy server.
-  view.plugin.account.binding = name === 'server' ? undefined : { owner: 'offline', url: 'https://example.org' };
   view.plugin.personal.beginLocal = () => ({});
   const mode = view.contentEl.querySelector('.obsb-agent');
   mode.value = name;
@@ -476,18 +340,19 @@ async function switchAgent(view, name) {
   await tick();
 }
 const localCheck = async agent => ({ version: '1.2.3', models: agent === 'codex' ? ['one', 'two'] : ['three'] });
+const localDiscover = async () => Promise.all(['codex','codebuddy','antigravity'].map(async agent => ({ agent, ...await localCheck(agent) })));
 const localReply = text => ({ text, cursor: { key: 'example', session: 'abc' }, resumed: false, cached: null });
 
 test('desktop local Q&A keeps server history, prompts and commands separate', async () => {
   const { view, plugin, opened, sent } = await setup();
   try {
     const calls = [];
-    plugin.local = { check: localCheck, turn: async (_vault, agent, question) => {
+    plugin.local = { discover: localDiscover, turn: async (_vault, agent, question) => {
       calls.push({ agent, question }); return localReply('[[Raw/笔记#标题|引用]]');
     } };
     view.input.value = '服务器草稿';
     await switchAgent(view, 'codex');
-    assert.ok(view.select.parentElement.hidden && view.commands.hidden);
+    assert.ok(view.remoteAgent.hidden && view.commands.hidden);
     assert.equal(view.input.value, '');
     assert.equal(view.log.children.length, 0);
     view.attach({ path: 'Raw/笔记.md', selection: '测试选段' });
@@ -499,8 +364,8 @@ test('desktop local Q&A keeps server history, prompts and commands separate', as
     assert.equal(calls.length, 1);
     await switchAgent(view, 'server');
     assert.equal(view.input.value, '服务器草稿');
-    assert.equal(view.session, 'ses_one');
-    assert.equal(view.log.children.length, 1);
+    assert.equal(view.chatId, undefined);
+    assert.equal(view.log.children.length, 0);
     assert.ok(!view.commands.hidden); assert.deepEqual(sent, []);
   } finally { await view.onClose(); view.unload(); }
 });
@@ -508,7 +373,7 @@ test('同一聊天更换模型与本地工具，保留追问和草稿，新对�
   const { view, plugin } = await setup();
   try {
     const calls = [];
-    plugin.local = { check: localCheck, turn: async (_v, agent, question, _signal, state) => {
+    plugin.local = { discover: localDiscover, turn: async (_v, agent, question, _signal, state) => {
       calls.push({ agent, question, ...state });
       return { ...localReply('答' + question), cached: calls.length === 1 ? null : 0 };
     } };
@@ -548,11 +413,11 @@ test('同一聊天更换模型与本地工具，保留追问和草稿，新对�
 test('local mode needs no server credentials, never falls back and supports cancel then retry', async () => {
   const { view, plugin, sent } = await setup();
   try {
-    plugin.settings.password = '';
-    plugin.local = { check: async () => { throw new Error('CLI 不可用'); } };
+    Object.defineProperty(plugin.account, 'loggedIn', { get: () => false });
+    plugin.local = { discover: async () => [] };
     await switchAgent(view, 'codebuddy');
-    assert.equal(view.status.textContent, 'CLI 不可用'); assert.equal(view.sendButton.disabled, true);
-    plugin.local.check = localCheck;
+    assert.match(view.status.textContent, /CodeBuddy 不可用/); assert.equal(view.sendButton.disabled, true);
+    plugin.local.discover = localDiscover;
     plugin.local.turn = (_v, _agent, _text, signal) => new Promise((_, reject) =>
       signal.addEventListener('abort', () => reject(new Error('cancel'))));
     await view.connect();
@@ -580,7 +445,7 @@ test('mobile has no local selector and does not load desktop dependencies', asyn
 test('desktop bridge launches Node with UTF-8 stdin and a vault path containing spaces', async () => {
   const root = await mkdtemp(join(tmpdir(), 'OBSB 管家 & 测试-'));
   const previous = process.env.OBSB_CORE_DIR;
-  const { view, plugin, sent } = await setup();
+  const { view, plugin, sent } = await setup(false);
   try {
     await writeFile(join(root, 'cli.mjs'), `
       if (process.argv[2] === 'probe') console.log(JSON.stringify([{ agent:'codex',available:true,version:'1.3.4',models:[],access:'full' }]));
@@ -621,26 +486,25 @@ test('missing local note never creates a file; repeated refresh does not duplica
   try {
     view.contentEl.querySelectorAll('.obsb-body a')[2].click();
     assert.equal(opened.length, 0);
-    await view.refresh(); await view.refresh();
+    await view.connect(); await view.connect();
     assert.equal(view.contentEl.querySelectorAll('.obsb-message').length, 1);
   } finally { await view.onClose(); view.unload(); }
 });
-test('commands use command API and failed sends retain the user draft', async () => {
-  const { view, sent } = await setup();
+test('服务器命令不会覆盖草稿或自动执行，网络失败后可以重试', async () => {
+  const { view, plugin, sent } = await setup();
+  const choose = () => { view.commands.value = 'history'; view.commands.dispatchEvent(new dom.window.Event('change')); };
   try {
-    const input = view.contentEl.querySelector('textarea');
-    input.value = '/run-nightly'; await view.send();
-    assert.deepEqual(sent[0], { id: 'ses_one', name: 'run-nightly', text: '' });
-    await view.refresh(); input.value = '/unknown';
-    await assert.rejects(() => view.send(), /没有这个命令/);
-    assert.equal(input.value, '/unknown');
+    view.input.value = '草稿'; choose(); assert.equal(view.input.value, '草稿');
+    view.input.value = ''; choose(); assert.equal(view.input.value, '/history ');
+    assert.deepEqual(sent, []);
+    const turn = plugin.account.turn;
+    plugin.account.turn = async () => { throw new Error('offline'); };
+    await assert.rejects(view.send(), /offline/);
+    assert.equal(view.input.value, '/history ');
+    plugin.account.turn = turn;
+    await view.send();
+    assert.deepEqual(sent, [{ text: '/history' }]);
   } finally { await view.onClose(); view.unload(); }
-});
-test('polling fallback recovers after network failure and closes without leaving timers', async () => {
-  const { view, offline, online } = await setup();
-  offline(); await view.refresh(); assert.equal(view.contentEl.querySelector('.obsb-status').textContent, 'offline');
-  online(); await view.refresh(); assert.equal(view.contentEl.querySelector('.obsb-status').textContent, '已连接');
-  await view.onClose(); view.unload();
 });
 test('sidebar context uses the last Markdown editor and sends selection with vault-relative path', async () => {
   const { view, plugin, sent } = await setup();
@@ -649,7 +513,7 @@ test('sidebar context uses the last Markdown editor and sends selection with vau
     assert.equal(plugin.currentNote().selection, '选中的材料');
     view.attach({ path: 'Raw/笔记.md', selection: '选中的材料' });
     view.contentEl.querySelector('textarea').value = '解释这段'; await view.send();
-    assert.equal(sent[0].text.includes('vault/Raw/笔记.md'), true);
+    assert.equal(sent[0].text.includes('Raw/笔记.md'), true);
     assert.equal(sent[0].text.includes('选中的材料'), true);
   } finally { await view.onClose(); view.unload(); }
 });
@@ -667,7 +531,7 @@ test('Enter, Ctrl+Enter and Cmd+Enter send; Shift+Enter preserves newline', asyn
     for (const options of [{}, { ctrlKey: true }, { metaKey: true }]) {
       input.value = '快捷键发送'; assert.equal(press(options).defaultPrevented, true);
       await new Promise(resolve => setTimeout(resolve, 0));
-      await view.refresh();
+      await view.connect();
     }
     assert.equal(sent.length, 3); assert.equal(input.value, '');
   } finally { await view.onClose(); view.unload(); }
@@ -691,32 +555,6 @@ test('IME confirmation Enter never sends, including legacy mobile events', async
   } finally { await view.onClose(); view.unload(); }
 });
 
-test('refresh updates server-generated title without losing dropdown history or selection', async () => {
-  const { view } = await setup();
-  try {
-    const select = view.contentEl.querySelector('select[aria-label="服务器会话"]');
-    select.createEl('option', { text: '更早会话', value: 'ses_older' });
-    view.client.session = async () => ({ id: 'ses_one', title: '宝宝饮食记录' });
-    await view.refresh();
-    assert.equal(select.selectedOptions[0].textContent, '宝宝饮食记录');
-    assert.equal(select.value, 'ses_one');
-    assert.ok(Array.from(select.options).some(item => item.value === 'ses_older'));
-    view.client.session = async () => { throw new Error('title unavailable'); };
-    await view.refresh();
-    assert.equal(view.contentEl.querySelector('.obsb-status').textContent, '已连接');
-  } finally { await view.onClose(); view.unload(); }
-});
-
-test('new sessions never send a fixed timestamp title', async () => {
-  const { view } = await setup();
-  const calls = [];
-  view.client.create = async (...args) => { calls.push(args); return { id: 'ses_one' }; };
-  try {
-    await view.newSession(); await view.newSessionForSend();
-    assert.deepEqual(calls, [[], []]);
-  } finally { await view.onClose(); view.unload(); }
-});
-
 test('unchanged refresh preserves selected text and message nodes', async () => {
   const { view } = await setup();
   document.body.appendChild(view.contentEl);
@@ -725,76 +563,21 @@ test('unchanged refresh preserves selected text and message nodes', async () => 
   const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
   const selected = selection.toString(); assert.ok(selected);
   try {
-    await view.refresh(); await view.refresh();
+    await view.connect(); await view.connect();
     assert.equal(view.contentEl.querySelector('.obsb-body'), body);
     assert.equal(selection.toString(), selected);
   } finally { selection.removeAllRanges(); await view.onClose(); view.unload(); view.contentEl.remove(); }
 });
 
-test('copy button copies original Markdown without tool status or reasoning', async () => {
-  const { view, messages } = await setup();
+test('copy button copies original Markdown', async () => {
+  const { view, initial } = await setup();
   const copied = [];
   Object.defineProperty(window.navigator, 'clipboard', { configurable: true, value: { writeText: async text => { copied.push(text); } } });
   try {
-    messages[0].content.push({ type: 'reasoning', text: '不复制的思考' }, { type: 'tool', name: 'read', state: { status: 'completed' } });
-    await view.refresh();
     view.contentEl.querySelector('.obsb-copy').click();
     await new Promise(resolve => setTimeout(resolve, 0));
-    assert.deepEqual(copied, [messages[0].content[0].text]);
+    assert.deepEqual(copied, [initial]);
   } finally { delete window.navigator.clipboard; await view.onClose(); view.unload(); }
-});
-
-test('file changes render server patches literally with counts, line numbers and stable folding', async () => {
-  const { view, messages } = await setup();
-  messages[0].content.push({ type: 'tool', name: 'edit', state: { status: 'completed', metadata: { files: [
-    { file: 'vault/Raw/笔记.md', additions: 1, deletions: 1, patch: 'Index: vault/Raw/笔记.md\n--- old\n+++ new\n@@ -28,2 +28,2 @@\n 保留\n-原文\n+<img src=x onerror=alert(1)>' },
-  ] } } });
-  try {
-    await view.refresh();
-    const card = view.contentEl.querySelector('.obsb-change');
-    assert.equal(card.open, true);
-    assert.match(card.querySelector('summary').textContent, /vault\/Raw\/笔记.md\+1−1/);
-    assert.equal(card.querySelector('img'), null);
-    assert.equal(card.querySelector('.obsb-diff-add .obsb-diff-text').textContent, '+<img src=x onerror=alert(1)>');
-    assert.deepEqual([...card.querySelector('.obsb-diff-delete').querySelectorAll('.obsb-diff-number')].map(el => el.textContent), ['29', '']);
-    assert.deepEqual([...card.querySelector('.obsb-diff-add').querySelectorAll('.obsb-diff-number')].map(el => el.textContent), ['', '29']);
-    card.open = false; await view.refresh();
-    assert.equal(view.contentEl.querySelector('.obsb-change'), card); assert.equal(card.open, false);
-  } finally { await view.onClose(); view.unload(); }
-});
-
-test('file records handle multiple files, absent patches, errors and server truncation', async () => {
-  const { view, messages } = await setup();
-  messages[0].content.push(
-    { type: 'tool', name: 'apply_patch', state: { status: 'completed', metadata: { truncated: true, files: [
-      { file: 'vault/Raw/新增.md', patch: '@@ -0,0 +1 @@\n+新增', additions: 1, deletions: 0 },
-      { file: 'vault/Raw/删除.md', status: 'deleted', additions: 0, deletions: 2 },
-    ] } } },
-    { type: 'tool', name: 'edit', state: { status: 'error', metadata: { files: [{ file: '失败.md', patch: '+失败' }] } } },
-    { type: 'tool', name: 'read', state: { status: 'completed' } },
-  );
-  try {
-    await view.refresh();
-    assert.equal(view.contentEl.querySelectorAll('.obsb-change').length, 2);
-    assert.match(view.contentEl.textContent, /服务器未提供逐行差异/);
-    assert.match(view.contentEl.textContent, /服务器返回的修改记录已截断/);
-    assert.equal(view.contentEl.querySelector('.obsb-diff-add .obsb-diff-number:nth-child(2)').textContent, '1');
-  } finally { await view.onClose(); view.unload(); }
-});
-
-test('long patches are folded and bounded; streaming text retains tool change records', async () => {
-  const { view, messages } = await setup();
-  messages[0].content.push({ type: 'tool', name: 'write', state: { status: 'completed', metadata: { files: [
-    { file: 'vault/Raw/长文.md', patch: '@@ -0,0 +1,600 @@\n' + Array.from({ length: 600 }, (_, i) => '+' + i).join('\n'), additions: 600, deletions: 0 },
-  ] } } });
-  view.previews.set('msg_one', { id: 'msg_one', text: '更长的流式回答'.repeat(30), ordinal: 0, created: 1 });
-  try {
-    await view.renderMessages();
-    const card = view.contentEl.querySelector('.obsb-change');
-    assert.ok(card); assert.equal(card.open, false);
-    assert.equal(card.querySelectorAll('.obsb-diff-line').length, 500);
-    assert.match(card.textContent, /仅显示前 500 行/);
-  } finally { await view.onClose(); view.unload(); }
 });
 
 test('mobile composer clears floating navbar and keyboard without double-counting existing space', async () => {
@@ -868,17 +651,18 @@ test('mobile navbar hide rule applies only to the active chat leaf and restores 
   } finally { fixture.remove(); document.body.classList.remove('is-mobile'); }
 });
 
-test('closing the chat detaches its own leaf and clears local polling without deleting or stopping the server session', async () => {
-  const { view, client, sessions } = await setup(); let detached = 0; let closing;
-  client.remove = async () => { throw new Error('Closing must not delete history'); };
-  client.interrupt = async () => { throw new Error('Closing must not interrupt the agent'); };
+test('closing the chat stops its running NAS request and detaches the leaf', async () => {
+  const { view, plugin } = await setup(); let detached = 0; let closing;
+  const stopped = [];
+  plugin.account.stop = async id => stopped.push(id);
+  view.runningId = 'running';
   view.leaf.detach = () => { detached++; closing = view.onClose(); };
   const close = view.contentEl.querySelector('button[aria-label="关闭 AI 管家"]');
   try {
     assert.ok(close); close.click(); await tick(); await closing;
     assert.equal(detached, 1); assert.equal(close.disabled, true);
-    assert.equal(view.closed, true); assert.equal(view.stream?.signal.aborted, true);
-    assert.equal(sessions.length, 1);
+    assert.equal(view.closed, true);
+    assert.deepEqual(stopped, ['running']);
   } finally { await view.onClose(); view.unload(); }
 });
 
@@ -894,4 +678,55 @@ test('clipboard fallback reports failure and restores selection and focus', asyn
     await assert.rejects(() => copyMessage('完整回答', document), /复制失败/);
     assert.equal(document.querySelector('textarea'), null);
   } finally { delete window.navigator.clipboard; delete document.execCommand; input.remove(); }
+});
+
+test('桌面只展示检测成功的 CLI，刷新适应安装和卸载，保留本地草稿', async () => {
+  const {view, plugin} = await setup();
+  try {
+    const values = () => [...view.mode.options].map(o => o.value);
+    plugin.local.discover = async () => [{ agent: 'codex', version: '1.2.3', models: [] }];
+    await view.connect();
+    assert.deepEqual(values(), ['server', 'codex']);
+    await switchAgent(view, 'codex');
+    view.input.value = '本地草稿';
+    plugin.local.discover = async () => [];
+    await view.connect();
+    assert.deepEqual(values(), ['server']);
+    assert.equal(view.input.value, '本地草稿');
+    assert.ok(view.sendButton.disabled);
+    await switchAgent(view, 'server');
+    assert.equal(view.input.value, '');
+  } finally { await view.onClose(); view.unload(); }
+});
+
+test('首次安装 Core 与切换源码后自动重查本机，保留服务器对话和输入', async () => {
+  const { installCore, selectSource } = await import('../.test-build/main.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'obsb-core-refresh-'));
+  const { view, plugin } = await setup();
+  const original = window.require;
+  const load = createRequire(import.meta.url);
+  try {
+    view.chatId = 'ongoing';
+    view.input.value = '未发送';
+    const values = () => [...view.mode.options].map(o => o.value);
+    plugin.local.discover = async () => [];
+    await view.connect();
+    assert.deepEqual(values(), ['server']);
+    window.require = name => name === 'node:process' ? { env: { LOCALAPPDATA: dir } } : load(name);
+    plugin.local.discover = async () => [{ agent: 'codebuddy', version: '1.2.3', models: [] }];
+    installCore({ saveLocalStorage() {} }, { 'cli.mjs': '' }, 'a'.repeat(64));
+    await tick();
+    assert.deepEqual(values(), ['server', 'codebuddy']);
+    plugin.local.discover = async () => [{ agent: 'codex', version: '1.2.3', models: [] }];
+    selectSource(dir);
+    await tick();
+    assert.deepEqual(values(), ['server', 'codex']);
+    assert.equal(view.input.value, '未发送');
+    assert.equal(view.chatId, 'ongoing');
+  } finally {
+    await view.onClose(); view.unload();
+    selectSource(undefined);
+    window.require = original;
+    await rm(dir, { recursive: true, force: true });
+  }
 });

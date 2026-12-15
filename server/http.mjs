@@ -1,7 +1,9 @@
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
-import { validName, validId, personalSkills } from './store.mjs';
+import { readFile } from 'node:fs/promises';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { validName, validRole, validId, validNewPassword, personalSkills } from './store.mjs';
 import { skillName, skillHash, skillText } from './skills.mjs';
+import { signup } from './signup.mjs';
 import { liveSync } from './livesync.mjs';
 import { runNightly, nightlyText } from './nightly.mjs';
 import { installer, releaseStore } from './releases.mjs';
@@ -11,6 +13,9 @@ class HttpError extends Error {
 }
 function check(ok, status = 400, message = '请求参数不正确') {
   if (!ok) throw new HttpError(status, message);
+}
+function checkNewPassword(next) {
+  check(validNewPassword(next), 400, '新密码需为 8 至 256 个字符，包含英文字母和数字');
 }
 function send(res, status, data) {
   if (res.destroyed) return;
@@ -33,18 +38,32 @@ async function body(req, allowed) {
   return value;
 }
 
-export function createApi(store, runner, syncPort, syncHost) {
+export function createApi(store, runner, syncPort, syncHost, install) {
   const sync = liveSync(store, syncPort, syncHost);
   const releases = releaseStore(store.root);
   const active = new Map();
+  const onboarding = signup(store, install, active);
+  const sessions = new Map();
   const nightly = new Map();
   const previews = new Map();
   // Two native HTTP requests may arrive out of order on mobile networks.
   // Remember at most one early cancellation per authenticated device.
   const earlyStops = new Map();
+  function disconnect(id, device) {
+    sync.check();
+    const task = active.get(id);
+    if (task && (!device || device === task.device)) task.controller.abort();
+    if (!device) for (const [key, session] of sessions) if (session.owner === id) sessions.delete(key);
+  }
   let logins = 0, attempts = 0, reset = 0;
+  function beginPasswordCheck() {
+    if (Date.now() >= reset) { attempts = 0; reset = Date.now() + 60000; }
+    check(logins < 2 && attempts < 20, 429, '请稍后再试');
+    logins++; attempts++;
+  }
   const expire = setInterval(() => {
     sync.check();
+    for (const [key, session] of sessions) if (session.expires <= Date.now() || !store.isAdmin(session.owner)) sessions.delete(key);
     for (const [device, job] of previews) if (job.until < Date.now()) previews.delete(device);
     for (const [device, job] of nightly) {
       if (job.until < Date.now()) nightly.delete(device);
@@ -74,28 +93,200 @@ export function createApi(store, runner, syncPort, syncHost) {
 <p>先安装 Obsidian，建议使用 1.11.4 或更高版本。加入已有同步时请使用独立空库。</p>
 <a href="/install/OBSB.zip">下载空白库</a><p>解压到新目录，在 Obsidian 中打开包含 .obsidian 的文件夹。确认来源可信后启用插件。</p>
 <a href="/install/obsb-chat.zip">仅下载管家</a><p>将 obsb-chat 文件夹解压到 .obsidian/plugins 下并启用管家。已有笔记请先备份，仅可接入全新空白同步库。保留原有 Git 与同步配置的库需要单独迁移。</p>
-<p>打开「AI 管家 → 账号与设备」，服务器地址填写本页网址去掉 /install 的部分。登录后从 NAS 获取配套组件。桌面本地对话还需安装 Node.js 和对应的 CLI。</p>
+<p>打开「AI 管家 → 账号与设备」，核对服务器地址与本页网址去掉 /install 后一致。空白库会预填地址。登录后从 NAS 获取配套组件。桌面本地对话还需安装 Node.js 和对应的 CLI。</p>
 ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家无法启动时如何恢复</summary><p>请先让管理员回退推荐版本。退出 Obsidian 后，把压缩包中的三个文件覆盖到 .obsidian/plugins/obsb-chat，保留 data.json 和其他文件。</p><a href="/install/previous.zip">下载上版管家</a><p>管理员已回退时，请使用上方「仅下载管家」。</p></details>' : ''}</html>`);
       }
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', 'attachment; filename="' + req.url.split('/').pop() + '"');
-      return res.end(installer(pack, route.endsWith('/OBSB.zip')));
+      return res.end(installer(pack, route.endsWith('/OBSB.zip'), req.headers['x-obsb-install-origin']));
     }
     if (req.url.startsWith('/v1/couch/')) return sync.proxy(req, res);
-    if (route === 'POST /v1/login') {
-      const { name, password, label } = await body(req, ['name', 'password', 'label']);
+    if (['GET /admin', 'GET /admin/', 'GET /admin/app.js', 'GET /admin/style.css'].includes(route)) {
+      const [file, type] = route.endsWith('.js') ? ['app.js', 'text/javascript'] :
+        route.endsWith('.css') ? ['style.css', 'text/css'] : ['index.html', 'text/html'];
+      const page = await readFile(new URL('./admin/' + file, import.meta.url));
+      res.writeHead(200, {
+        'Content-Type': type + '; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+      });
+      return res.end(page);
+    }
+    if (route === 'POST /v1/login' || route === 'POST /admin/login') {
+      const admin = route === 'POST /admin/login';
+      const { name, password, label } = await body(req, admin ? ['name', 'password'] : ['name', 'password', 'label']);
       check(validName(name) && typeof password === 'string' && password.length <= 256 &&
-        typeof label === 'string' && label.trim() && label.length <= 80);
-      if (Date.now() >= reset) { attempts = 0; reset = Date.now() + 60000; }
-      check(logins < 2 && attempts < 20, 429, '请稍后登录');
-      logins++; attempts++;
+        (admin || (typeof label === 'string' && label.trim() && label.length <= 80)));
+      beginPasswordCheck();
       try {
+        if (admin) {
+          const owner = await store.verify(name, password);
+          check(owner && store.isAdmin(owner), 401, '请使用有效的管理员账号和密码');
+          const token = randomBytes(32).toString('base64url');
+          const expires = Date.now() + 1800000;
+          sessions.set(token, { owner, name, expires });
+          return send(res, 200, { token, expires });
+        }
         const result = await store.login(name, password, label.trim());
         check(result, 401, '账号或密码错误');
         return send(res, 200, result);
       } finally { logins--; }
     }
     const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization)?.[1];
+    if (route === 'POST /admin/logout') {
+      sessions.delete(token);
+      return send(res, 200, { ok: true });
+    }
+    if (['GET /admin/accounts', 'POST /admin/accounts', 'GET /admin/agents', 'POST /admin/password'].includes(route)) {
+      const authorize = () => {
+        const session = sessions.get(token);
+        check(session && session.expires > Date.now(), 401, '请重新登录后台');
+        if (!store.isAdmin(session.owner)) {
+          sessions.delete(token);
+          throw new HttpError(401, '管理员权限已撤销，请重新登录');
+        }
+        return session.owner;
+      };
+      const owner = authorize();
+      const verifyAdmin = async password => {
+        check(typeof password === 'string' && password.length > 0 && password.length <= 256);
+        check(await store.verify(sessions.get(token).name, password) === owner, 400, '管理员密码不正确');
+        authorize();
+      };
+      if (route === 'POST /admin/password') {
+        const { current, next } = await body(req, ['current', 'next']);
+        authorize();
+        check(typeof current === 'string' && current.length > 0 && current.length <= 256);
+        checkNewPassword(next);
+        check(current !== next, 400, '新密码不能与当前密码相同');
+        beginPasswordCheck();
+        try {
+          check(await store.changePassword(owner, current, next, authorize), 400, '当前密码不正确，请重新输入');
+        } finally { logins--; }
+        for (const [key, session] of sessions) if (session.owner === owner) sessions.delete(key);
+        return send(res, 200, { ok: true });
+      }
+      if (route === 'GET /admin/agents') {
+        const agents = await runner.sharedAgents?.() ?? [];
+        authorize();
+        return send(res, 200, agents);
+      }
+      if (req.method === 'GET') {
+        return send(res, 200, store.accounts().map(row => ({
+          id: row.id, name: row.name, role: row.role, self: row.id === owner, devices: row.devices,
+          status: row.status, changed: row.changed, deviceList: store.devices(row.id),
+          sync: !store.pendingSync(row.id) && sync.configured(row.id), usage: store.usage(row.id), ...onboarding.summary(row.id)
+        })));
+      }
+      const data = await body(req, ['action', 'name', 'role', 'id', 'confirm', 'password', 'device', 'next']);
+      authorize();
+      check(validName(data.name));
+      const fields = (...keys) => check(Object.keys(data).every(k => ['action','name',...keys].includes(k)));
+      if (data.action === 'create') {
+        fields('role');
+        check(!('role' in data) || validRole(data.role));
+        try {
+          const { name, password } = await store.add(data.name, data.role, authorize, !!install);
+          onboarding.prepare(name);
+          return send(res, 201, { name, password });
+        } catch (error) {
+          if (error.message === '账号已存在') throw new HttpError(409, '账号已存在');
+          throw error;
+        }
+      }
+      const { id, name, action } = data;
+      check(['sync', 'role', 'disable', 'enable', 'delete', 'restore', 'purge', 'pause', 'revoke', 'reset-password'].includes(action));
+      let target;
+      try { target = store.owner(name); } catch { throw new HttpError(404, '账号不存在'); }
+      check(validId(id) && target === id, 409, '账号已变化，请刷新后重试');
+      const state = store.status(id);
+      if (action === 'reset-password') {
+        fields('id', 'password', 'next');
+        check(id !== owner, 400, '请通过顶部的「修改密码」修改自己的密码');
+        check(state !== 'deleted', 409, '请先从回收站恢复账号');
+        checkNewPassword(data.next);
+        beginPasswordCheck();
+        try {
+          await verifyAdmin(data.password);
+          const changed = await store.resetPassword(id, data.next, () => {
+            authorize();
+            check(store.status(id) === state, 409, '账号状态已变化，请刷新');
+          });
+          check(changed, 409, '账号或密码已变化，请刷新后重试');
+          disconnect(id);
+          return send(res, 200, { ok: true });
+        } finally { logins--; }
+      }
+      if (action === 'revoke') {
+        fields('id', 'device');
+        check(validId(data.device) && store.revoke(id, data.device), 404, '设备不存在或已撤销');
+        disconnect(id, data.device);
+        return send(res, 200, { revoked: true });
+      }
+      if (action === 'sync') {
+        fields('id');
+        check(state === 'active', 409, '请先启用账号');
+        check(install, 503, '当前部署未启用自动同步');
+        check(onboarding.prepare(data.name), 409, '账号正在处理其他任务');
+        return send(res, 202, { state: 'starting' });
+      }
+      check(id !== owner, 400, '不能修改自己的角色、停用或删除自己的账号');
+      if (action !== 'role') {
+        const extra = action === 'purge' ? ['confirm', 'password'] : action === 'delete' ? ['confirm'] : [];
+        fields('id', ...extra);
+        const available = () => {
+          authorize();
+          check(!onboarding.busy(id), 409, '同步服务正在切换，请稍后重试');
+          check(store.status(id) === state, 409, '账号状态已变化，请刷新');
+        };
+        available();
+        if (action === 'delete' || action === 'purge') check(data.confirm === name, 400, '确认账号名不一致');
+        if (action === 'enable' || action === 'purge') check(!active.has(id), 409, '请等待任务结束');
+        if (action === 'purge') {
+          check(state === 'deleted', 409, '请先将账号移入回收站');
+          beginPasswordCheck();
+          try {
+            await verifyAdmin(data.password);
+          } finally { logins--; }
+          available();
+        }
+        if (action === 'purge' || action === 'pause') {
+          check(state !== 'active', 409, '账号仍在使用');
+          check(await onboarding.pause(id), 503, '同步进程未能停止，请检查后重试');
+          available();
+          if (action === 'pause') return send(res, 200, { status: state });
+        }
+        let status;
+        try { status = store.changeStatus(name, id, action, available); }
+        catch (error) {
+          if (error.message === '账号状态已变化') throw new HttpError(409, '账号状态已变化，请刷新');
+          throw error;
+        }
+        disconnect(id);
+        if (status === 'purged') onboarding.forget(id);
+        if (status === 'active' && (sync.configured(id) || store.pendingSync(id))) onboarding.prepare(name);
+        if (action === 'disable' || action === 'delete') {
+          const paused = await onboarding.pause(id);
+          return send(res, 200, { status, paused });
+        }
+        return send(res, 200, { status });
+      }
+      fields('id', 'role');
+      check(state !== 'deleted', 409, '请先恢复账号');
+      check(validRole(data.role));
+      try {
+        const target = store.setRole(data.name, data.role, id => {
+          check(authorize() !== id, 400, '不能修改自己的角色，请由其他管理员操作');
+        });
+        if (data.role !== 'admin') {
+          for (const [key, session] of sessions) if (session.owner === target) sessions.delete(key);
+        }
+      } catch (error) {
+        if (error.message === '账号不存在') throw new HttpError(404, '账号不存在');
+        throw error;
+      }
+      return send(res, 200, { name: data.name, role: data.role });
+    }
     const user = token && store.auth(token);
     check(user, 401, '请重新登录');
     const { id, device } = user;
@@ -143,6 +334,10 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
       check(data, 404, '未找到对应的发行包');
       return send(res, 200, data);
     }
+    if (req.url === '/v1/livesync' && store.pendingSync(id)) {
+      if (req.method === 'GET') return send(res, 200, null);
+      throw new HttpError(503, '等待管理员完成同步开通');
+    }
     if (route === 'GET /v1/livesync') return send(res, 200, sync.settings(user));
     if (route === 'POST /v1/livesync') {
       const { source } = await body(req, ['source']);
@@ -159,9 +354,7 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
     if (req.method === 'DELETE' && req.url.startsWith('/v1/devices/')) {
       const target = req.url.slice('/v1/devices/'.length);
       check(validId(target) && store.revoke(id, target), 404, '设备不存在');
-      sync.check();
-      const task = active.get(id);
-      if (task?.device === target) task.controller.abort();
+      disconnect(id, target);
       return send(res, 200, { revoked: true });
     }
     // Obsidian requestUrl cannot abort a request on every platform. A late
@@ -194,7 +387,7 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
     const chat = chatId ? store.chat(device, chatId) : { cursor: null, history: [] };
     check(chat, 404, '会话不存在');
     // Serialize all writes to one vault, including calls from different devices.
-    check(!active.has(id), 409, '本人的知识库已有任务运行');
+    check(!active.has(id) && !store.pendingSync(id) && !onboarding.busy(id), 409, '本人的知识库已有任务运行');
     const key = chatId ?? randomUUID();
     const controller = new AbortController();
     const { signal } = controller;
@@ -291,6 +484,6 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
     });
   });
   server.once('close', () => clearInterval(expire));
-  server.cancelAll = () => { sync.cancel(); for (const task of active.values()) task.controller.abort(); };
+  server.cancelAll = () => { sessions.clear(); sync.cancel(); for (const task of active.values()) task.controller.abort(); };
   return server;
 }

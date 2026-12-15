@@ -4,7 +4,7 @@ import { isIPv4 } from 'node:net';
 // For a same-host TLS proxy whose existing upstream is a specific NAS address.
 const { RELAY_IP: ip, RELAY_HOST: host } = process.env;
 if (!isIPv4(ip) || ip === '0.0.0.0' || !host) throw new Error('Set RELAY_IP and RELAY_HOST');
-const routes = /^(GET \/v1\/(me|agents|devices|livesync|preferences|skills|nightly)|POST \/v1\/(login|turn|stop|preferences|skills|livesync)|DELETE \/v1\/devices\/[0-9a-f-]{36})$/;
+const routes = /^(GET \/admin\/(accounts|agents)|POST \/admin\/(login|accounts|logout|password)|GET \/v1\/(me|agents|devices|livesync|preferences|skills|nightly)|POST \/v1\/(login|turn|stop|preferences|skills|livesync)|DELETE \/v1\/devices\/[0-9a-f-]{36})$/;
 const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -12,9 +12,11 @@ const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, (r
   const reject = code => res.writeHead(code).end('{}');
   if (req.headers.host !== host) return reject(421);
   const sync = req.url.startsWith('/v1/couch/');
-  const download = req.method === 'GET' && /^\/(install(\/(OBSB|obsb-chat|previous)\.zip)?|v1\/releases(\/[a-f0-9]{64})?)$/.test(req.url);
+  const download = req.method === 'GET' && /^\/(admin(\/|\/app\.js|\/style\.css)?|install(\/(OBSB|obsb-chat|previous)\.zip)?|v1\/releases(\/[a-f0-9]{64})?)$/.test(req.url);
   if (!sync && !download && !routes.test(req.method + ' ' + req.url)) return reject(404);
   const headers = {};
+  // Never forward a client-supplied origin. The TLS host is pinned above.
+  if (download && req.url === '/install/OBSB.zip') headers['x-obsb-install-origin'] = 'https://' + host;
   if (req.headers.authorization) headers.authorization = req.headers.authorization;
   if (req.headers['content-type']) headers['content-type'] = req.headers['content-type'];
   if (sync || download) {
@@ -23,7 +25,7 @@ const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, (r
     }
     const remote = request({ host: '127.0.0.1', port: 14160, path: req.url,
       method: req.method, headers, agent: false }, reply => {
-      for (const key of ['content-type', 'etag', 'content-disposition', 'content-security-policy', 'x-content-type-options']) {
+      for (const key of ['content-type', 'etag', 'content-disposition', 'referrer-policy', 'content-security-policy', 'x-content-type-options']) {
         if (reply.headers[key]) res.setHeader(key, reply.headers[key]);
       }
       res.writeHead(reply.statusCode);

@@ -1,4 +1,30 @@
-# GitHub 单仓库发布与迁移
+# GitHub 发布与 NAS 分发
+
+## 日常 Git
+
+公共框架仓库为 `zfyu222/OBSB`，默认分支为 `main`。Windows 开发者用自己的 GitHub 身份操作工作副本。NAS 负责检查和缓存固定仓库的发行包。普通设备只向 NAS 请求程序文件。请勿将个人数据、设备凭据、私钥或登录缓存提交到公共仓库。
+
+## 插件发布
+
+管家源码在 `plugins/obsb-chat/`。根目录与插件目录的 `manifest.json`、`versions.json` 及 npm 版本需保持一致。推送源码不会自动发布。
+
+1. 在管家目录按[构建说明](../plugins/obsb-chat/README.md#构建与安装)检查、测试和打包。
+2. 发布时使用与 manifest 相同的版本 tag，不加 `v`。工作流 `.github/workflows/plugin-release.yml` 会上传 `main.js`、`manifest.json`、`styles.css` 和 `obsb-core.json`。核对 Release 附件和校验摘要。
+3. NAS 每 6 小时检查一次。需要立即刷新时，在独立部署目录执行 `sh preview.sh refresh`，通过 `sh preview.sh releases` 核对最终清单。预览版、稳定版及故障回退规则见 [NAS 分发](../deploy/nas-preview/README.md#nas-安装包与更新)。
+4. 客户端在启动和运行期间每小时向 NAS 检查，安装后核对实际加载版本。首次使用请参阅[初始化说明](Obsidian初始化配置.md)。
+
+## 思维导图 fork 的独立发布
+
+2026-10-12 纳入项目维护的 Enhancing Mindmap 使用 `zfyu222/obsidian-enhancing-mindmap` 独立 fork，沿用上游许可证。它不在 `plugins/obsb-chat/`，也不使用 OBSB 的根 manifest、tag 或本仓库的发布工作流。
+具体操作见[维护 Skill](../.opencode/skills/mindmap-plugin-maintenance/SKILL.md)和[维护文档](思维导图插件维护.md)。
+
+## 任务管理插件的独立发布
+
+任务插件源码在 `plugins/obsb-tasks/`，发行镜像为 `zfyu222/obsb-tasks`。按[发行路由](../.opencode/skills/plugin-release-routing/SKILL.md)分别处理主库源码、发行镜像和对应版本 tag。独立工作流提供三个插件文件，NAS 读取通过校验的发行版。
+
+## 历史发布记录
+
+以下记录保留当时的版本、校验及验收信息。当前设备统一按本文开头的 NAS 流程安装和更新。
 
 2026-12-02 [0.3.13 Release](https://github.com/zfyu222/obsb-tasks/releases/tag/0.3.13) 已发布。主库源码提交 `0f45d5c`，发行镜像提交 `1085b90`。[CI](https://github.com/zfyu222/obsb-tasks/actions/runs/46800261867) 通过 87 项测试、类型检查、构建和实际包检查，三个安装附件下载 SHA-256 与本地一致。任务导图扩大横向展开、收紧同组任务、增加子树间距，连线和小圆点对齐行中部，领域采用灰色层级字重，完成按钮显示小复选框。布局核心任务适配修改已保留 MIT 来源说明。实际包浏览器验证混合状态密集示例、点击完成和折叠并截图，Obsidian／Android 实机待验收。BRAT 更新后重新加载并重开面板生效。
 
@@ -18,35 +44,6 @@
 
 迁移前扫描了全部历史对象，与本地当前已知密码/Token/Key 比对，并检查私钥和 GitHub Token 特征，未命中。此检查不等于证明所有历史信息均无敏感性；历史部署域名、内网地址、用户名和机器路径仍随框架文档公开。插件新安装不再预填个人 NAS 地址，已有设备设置保留。
 
-## 日常 Git
-
-- Windows `origin` 使用 `https://github.com/zfyu222/OBSB.git`，通过本机 GitHub CLI 登录凭据推送。
-- NAS 同一 `origin` 通过 HTTPS 拉取公开仓库，通过仅此仓库可写的 SSH deploy key 推送。私钥只放在 `runtime/opencode/.ssh/`，不在公开源码或 vault 中。
-- `brain-agent` 需要 `openssh-client` 及 UID 1026 的用户记录（OpenSSH 不能只使用无 passwd 条目的数字 UID）；Dockerfile 已纳入，当前容器也已补齐，未来重新构建镜像后仍保留。
-- 腾讯 Git Token 不用于 GitHub，不把本机 GitHub 全账号 Token 复制到 NAS。
-
-## 插件发布
-
-插件仍在 `plugins/obsb-chat/`；根目录 `manifest.json`、`versions.json` 是发布入口，与插件目录一致，构建时强制校验。发布 tag、Release 名称和 manifest 版本一致，不加 `v`。
-
-运行插件编译与测试、提交并推送后，推送对应版本 tag，例如 `0.1.4`。`.github/workflows/plugin-release.yml` 在 GitHub 上构建验证，并把三个未压缩文件作为 Release 附件上传。BRAT 直接安装这些附件，不读取整个框架工程。
-
-新用户在社区安装 BRAT → Add Beta Plugin → 填写 `https://github.com/zfyu222/OBSB` → 安装并启用。插件仅为现有 OpenCode 2.x 的客户端，每人填写自己的服务连接设置，不分享 NAS 密码或 DeepSeek Key。
-
-当前未申请官方社区目录，也未替用户选择项目整体的开源许可证；若申请社区发布，再确认许可证和移动端验收。
-
-## 思维导图 fork 的独立发布
-
-2026-10-12 纳入项目维护的 Enhancing Mindmap 使用 `zfyu222/obsidian-enhancing-mindmap` 独立 fork，沿用上游许可证。它不在 `plugins/obsb-chat/`，也不使用 OBSB 的根 manifest、tag 或本仓库的发布工作流。
-源码和 Release 在 fork，本项目通过[维护 Skill](../.opencode/skills/mindmap-plugin-maintenance/SKILL.md)按需加载[维护文档](思维导图插件维护.md)。BRAT 添加的是 `zfyu222/obsidian-enhancing-mindmap`，首版 `0.2.6-beta.1` 已发布；AI 管家的 BRAT 仓库仍为 `zfyu222/OBSB`。
-
-## 任务管理插件的独立发布
-
-2026-10-26 用户要求提交 Git 并提供 BRAT 更新。任务插件 ID 为 `obsb-tasks`，BRAT 仓库为 `zfyu222/obsb-tasks`，与 AI 管家、思维导图分别发行，根 manifest 和 tag 不混用。
-
-开发主源在本仓库 `plugins/obsb-tasks/`，通过插件的 `scripts/export-release.mjs` 白名单导出到独立发行镜像。本机镜像位于被主工程忽略的 `runtime/obsb-tasks-release/`；不在插件目录中嵌入另一个 Git 仓库，也不导出 vault、框架、运行数据或秘密。独立仓库包含根 manifest、versions、构建源码与发布工作流，可以独立复现构建。
-
-独立发行仓库提交并推送后，推送与 manifest 一致的版本 tag。独立仓库 `.github/workflows/release.yml` 运行检查、测试、构建，上传三个未压缩安装附件。BRAT 添加 `https://github.com/zfyu222/obsb-tasks`。维护步骤和测试边界见[插件说明](../plugins/obsb-tasks/README.md#git-与-brat-发布维护)。本次发行不代表已在 Windows／Android 安装验收。
 
 首版 [0.1.0 Release](https://github.com/zfyu222/obsb-tasks/releases/tag/0.1.0) 已发布，源码提交 `f19094c49418453c34f0f44b5ebbff2bf08b3e4f`。[发布工作流](https://github.com/zfyu222/obsb-tasks/actions/runs/40315128968) 的 23 项测试、类型检查和构建通过；下载三个 Release 附件核对 SHA-256，均与本地构建一致。主工程当时存在 34 条既有未推送提交，本次保留其推送状态，仅在主工程保存当前任务提交，插件完整源码和 Release 已独立推送。
 

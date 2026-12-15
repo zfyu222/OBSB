@@ -21,7 +21,13 @@ cli=obsidiansb/livesync-cli:1.0.30
 [ "$(docker volume inspect -f '{{index .Labels "org.obsb.pilot"}}' "$volume")" = "$project" ]
 root=$(docker volume inspect -f '{{.Mountpoint}}' "$volume")
 case "$root" in /*/"$volume"/_data) ;; *) exit 1 ;; esac
-docker image inspect "$couch" "$cli" >/dev/null
+# Classic Docker loses RepoDigests across save/load. Accept only the pinned
+# linux/amd64 image configuration from this build's offline archive.
+if ! docker image inspect "$couch" >/dev/null 2>&1; then
+  couch=$project:couch
+  [ "$(docker image inspect -f '{{.Id}}' "$couch")" = sha256:f1dc96c1aa5fb3bce81e88ea68bea50e27c01709a6296e3574579ef24263c18f ] || exit 1
+fi
+docker image inspect "$cli" >/dev/null
 if ! docker network inspect "$network" >/dev/null 2>&1; then
   docker network create --internal --label "$label=$project" "$network" >/dev/null
 fi

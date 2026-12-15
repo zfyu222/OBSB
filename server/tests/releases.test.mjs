@@ -109,6 +109,16 @@ test('初装仅包含管家，包接口验证设备授权并拒绝缓存损坏�
   const base = 'http://127.0.0.1:' + api.address().port;
   const vault = Buffer.from(await (await fetch(base + '/install/OBSB.zip')).arrayBuffer());
   assert.ok(vault.includes('OBSB/.obsidian/community-plugins.json'));
+  const zipFor = async (origin, file = 'OBSB') => Buffer.from(await (await fetch(base + '/install/' + file + '.zip',
+    { headers: { 'x-obsb-install-origin': origin } })).arrayBuffer());
+  assert.ok(!vault.includes('server.json'));
+  const origin = 'https://nas.example:40087';
+  const seeded = await zipFor(origin);
+  assert.ok(seeded.includes('OBSB/.obsidian/plugins/obsb-chat/server.json') && seeded.includes(JSON.stringify({ url: origin })));
+  assert.ok(!(await zipFor(origin, 'obsb-chat')).includes('server.json'));
+  for (const unsafe of ['http://nas.example', 'https://user@nas.example', origin + '/path', origin + '?secret']) {
+    assert.ok(!(await zipFor(unsafe)).includes('server.json'));
+  }
   assert.ok(!vault.includes('data.json') && !vault.includes('obsb-tasks'));
   assert.equal((await fetch(base + '/v1/releases')).status, 401);
   const user = await store.add('alice');

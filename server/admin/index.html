@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OBSB 管理后台</title>
+  <link rel="stylesheet" href="/admin/style.css">
+  <script defer src="/admin/app.js"></script>
+</head>
+<body>
+<header><nav>
+  <div class="brand"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#11675c"/><path d="M7 8l8 3v14l-8-3zm18 0-8 3v14l8-3z" fill="#ecfaf3"/><path d="M21 5v10l-2-1-2 2V7z" fill="#eeb870"/></svg>OBSB <span>管理后台</span></div>
+  <a href="/install" target="_blank" rel="noopener">客户端安装 ↗</a>
+  <button hidden id="change" aria-controls="security" aria-expanded="false">修改密码</button>
+  <button hidden id="logout">退出</button>
+</nav></header>
+<main>
+  <div role="status" id="notice"></div>
+  <section id="signin" class="card">
+    <div class="eyebrow">OBSB · NAS</div>
+    <h1>管理员登录</h1>
+    <p>使用已获管理权限的 OBSB 账号登录。</p>
+    <form id="login" method="post">
+      <label>账号<input id="user" required maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+      <label>密码<input id="password" required type="password" autocomplete="current-password"></label>
+      <button class="primary">登录后台</button>
+    </form>
+    <small>登录仅在本页有效，30 分钟后自动退出。</small>
+  </section>
+  <section hidden id="security" class="card">
+    <h1>修改密码</h1>
+    <p>保存后需要用新密码重新登录后台。已登录的 Obsidian 设备会继续同步。</p>
+    <form id="change-password" method="post">
+      <label>当前账号<input id="account-name" readonly autocomplete="username"></label>
+      <label>当前密码<input id="current" type="password" required maxlength="256" autocomplete="current-password"></label>
+      <label>新密码<input id="next" type="password" required minlength="8" maxlength="256" pattern="(?=.*[A-Za-z])(?=.*[0-9]).{8,}" title="至少 8 个字符，包含英文字母和数字" autocomplete="new-password" aria-describedby="password-hint"></label>
+      <small id="password-hint">至少 8 个字符，包含英文字母和数字。</small>
+      <label>确认新密码<input id="repeat" type="password" required maxlength="256" autocomplete="new-password"></label>
+      <div class="buttons"><button id="save-password" class="primary">保存新密码</button><button type="button" id="back">取消</button></div>
+    </form>
+  </section>
+  <section hidden id="dashboard">
+    <div class="top"><div><h1>账号管理</h1><p id="count"></p></div>
+      <div class="buttons"><button id="refresh">刷新</button><button class="primary" id="new">＋ 创建账号</button></div>
+    </div>
+    <div class="overview" aria-label="账号概览">
+      <div><span>使用中</span><strong id="total-active">—</strong></div>
+      <div><span>有效设备</span><strong id="total-devices">—</strong></div>
+      <div><span>已配置同步</span><strong id="total-sync">—</strong></div>
+      <div><span>待处理</span><strong id="total-attention">—</strong></div>
+    </div>
+    <section class="card service"><strong>NAS 公共 CLI</strong><div id="agents" aria-live="polite"></div></section>
+    <form id="create" class="card" hidden>
+      <label>新账号名<input id="name" required maxlength="32" pattern="[a-z0-9][a-z0-9_\-]{0,31}" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="例如 family"></label>
+      <label>账号角色<select id="new-role" autocomplete="off"></select></label>
+      <button class="primary">确认创建</button><button type="button" id="cancel">取消</button>
+      <small>使用小写字母或数字开头，可包含短横线和下划线。创建后自动开通独立同步库。</small>
+    </form>
+    <section id="created" class="card" hidden>
+      <strong id="created-name"></strong><p>请保存初始密码。清除或离开本页后无法再次查看。</p>
+      <div class="buttons"><input aria-label="初始密码" autocomplete="off" readonly id="secret"><button id="copy">复制密码</button><button id="clear">已保存，清除</button></div>
+    </section>
+    <section class="card directory">
+      <div class="filters">
+        <div class="tabs" aria-label="账号范围">
+          <button data-scope="active" aria-pressed="true">使用中</button>
+          <button data-scope="disabled" aria-pressed="false">已停用</button>
+          <button data-scope="deleted" aria-pressed="false">回收站</button>
+        </div>
+        <div class="query">
+          <input id="search" type="search" aria-label="搜索账号" placeholder="搜索账号" autocomplete="off">
+          <select id="filter-role" aria-label="按角色筛选"><option value="">全部角色</option></select>
+        </div>
+      </div>
+      <p id="scope-info" hidden></p>
+      <div id="accounts"></div>
+      <p id="empty" hidden role="status"></p>
+    </section>
+    <p class="foot">展开账号可管理角色、设备和同步。待处理包括启用后尚未配置同步的账号及同步服务异常。设备数统计授权有效的设备。</p>
+  </section>
+  <dialog id="reset" aria-labelledby="reset-title">
+    <form method="post" id="reset-form" autocomplete="off">
+      <h2 id="reset-title">重置账号密码</h2>
+      <p>为「<strong id="reset-name"></strong>」设置新密码。无需对方的原密码。</p>
+      <p>对方所有设备和后台会话将退出，正在执行的 AI 任务会中止。笔记和角色保留。</p>
+      <label>你的管理员密码<input id="reset-admin" required type="password" maxlength="256" autocomplete="off"></label>
+      <label>对方的新密码<input id="reset-next" required type="password" minlength="8" maxlength="256" pattern="(?=.*[A-Za-z])(?=.*[0-9]).{8,}" title="至少 8 个字符，包含英文字母和数字" autocomplete="new-password" aria-describedby="reset-hint"></label>
+      <small id="reset-hint">至少 8 个字符，包含英文字母和数字。</small>
+      <label>确认新密码<input id="reset-repeat" required type="password" maxlength="256" autocomplete="new-password"></label>
+      <p role="alert" id="reset-error"></p>
+      <div class="buttons"><button type="button" id="reset-cancel">取消</button><button class="primary" id="reset-submit">确认重置密码</button></div>
+    </form>
+  </dialog>
+  <dialog id="remove" aria-labelledby="remove-title">
+    <form method="post" id="remove-form">
+      <h2 id="remove-title"></h2>
+      <p id="remove-info"></p>
+      <label>输入账号名 <strong id="remove-name"></strong> 确认<input id="confirm-name" required autocomplete="off" spellcheck="false" autocapitalize="none"></label>
+      <label hidden id="remove-auth">你的管理员密码<input id="remove-password" type="password" autocomplete="current-password"></label>
+      <p role="alert" id="remove-error"></p>
+      <div class="buttons"><button type="button" id="remove-cancel">取消</button><button class="danger" id="remove-submit">移入回收站</button></div>
+    </form>
+  </dialog>
+</main>
+</body></html>

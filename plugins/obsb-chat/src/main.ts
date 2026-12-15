@@ -1,23 +1,18 @@
-import { type App, Component, ItemView, MarkdownRenderer, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, requestUrl, requireApiVersion } from 'obsidian';
-import { ApiError, OpenCodeClient, type Connection } from './client';
-import { FormCards } from './forms';
-import { ConfirmAction, SessionManager } from './sessions';
+import { type App, Component, ItemView, MarkdownRenderer, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, requireApiVersion } from 'obsidian';
 import { copyMessage } from './clipboard';
 import { CaptureModal, captureUri, type CaptureState } from './capture';
-import { renderChanges } from './changes';
 import { avoidMobileOverlays } from './mobile-layout';
-import { desktopCore, names, restoreCore, type LocalAgent, type ChatState } from './local';
+import { desktopCore, names, onCoreChange, restoreCore, type LocalAgent, type ChatState } from './local';
 import { AccountModal, ServerAccount, ServerError, type Agent } from './server';
 import { provisionSync } from './livesync';
 import { Preferences, shortcuts, type Shortcut } from './preferences';
 import { PersonalSkills } from './skills';
 import { DeveloperMode } from './developer';
 import { checkUpdates, installedVersions, scheduleUpdates } from './updates';
-import { applyTextDelta, chatUri, chronological, commandInput, messageText, noteTarget, type Message, type Permission, type Session, type StreamPreview } from './protocol';
+import { chatUri, noteTarget } from './protocol';
 
 const VIEW = 'obsb-chat';
-interface Settings extends Connection { serverVault: string; lastSession: string; capture?: CaptureState }
-const DEFAULTS: Settings = { serverUrl: '', username: 'opencode', password: '', directory: '/workspace', serverVault: '/workspace/vault', lastSession: '' };
+interface Settings { capture: CaptureState }
 type Context = { path: string; selection?: string };
 
 export default class ObsbChatPlugin extends Plugin {
@@ -26,8 +21,9 @@ export default class ObsbChatPlugin extends Plugin {
   preferences!: Preferences;
   personal!: PersonalSkills;
   developer!: DeveloperMode;
-  openAccount(): void { new AccountModal(this.app, this.account, this.developer).open(); }
-  settings: Settings = { ...DEFAULTS };
+  private retrySync?: () => Promise<void>;
+  openAccount(): void { new AccountModal(this.app, this.account, this.developer, this.retrySync).open(); }
+  settings: Settings = { capture: { draft: '' } };
   private captureModal?: CaptureModal;
   private captureQueued = false;
   private chatQueued = false;
@@ -48,17 +44,19 @@ export default class ObsbChatPlugin extends Plugin {
     const sync = (manual = false) => {
       pending = pending.then(async () => {
         if (this.unloaded) return;
+        const last = this.account.syncStatus;
         try {
           this.account.syncStatus = await provisionSync(this.app, this.account);
           if (manual) new Notice(this.account.syncStatus);
         } catch (error) {
           this.account.syncStatus = error instanceof Error && /^(同步库|当前版本|LiveSync)/.test(error.message)
             ? error.message : '同步配置未完成，请检查网络或在命令面板重试「配置笔记同步」';
-          new Notice(this.account.syncStatus);
+          if (manual || last !== this.account.syncStatus) new Notice(this.account.syncStatus);
         }
       });
       return pending;
     };
+    this.retrySync = () => sync(false);
     if ('plugins' in this.app && this.app.workspace.onLayoutReady) this.app.workspace.onLayoutReady(() => {
       if (this.unloaded) return;
       this.register(this.account.subscribe(() => { this.account.syncStatus = ''; }));
@@ -89,9 +87,12 @@ export default class ObsbChatPlugin extends Plugin {
       await this.preferences.sync();
       new Notice(this.preferences.status);
     } });
-    this.settings = { ...DEFAULTS, ...await this.loadData() };
-    this.unloaded = false;
-    this.settings.capture = { draft: '', ...this.settings.capture };
+    const data = await this.loadData();
+    this.settings = { capture: { draft: '', ...data?.capture } };
+    // Remove retired plaintext connection fields without discarding pending captures.
+    if (data && ['password', 'serverUrl', 'lastSession', 'serverVault'].some(key => Object.prototype.hasOwnProperty.call(data, key))) {
+      await this.save();
+    }
     this.registerObsidianProtocolHandler('obsb-capture', params => {
       if (params.vault && params.vault !== this.app.vault.getName()) { new Notice('请先打开桌面链接指定的仓库，再点击一键记录'); return; }
       this.openCapture();
@@ -118,12 +119,6 @@ export default class ObsbChatPlugin extends Plugin {
       if (!checking) void this.openChat({ path: file.path });
       return true;
     } });
-  }
-  client(): OpenCodeClient {
-    return new OpenCodeClient({ ...this.settings }, async (url, method, headers, body) => {
-      const response = await requestUrl({ url, method, headers, body, throw: false });
-      return { status: response.status, text: response.text };
-    });
   }
   save(): Promise<void> {
     this.saveQueue = this.saveQueue.catch(() => {}).then(() => this.saveData({ ...this.settings, capture: this.settings.capture ? { ...this.settings.capture, pending: this.settings.capture.pending ? { ...this.settings.capture.pending } : undefined } : undefined }));
@@ -183,7 +178,8 @@ export default class ObsbChatPlugin extends Plugin {
 }
 
 class ChatView extends ItemView {
-  private nas = false;
+  private get nas(): boolean { return !this.localAgent; }
+  private rows: Component[] = [];
   private remoteAgent!: HTMLSelectElement;
   private agents: Agent[] = [];
   private chatId?: string;
@@ -191,50 +187,24 @@ class ChatView extends ItemView {
   private unsubscribe?: () => void;
   private localAgent?: LocalAgent;
   private mode?: HTMLSelectElement;
+  private discovery?: AbortController;
   private agentRequest?: AbortController;
   private agentReady = false;
-  private agentRow = 0;
   private chat: ChatState = { cursor: null, history: [] };
   private model!: HTMLSelectElement;
   private lastSelection = '';
   private drafts = new Map<string, string>();
-  private client!: OpenCodeClient;
-  private sessions: Session[] = [];
-  private messages = new Map<string, Message>();
-  private previews = new Map<string, StreamPreview>();
-  private rendered = new Map<string, { signature: string; el: HTMLElement; component: Component }>();
-  private session = '';
-  private sessionCursor?: string | null;
-  private messageCursor?: string | null;
   private context?: Context;
-  private select!: HTMLSelectElement;
   private log!: HTMLElement;
   private status!: HTMLElement;
-  private permissionsEl!: HTMLElement;
-  private formsEl!: HTMLElement;
-  private forms!: FormCards;
-  private pendingForms = 0;
-  private manageButton!: HTMLButtonElement;
-  private compactButton!: HTMLButtonElement;
-  private clearButton!: HTMLButtonElement;
   private contextEl!: HTMLElement;
   private input!: HTMLTextAreaElement;
   private sendButton!: HTMLButtonElement;
   private stopButton!: HTMLButtonElement;
-  private olderButton!: HTMLButtonElement;
-  private sessionsMore!: HTMLButtonElement;
   private commands!: HTMLSelectElement;
-  private timer?: number;
-  private stream?: AbortController;
-  private refreshInFlight = false;
   private submitting = false;
-  private active = false;
   private closed = false;
   private epoch = 0;
-  private streaming = false;
-  private connected = false;
-  private lastRefresh = 0;
-  private renderQueued = false;
   private error = '';
   private mobileLayoutCleanup?: () => void;
   constructor(leaf: WorkspaceLeaf, private plugin: ObsbChatPlugin) { super(leaf); }
@@ -257,7 +227,6 @@ class ChatView extends ItemView {
     const toolbar = root.createDiv('obsb-toolbar');
     toolbar.createEl('strong', { text: 'AI 管家' });
     this.button(toolbar, '新对话', () => {
-      if (!this.localAgent && !this.nas) return this.newSession();
       if (!this.submitting) { this.resetAgentChat(); this.clearMessages(); this.input.focus(); }
     });
     this.button(toolbar, '刷新', () => this.connect());
@@ -270,9 +239,12 @@ class ChatView extends ItemView {
     if (!Platform.isMobile) {
       const mode = this.mode = root.createEl('select', { cls: 'obsb-agent', attr: { 'aria-label': '运行位置与 Agent' } });
       mode.createEl('option', { value: 'server', text: '服务器' });
-      for (const [id, name] of Object.entries(names)) {
-        mode.createEl('option', { value: id, text: '本地 · ' + name + '（完全访问）' });
-      }
+      this.register(onCoreChange(() => {
+        if (this.closed) return;
+        // Core may arrive after the first login probe. Keep the server chat intact.
+        const refresh = this.localAgent ? this.connect() : this.discoverLocal();
+        void refresh.catch(error => this.fail(error));
+      }));
       mode.addEventListener('change', () => { void this.switchMode(mode.value).catch(error => this.fail(error)); });
     }
     const choices = root.createDiv('obsb-session-bar');
@@ -281,31 +253,8 @@ class ChatView extends ItemView {
     this.remoteAgent.addEventListener('change', () => this.populateModels(this.selectedModels()));
     this.model = choices.createEl('select', { attr: { 'aria-label': '模型' } });
     this.model.addEventListener('change', () => this.selectionStatus());
-    const sessionBar = root.createDiv('obsb-session-bar');
-    this.select = sessionBar.createEl('select', { attr: { 'aria-label': '服务器会话' } });
-    this.select.addEventListener('change', () => { void this.choose(this.select.value).catch(error => this.fail(error)); });
-    this.sessionsMore = this.button(sessionBar, '更多会话', () => this.loadSessions(true));
-    this.sessionsMore.hidden = true;
-    this.manageButton = this.button(sessionBar, '管理', () => this.manageSessions());
     this.status = root.createDiv('obsb-status');
-    this.olderButton = this.button(root, '加载更早消息', () => this.loadOlder()); this.olderButton.hidden = true;
     this.log = root.createDiv('obsb-messages'); this.log.setAttribute('aria-label', '聊天记录');
-    this.permissionsEl = root.createDiv('obsb-permissions');
-    this.formsEl = root.createDiv('obsb-forms');
-    this.forms = new FormCards(this.formsEl, async (form, answer) => {
-      const id = this.session; const client = this.client;
-      if (form.sessionID !== id || !this.connected) throw new Error('对话已切换或连接中断，请刷新后重试');
-      try {
-        if (answer === undefined) await client.cancelForm(id, form.id);
-        else await client.answerForm(id, form.id, answer);
-      } catch (error) {
-        // Another device may already have answered this form. Reconcile rather
-        // than keeping a stale card that can never be submitted successfully.
-        if (error instanceof ApiError && [404, 409].includes(error.status)) await this.refresh();
-        throw error;
-      }
-      await this.refresh();
-    });
     const composer = root.createDiv('obsb-composer');
     this.contextEl = composer.createDiv('obsb-context');
     const extras = composer.createEl('details', { cls: 'obsb-extras' });
@@ -321,13 +270,19 @@ class ChatView extends ItemView {
       if (note?.selection) this.attach({ path: note.file.path, selection: note.selection });
       else new Notice('请在笔记中选中文字，或使用命令“将选中文字附给 AI”');
     });
-    this.commands = attachments.createEl('select', { attr: { 'aria-label': 'OpenCode 命令' } });
+    this.commands = attachments.createEl('select', { attr: { 'aria-label': '服务器命令' } });
     this.commands.createEl('option', { text: '选择命令…', value: '' });
+    for (const name of ['run-nightly', 'history', 'references', 'restore-note', 'revert-task', 'move', 'delete', 'merge-remove', 'apply']) {
+      this.commands.createEl('option', { text: '/' + name, value: name });
+    }
     this.commands.addEventListener('change', () => {
-      if (this.commands.value) { this.input.value = '/' + this.commands.value; this.input.focus(); this.commands.value = ''; }
+      const command = this.commands.value;
+      this.commands.value = '';
+      if (!command) return;
+      if (this.input.value.trim()) { new Notice('请先处理输入框中的草稿'); return; }
+      this.input.value = '/' + command + (command === 'run-nightly' ? '' : ' ');
+      this.input.focus();
     });
-    this.compactButton = this.button(attachments, '压缩历史', () => this.compactSession());
-    this.clearButton = this.button(attachments, '清空当前对话', () => this.confirmClear());
     this.input = composer.createEl('textarea', { attr: { placeholder: '问笔记、修改内容，或输入 /run-nightly', 'aria-label': '发送给 AI 的消息', rows: '3' } });
     const resizeInput = () => {
       if (!Platform.isMobile) return;
@@ -359,26 +314,28 @@ class ChatView extends ItemView {
       this.drafts.delete('server');
       if (this.closed || this.localAgent) return;
       this.epoch++;
-      this.stream?.abort(); window.clearTimeout(this.timer);
-      this.active = false; this.pendingForms = 0;
-      this.clearMessages(); this.forms.clear(); this.permissionsEl.empty();
+      this.agentRequest?.abort();
+      this.clearMessages();
       this.input.value = ''; this.context = undefined; this.contextEl.empty();
-      this.session = ''; this.agents = []; this.chatId = undefined; this.lastSelection = '';
+      this.agents = []; this.chatId = undefined; this.lastSelection = '';
       this.runningId = undefined;
-      this.agentReady = false; this.connected = false;
+      this.agentReady = false;
       if (!this.submitting) void this.connect().catch(error => this.fail(error));
     });
     await this.connect();
   }
   async onClose(): Promise<void> {
     this.unsubscribe?.();
+    this.discovery?.abort();
     if (this.runningId) void this.plugin.account.stop(this.runningId).catch(() => {});
     this.mobileLayoutCleanup?.(); this.mobileLayoutCleanup = undefined; this.closed = true; this.epoch++;
-    this.agentRequest?.abort(); this.stream?.abort(); window.clearTimeout(this.timer); this.forms?.clear(); this.clearMessages();
+    this.agentRequest?.abort();
+    this.clearMessages();
   }
   private clearMessages(): void {
-    for (const row of this.rendered.values()) this.removeChild(row.component);
-    this.rendered.clear(); this.messages.clear(); this.previews.clear(); this.log?.empty(); this.messageCursor = undefined;
+    for (const row of this.rows) this.removeChild(row);
+    this.rows = [];
+    this.log?.empty();
   }
   attach(context: Context): void {
     this.context = context; this.contextEl.empty();
@@ -388,21 +345,11 @@ class ChatView extends ItemView {
   }
   private controls(): void {
     if (this.mode) this.mode.disabled = this.submitting;
-    if (this.localAgent || this.nas) {
-      this.remoteAgent.disabled = !this.agentReady || this.submitting;
-      this.model.disabled = !this.agentReady || this.submitting;
-      this.sendButton.disabled = !this.agentReady || this.submitting;
-      this.stopButton.disabled = !this.submitting;
-      return;
-    }
-    this.sendButton.disabled = !this.connected || this.submitting || this.active || this.pendingForms > 0;
-    this.stopButton.disabled = !(this.active || this.submitting); this.select.disabled = this.submitting;
-    this.manageButton.disabled = !this.connected || this.submitting;
-    this.compactButton.disabled = this.clearButton.disabled = !this.connected || !this.session || this.submitting || this.active || this.pendingForms > 0;
-  }
-  private schedule(delay: number): void {
-    window.clearTimeout(this.timer);
-    if (!this.closed && !this.localAgent && !this.nas) this.timer = window.setTimeout(() => { void this.refresh(); }, delay);
+    this.remoteAgent.disabled = !this.agentReady || this.submitting;
+    this.model.disabled = !this.agentReady || this.submitting;
+    this.sendButton.disabled = !this.agentReady || this.submitting;
+    this.stopButton.disabled = !this.submitting;
+    this.commands.disabled = !this.agentReady || this.submitting;
   }
   private selectedModels(): string[] {
     return this.agents.find(item => item.agent === this.remoteAgent.value)?.models ?? [];
@@ -417,7 +364,7 @@ class ChatView extends ItemView {
     return JSON.stringify([this.localAgent ?? this.remoteAgent.value, this.model.value]);
   }
   private selectionStatus(): void {
-    if ((!this.localAgent && !this.nas) || !this.agentReady) return;
+    if (!this.agentReady) return;
     this.status.setText(this.lastSelection && this.lastSelection !== this.selectionKey()
       ? '下一条会将近期问答（含选段）发给新选择，缓存可能失效。可点「新对话」清空上下文。'
       : this.nas ? '服务器 · ' + this.plugin.account.binding?.name + ' · 使用服务器上的笔记'
@@ -441,13 +388,12 @@ class ChatView extends ItemView {
     this.drafts.set(wasLocal ? 'local' : 'server', this.input.value);
     this.localAgent = Object.prototype.hasOwnProperty.call(names, value) ? value as LocalAgent : undefined;
     this.agentRequest?.abort();
-    this.active = false; this.pendingForms = 0;
     const local = !!this.localAgent;
     this.agentReady = false;
     this.model.empty();
     if (!wasLocal || !local) {
       this.resetAgentChat();
-      this.forms.clear(); this.permissionsEl.empty(); this.clearMessages();
+      this.clearMessages();
       this.context = undefined; this.contextEl.empty();
       this.input.value = this.drafts.get(local ? 'local' : 'server') ?? '';
     }
@@ -467,14 +413,22 @@ class ChatView extends ItemView {
       if (epoch !== this.epoch || this.closed) return;
       const list = await account.agents();
       if (epoch !== this.epoch || this.closed) return;
+      if (!list.length) throw new Error('服务器暂未配置可用的 Agent');
       this.agents = list;
       const previous = this.remoteAgent.value;
       this.remoteAgent.empty();
       for (const item of list) {
         const label = Object.prototype.hasOwnProperty.call(names, item.agent) ? names[item.agent as LocalAgent] : item.agent;
-        this.remoteAgent.createEl('option', { value: item.agent, text: label });
+        const option = this.remoteAgent.createEl('option', { value: item.agent, text: label + (item.ready === false ? '（未就绪）' : '') });
+        option.disabled = item.ready === false;
       }
-      if (list.some(item => item.agent === previous)) this.remoteAgent.value = previous;
+      const ready = list.filter(item => item.ready !== false);
+      if (!ready.length) {
+        this.model.empty();
+        this.status.setText('服务器暂无可用 Agent，请管理员检查公共 CLI 的订阅登录和网络');
+        return;
+      }
+      this.remoteAgent.value = ready.some(item => item.agent === previous) ? previous : ready[0].agent;
       this.populateModels(this.selectedModels(), previous === this.remoteAgent.value ? this.model.value : '');
       this.agentReady = true;
       this.selectionStatus();
@@ -489,296 +443,84 @@ class ChatView extends ItemView {
       if (epoch === this.epoch && !this.closed) this.controls();
     }
   }
+  private async discoverLocal() {
+    const mode = this.mode;
+    if (!mode || !this.plugin.account.binding) return [];
+    this.discovery?.abort();
+    const probe = this.discovery = new AbortController();
+    const list = await this.plugin.local.discover(probe.signal).catch(() => []);
+    if (probe.signal.aborted || this.closed) return [];
+    mode.empty();
+    mode.createEl('option', { value: 'server', text: '服务器' });
+    for (const {agent, version} of list) {
+      mode.createEl('option', { value: agent, text: '本地 · ' + names[agent] + '（完全访问）', attr: { title: version } });
+    }
+    mode.title = list.length ? '本地工具按安装状态显示，订阅由本机 CLI 管理' : '未检测到本地工具，请检查 Node.js、Core 和 PATH 后刷新';
+    // Do not silently send an outstanding local draft to the server.
+    if (this.localAgent) mode.value = this.localAgent;
+    return list;
+  }
   async connect(): Promise<void> {
     if (this.submitting || this.closed) return;
-    this.nas = !this.localAgent && (!!this.plugin.account.binding || !this.plugin.settings.serverUrl || !this.plugin.settings.password);
-    const modern = this.nas || !!this.localAgent;
-    this.select.parentElement!.hidden = modern;
-    this.commands.hidden = this.compactButton.hidden = this.clearButton.hidden = modern;
-    this.remoteAgent.hidden = !this.nas;
-    this.model.parentElement!.hidden = !modern;
-    if (modern) this.olderButton.hidden = true;
-    this.input.placeholder = modern && !this.nas ? '问笔记或修改正文，可连续追问' : '问笔记、修改内容，或输入 /run-nightly';
-    this.stream?.abort(); this.epoch++; window.clearTimeout(this.timer); this.streaming = false; this.connected = false; this.error = ''; this.controls();
+    this.commands.hidden = this.remoteAgent.hidden = !this.nas;
+    this.model.parentElement!.hidden = false;
+    this.input.placeholder = this.nas ? '问笔记、修改内容，或输入 /run-nightly' : '问笔记或修改正文，可连续追问';
+    const epoch = ++this.epoch;
+    const local = this.discoverLocal();
     if (this.localAgent) {
       const agent = this.localAgent;
       this.agentRequest?.abort();
-      const request = this.agentRequest = new AbortController();
       this.agentReady = false; this.controls();
       this.status.setText('正在检测本机 ' + names[agent] + '…');
-      try {
-        const { version, models } = await this.plugin.local.check(agent, request.signal);
-        if (request.signal.aborted) return;
-        this.populateModels(models, this.model.value);
-        this.agentReady = true;
-        this.selectionStatus();
-        this.status.setText(names[agent] + ' ' + version + ' · ' + this.status.textContent);
-      } catch (error) {
-        if (!request.signal.aborted) this.fail(error);
-      } finally {
-        if (!request.signal.aborted) this.controls();
+      const found = (await local).find(item => item.agent === agent);
+      if (this.closed || epoch !== this.epoch) return;
+      if (!found) {
+        this.model.empty();
+        this.status.setText(names[agent] + ' 不可用，请检查本机安装后刷新或切换运行位置');
+        return;
       }
+      this.populateModels(found.models, this.model.value);
+      this.agentReady = true;
+      this.selectionStatus();
+      this.status.setText(names[agent] + ' ' + found.version + ' · ' + this.status.textContent);
+      this.controls();
       return;
     }
-    if (this.nas) return this.connectNas(this.epoch);
+    await Promise.all([local, this.connectNas(epoch)]);
+  }
+  private async renderMessage(role: 'user' | 'assistant', text: string): Promise<void> {
     const epoch = this.epoch;
-    this.client = this.plugin.client(); this.status.setText('正在连接…');
-    try {
-      const info = await this.client.info(); if (epoch !== this.epoch || this.closed) return;
-      if (!info.version.startsWith('2.')) throw new Error(`此插件需要 OpenCode 2.x，服务器版本为 ${info.version}`);
-      await this.loadSessions(false);
-      if (epoch !== this.epoch || this.closed) return;
-      const commands = await this.client.commands(); if (epoch !== this.epoch || this.closed) return;
-      this.commands.empty(); this.commands.createEl('option', { text: '选择命令…', value: '' });
-      this.commands.createEl('option', { text: '/compact · 压缩对话历史', value: 'compact' });
-      for (const command of commands.filter(command => command.name !== 'compact')) this.commands.createEl('option', { text: '/' + command.name + (command.description ? ' · ' + command.description : ''), value: command.name });
-      const wanted = this.sessions.find(item => item.id === this.plugin.settings.lastSession)?.id ?? this.sessions[0]?.id ?? '';
-      this.connected = true;
-      await this.choose(wanted);
-      if (epoch !== this.epoch || this.closed) return;
-      this.stream = new AbortController(); const signal = this.stream.signal;
-      // Native requestUrl remains the authoritative transport. SSE is optional;
-      // Android WebViews and CORS restrictions fall back to incremental polling.
-      void this.client.subscribe(signal, event => {
-        if (epoch === this.epoch && !this.closed && applyTextDelta(this.previews, event, this.session) && !this.renderQueued) {
-          this.renderQueued = true;
-          window.setTimeout(() => { this.renderQueued = false; if (epoch === this.epoch && !this.closed) void this.renderMessages().catch(error => this.fail(error)); }, 80);
-        }
-        if (epoch === this.epoch && !this.closed && Date.now() - this.lastRefresh > 700) this.schedule(100);
-      }, () => { if (epoch === this.epoch) this.streaming = true; }).catch(() => {
-        if (!signal.aborted && epoch === this.epoch) { this.streaming = false; this.schedule(1000); }
-      });
-    } catch (error) {
-      if (epoch === this.epoch && !this.closed) {
-        this.fail(error);
-        this.timer = window.setTimeout(() => { void this.connect(); }, 8000);
-      }
-    }
-  }
-  private async loadSessions(more: boolean): Promise<void> {
-    const client = this.client; const epoch = this.epoch;
-    const result = await client.sessions(more ? this.sessionCursor ?? undefined : undefined);
+    const pinned = this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 80;
+    const el = this.log.createDiv('obsb-message');
+    el.addClass(role === 'user' ? 'obsb-user' : 'obsb-assistant');
+    const header = el.createDiv('obsb-message-header');
+    header.createDiv({ text: role === 'user' ? '你' : 'AI 管家', cls: 'obsb-role' });
+    const copy = this.button(header, '复制', async () => {
+      try { await copyMessage(text, el.ownerDocument); new Notice('消息已复制'); }
+      catch (error) { new Notice(error instanceof Error ? error.message : '复制失败'); }
+    });
+    copy.addClass('obsb-copy'); copy.setAttribute('aria-label', role === 'user' ? '复制消息' : '复制回答');
+    const component = new Component(); this.addChild(component);
+    this.rows.push(component);
+    const body = el.createDiv('obsb-body');
+    const source = this.context?.path ?? '';
+    await MarkdownRenderer.render(this.app, text, body, source, component);
     if (epoch !== this.epoch || this.closed) return;
-    this.sessions = more ? [...this.sessions, ...result.data.filter(item => !this.sessions.some(old => old.id === item.id))] : result.data;
-    this.sessionCursor = result.cursor?.next;
-    this.select.empty(); this.select.createEl('option', { text: '选择对话', value: '' });
-    for (const session of this.sessions) this.select.createEl('option', { text: session.title || '未命名对话', value: session.id });
-    this.select.value = this.session; this.sessionsMore.hidden = !this.sessionCursor;
-  }
-  private async choose(id: string): Promise<void> {
-    if (id !== this.session) { this.clearMessages(); this.forms.clear(); this.pendingForms = 0; this.context = undefined; this.contextEl.empty(); this.input.value = ''; }
-    this.session = id; this.select.value = id; this.plugin.settings.lastSession = id; await this.plugin.save();
-    this.permissionsEl.empty(); this.active = false; this.controls();
-    await this.refresh();
-  }
-  private async newSession(): Promise<void> {
-    if (!this.connected || this.submitting) return;
-    const session = await this.client.create();
-    await this.loadSessions(false); await this.choose(session.id); this.input.focus();
-  }
-  private manageSessions(): void {
-    if (!this.connected || this.submitting) return;
-    const client = this.client;
-    new SessionManager(this.app, client.connection.directory, () => client.allSessions(), async targets => {
-      if (!this.sameConnection(client)) throw new Error('连接设置已变化，请重新打开对话管理');
-      await this.deleteSessions(targets);
-    }).open();
-  }
-  private sameConnection(client: OpenCodeClient): boolean {
-    return (['serverUrl', 'username', 'password', 'directory'] as const).every(key => client.connection[key] === this.client.connection[key]);
-  }
-  private confirmClear(): void {
-    if (!this.connected || !this.session || this.submitting || this.active || this.pendingForms) return;
-    const client = this.client;
-    const session = this.sessions.find(item => item.id === this.session);
-    if (!session) return;
-    new ConfirmAction(this.app, '清空当前对话？',
-      `将永久删除“${session.title || '未命名对话'}”及其子对话的服务器记录，然后开始一个空白新对话。其他设备也会生效；已修改的笔记保持现状。`,
-      async () => {
-        if (!this.sameConnection(client) || session.id !== this.session) throw new Error('当前对话已变化，请重新选择清空');
-        await this.deleteSessions([session], true);
-      }).open();
-  }
-  private async deleteSessions(targets: Session[], replace = false): Promise<void> {
-    if (!this.connected || this.submitting) throw new Error('正在执行其他操作，请稍后重试');
-    const client = this.client; const removed = new Set<string>(); let failure: unknown; let mutationStarted = false;
-    this.submitting = true; this.controls();
-    try {
-      const all = await client.allSessions();
-      const selected = new Set(targets.map(target => target.id));
-      for (const target of targets) if (target.location?.directory !== client.connection.directory) throw new Error('只能删除当前项目的对话');
-      // Deleting a parent also removes descendants. Include them when checking
-      // active work and reconciling the current selection after deletion.
-      const affected = new Set(selected);
-      let expanded = true;
-      while (expanded) {
-        expanded = false;
-        for (const session of all) if (session.parentID && affected.has(session.parentID) && !affected.has(session.id)) { affected.add(session.id); expanded = true; }
-      }
-      const active = await client.active();
-      if (Object.keys(active).some(id => affected.has(id))) throw new Error('所选对话或其子对话正在运行，请先停止后再删除');
-      for (const target of targets) {
-        try {
-          const current = await client.session(target.id);
-          if (current.location?.directory !== client.connection.directory) throw new Error('对话所属项目已变化，已停止删除');
-          const running = await client.active();
-          if (Object.keys(running).some(id => affected.has(id))) throw new Error('对话开始运行，已停止删除；请先停止后重试');
-          mutationStarted = true; await client.remove(target.id);
-        } catch (error) { if (!(error instanceof ApiError && error.status === 404)) throw error; }
-        removed.add(target.id);
-        // Mark only descendants of a successfully deleted target as removed.
-        let expanded = true;
-        while (expanded) {
-          expanded = false;
-          for (const session of all) if (session.parentID && removed.has(session.parentID) && !removed.has(session.id)) { removed.add(session.id); expanded = true; }
-        }
-      }
-      if (replace) {
-        const fresh = await client.create();
-        this.plugin.settings.lastSession = fresh.id;
-      }
-    } catch (error) { failure = error; }
-    finally {
-      if (removed.has(this.session)) {
-        this.session = ''; this.clearMessages(); this.forms.clear(); this.pendingForms = 0;
-        this.context = undefined; this.contextEl.empty(); this.input.value = '';
-        if (removed.has(this.plugin.settings.lastSession)) this.plugin.settings.lastSession = '';
-      }
-      this.submitting = false;
-      if (removed.size) await this.plugin.save();
-      // A transport failure can happen after the server has accepted deletion.
-      // Refresh actual state even when no successful response was observed.
-      if ((removed.size || mutationStarted) && !this.closed) await this.connect();
-      this.controls();
-    }
-    if (failure) throw new Error(`${removed.size ? `已删除 ${removed.size} 个对话；其余操作未完成：` : ''}${failure instanceof Error ? failure.message : '删除失败'}`);
-    new Notice(replace ? '已清空当前对话并开始新对话' : `已删除 ${removed.size} 个对话（含子对话）`);
-  }
-  private async compactSession(): Promise<void> {
-    if (!this.connected || !this.session || this.submitting || this.active || this.pendingForms) return;
-    const id = this.session; const client = this.client;
-    this.submitting = true; this.controls();
-    try {
-      await client.compact(id);
-      this.active = true; this.status.setText('正在压缩对话历史…'); this.schedule(300);
-      new Notice('已请求压缩历史；聊天记录仍保留，后续上下文由服务器生成摘要');
-    } finally { this.submitting = false; this.controls(); }
-  }
-  private async refresh(): Promise<void> {
-    if (this.closed || !this.connected) return;
-    if (this.refreshInFlight) { this.schedule(300); return; }
-    if (!this.session) { this.status.setText('已连接，点击“新对话”开始'); return; }
-    const id = this.session; const epoch = this.epoch;
-    this.refreshInFlight = true; this.lastRefresh = Date.now();
-    try {
-      const [result, active, permissions, forms] = await Promise.all([this.client.messages(id), this.client.active(), this.client.permissions(id), this.client.forms(id)]);
-      if (id !== this.session || epoch !== this.epoch || this.closed) return;
-      this.error = ''; this.active = id in active;
-      // Refresh the newest page without throwing away explicitly loaded history.
-      for (const message of result.data) {
-        this.messages.set(message.id, message);
-        if (message.time?.completed) this.previews.delete(message.id);
-      }
-      if (this.messageCursor === undefined) this.messageCursor = result.cursor?.next ?? null;
-      await this.renderMessages();
-      if (id !== this.session || epoch !== this.epoch || this.closed) return;
-      this.showPermissions(permissions, id);
-      this.pendingForms = forms.length; this.forms.update(forms);
-      // Titles are generated asynchronously on the server. Refresh just this
-      // option rather than rebuilding the dropdown and losing loaded history.
-      try {
-        const session = await this.client.session(id);
-        if (id !== this.session || epoch !== this.epoch || this.closed) return;
-        const existing = this.sessions.find(item => item.id === id);
-        if (existing) existing.title = session.title;
-        const option = Array.from(this.select.options).find(item => item.value === id);
-        const title = session.title || '未命名对话';
-        if (option && option.textContent !== title) option.textContent = title;
-      } catch { /* Title lookup must not interrupt message delivery. */ }
-      this.status.setText(forms.length ? 'AI 正在等待你的回答' : permissions.length ? '等待你处理操作请求' : this.active ? (this.streaming ? 'AI 正在回复…' : 'AI 正在回复 · 自动刷新') : '已连接');
-    } catch (error) { if (epoch === this.epoch && id === this.session && !this.closed) this.status.setText(error instanceof Error ? error.message : '连接中断，正在重试'); }
-    finally { this.refreshInFlight = false; this.controls(); this.schedule(this.active ? 1500 : 8000); }
-  }
-  private async loadOlder(): Promise<void> {
-    if (!this.messageCursor) return;
-    const id = this.session; const epoch = this.epoch;
-    const page = await this.client.messages(id, this.messageCursor);
-    if (id !== this.session || epoch !== this.epoch || this.closed) return;
-    this.messageCursor = page.cursor?.next ?? null;
-    for (const message of page.data) this.messages.set(message.id, message);
-    const height = this.log.scrollHeight; const top = this.log.scrollTop;
-    await this.renderMessages(false); this.log.scrollTop = top + this.log.scrollHeight - height;
-  }
-  private showPermissions(permissions: Permission[], id: string): void {
-    this.permissionsEl.empty();
-    for (const permission of permissions) {
-      const row = this.permissionsEl.createDiv('obsb-permission');
-      row.createEl('strong', { text: 'OpenCode 请求操作：' + permission.action });
-      row.createEl('pre', { text: permission.resources.join('\n') });
-      this.button(row, '允许这一次', async () => { await this.client.reply(id, permission.id, 'once'); await this.refresh(); });
-      this.button(row, '拒绝', async () => { await this.client.reply(id, permission.id, 'reject'); await this.refresh(); });
-    }
-  }
-  private async renderMessages(scroll = true): Promise<void> {
-    const pinned = this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 100;
-    const id = this.session; const epoch = this.epoch;
-    const visible = new Map(this.messages);
-    for (const preview of this.previews.values()) {
-      const snapshot = visible.get(preview.id);
-      if (!snapshot || messageText(snapshot).length < preview.text.length) visible.set(preview.id, { ...snapshot, id: preview.id, type: 'assistant', time: snapshot?.time ?? { created: preview.created }, content: [...(snapshot?.content ?? []).filter(part => part.type !== 'text'), { type: 'text', text: preview.text }] });
-    }
-    for (const message of chronological([...visible.values()])) {
-      if (!['user', 'assistant'].includes(message.type)) continue;
-      const text = messageText(message);
-      const signature = JSON.stringify(message);
-      let row = this.rendered.get(message.id);
-      if (row?.signature === signature) continue;
-      if (row) this.removeChild(row.component);
-      const el = row?.el ?? this.log.createDiv('obsb-message'); el.empty();
-      el.addClass(message.type === 'user' ? 'obsb-user' : 'obsb-assistant');
-      const header = el.createDiv('obsb-message-header');
-      header.createDiv({ text: message.type === 'user' ? '你' : 'AI 管家', cls: 'obsb-role' });
-      const copy = this.button(header, '复制', async () => {
-        try { await copyMessage(text, el.ownerDocument); new Notice('消息已复制'); }
-        catch (error) { new Notice(error instanceof Error ? error.message : '复制失败'); }
-      });
-      copy.addClass('obsb-copy'); copy.setAttribute('aria-label', message.type === 'user' ? '复制消息' : '复制回答');
-      const component = new Component(); this.addChild(component);
-      row = { signature, el, component }; this.rendered.set(message.id, row);
-      const body = el.createDiv('obsb-body');
-      const source = this.context?.path ?? '';
-      await MarkdownRenderer.render(this.app, text, body, source, component);
-      if (id !== this.session || epoch !== this.epoch || this.closed) return;
-      this.wireLinks(body, source, component);
-      for (const tool of message.content?.filter(part => part.type === 'tool') ?? []) {
-        el.createDiv({ text: `${tool.name ?? '操作'} · ${tool.state?.status === 'completed' ? '完成' : tool.state?.status === 'error' ? '失败' : '执行中'}`, cls: 'obsb-tool' });
-        renderChanges(el, tool);
-      }
-      if (message.error) el.createDiv({ text: message.error.message ?? 'AI 调用失败', cls: 'obsb-error' });
-    }
-    // Reorder existing rows when older pages arrive without recreating unchanged Markdown.
-    let index = 0;
-    for (const message of chronological([...visible.values()])) {
-      const row = this.rendered.get(message.id); if (!row) continue;
-      const current = this.log.children.item(index++);
-      // Moving even an unchanged DOM node clears the user's text selection.
-      if (current !== row.el) this.log.insertBefore(row.el, current);
-    }
-    this.olderButton.hidden = !!this.localAgent || this.nas || !this.messageCursor;
-    if (scroll && pinned) this.log.scrollTop = this.log.scrollHeight;
+    this.wireLinks(body, source, component);
+    if (pinned) this.log.scrollTop = this.log.scrollHeight;
   }
   private wireLinks(body: HTMLElement, source: string, component: Component): void {
     for (const code of body.querySelectorAll('code')) {
       if (code.closest('pre')) continue;
       const raw = code.textContent ?? '';
-      if (/^(?:\/?workspace\/vault\/|vault\/)?(?:Raw|InBox|Drived)\/.+\.md(?:#.*)?$/.test(raw)) {
+      if (/^(?:\/?(?:workspace\/)?vault\/|vault\/)?(?:Raw|InBox|Drived)\/.+\.md(?:#.*)?$/.test(raw)) {
         const link = document.createElement('a'); link.textContent = raw; link.dataset.obsbTarget = raw; link.addClass('internal-link'); code.replaceWith(link);
       }
     }
     component.registerDomEvent(body, 'click', event => {
       const link = (event.target as Element).closest('a'); if (!link || !body.contains(link)) return;
       const raw = link.dataset.obsbTarget ?? link.getAttribute('data-href') ?? link.getAttribute('href') ?? '';
-      const target = noteTarget(raw, this.plugin.settings.serverVault);
+      const target = noteTarget(raw);
       if (!target) {
         if (link.classList.contains('internal-link')) { event.preventDefault(); event.stopPropagation(); new Notice('这不是可打开的 Markdown 笔记路径'); }
         return;
@@ -791,36 +533,8 @@ class ChatView extends ItemView {
     }, { capture: true });
   }
   private async send(): Promise<void> {
-    const text = this.input.value.trim(); if (!text || this.submitting || this.active || this.pendingForms) return;
-    if (this.localAgent || this.nas) return this.askAgent(text);
-    if (!this.connected || !this.plugin.settings.password) { this.plugin.openSettings(); return; }
-    const command = commandInput(text);
-    if (command?.name === 'compact') {
-      if (command.text) throw new Error('/compact 不接受参数');
-      if (this.context) throw new Error('压缩历史前请移除附加笔记或选段');
-      if (!this.session) throw new Error('请先开始一个对话，再压缩历史');
-      await this.compactSession(); this.input.value = ''; if (Platform.isMobile) this.input.style.height = '44px'; return;
-    }
-    this.submitting = true; this.controls();
-    try {
-      if (!this.session) await this.newSessionForSend();
-      const id = this.session; const context = this.context;
-      if (command) {
-        if (context) throw new Error('执行命令前请移除附加笔记或选段');
-        const commands = await this.client.commands();
-        if (!commands.some(item => item.name === command.name)) throw new Error('服务器没有这个命令：/' + command.name);
-        await this.client.command(id, command.name, command.text);
-      } else {
-        const attached = context ? `\n\n附加上下文（用户选中的笔记材料）：\n笔记路径：vault/${context.path}\n${context.selection ? '选中文字：\n' + context.selection : '请按需要读取服务器已同步的这篇笔记。'}` : '';
-        await this.client.prompt(id, text + attached);
-      }
-      this.input.value = ''; if (Platform.isMobile) this.input.style.height = '44px'; this.context = undefined; this.contextEl.empty(); this.active = true; this.status.setText('已发送，AI 正在处理…'); this.schedule(300);
-    } finally { this.submitting = false; this.controls(); }
-  }
-  private async newSessionForSend(): Promise<void> {
-    const session = await this.client.create();
-    await this.loadSessions(false); this.session = session.id; this.select.value = session.id;
-    this.plugin.settings.lastSession = session.id; await this.plugin.save();
+    const text = this.input.value.trim();
+    if (text && !this.submitting && this.agentReady) await this.askAgent(text);
   }
   private async askAgent(text: string): Promise<void> {
     const agent = this.localAgent;
@@ -858,11 +572,9 @@ class ChatView extends ItemView {
         this.chat.cursor = reply.cursor;
         this.chat.history = [...this.chat.history.slice(-5), { question, answer: result }];
       }
-      const id = String(++this.agentRow);
-      const created = Date.now();
-      this.messages.set('q' + id, { id: 'q' + id, type: 'user', text: question, time: { created } });
-      this.messages.set('a' + id, { id: 'a' + id, type: 'assistant', content: [{ type: 'text', text: result }], time: { created: created + 1 } });
-      await this.renderMessages();
+      await this.renderMessage('user', question);
+      if (this.closed || epoch !== this.epoch) return;
+      await this.renderMessage('assistant', result);
       if (this.closed || epoch !== this.epoch) return;
       if (this.input.value.trim() === text) {
         this.input.value = ''; if (Platform.isMobile) this.input.style.height = '44px';
@@ -897,7 +609,6 @@ class ChatView extends ItemView {
       return;
     }
     if (this.localAgent) { this.agentRequest?.abort(); this.status.setText('已停止，问题已保留'); return; }
-    if (this.session) { await this.client.interrupt(this.session); this.schedule(300); }
   }
 }
 
@@ -908,7 +619,7 @@ class ChatSettings extends PluginSettingTab {
   hide(): void { this.unsubscribe?.(); this.unsubscribeSkills?.(); }
   display(): void {
     this.containerEl.empty(); this.containerEl.createEl('h2', { text: 'AI 管家连接' });
-    new Setting(this.containerEl).setName('OBSB 服务器').setDesc('登录、查看本机身份或撤销设备。登录后管家优先连接新服务端。')
+    new Setting(this.containerEl).setName('OBSB 服务器').setDesc('登录、查看本机身份或撤销设备。')
       .addButton(button => button.setButtonText('账号与设备').onClick(() => this.plugin.openAccount()));
     const prefs = this.plugin.preferences;
     this.containerEl.createEl('h3', { text: '通用偏好' });
@@ -958,38 +669,17 @@ class ChatSettings extends PluginSettingTab {
       this.unsubscribeSkills = personal.subscribe(render);
       render();
     }
-      this.containerEl.createEl('h3', { text: 'NAS 管理的组件' });
-      const last = this.app.loadLocalStorage('obsb-last-update-v1');
-      this.containerEl.createEl('p', { text: this.plugin.updateStatus });
-      if (typeof last === 'number') this.containerEl.createEl('small', { text: '上次检查 ' + new Date(last).toLocaleString() });
-      for (const [name, text] of installedVersions(this.app)) new Setting(this.containerEl).setName(name).setDesc(text);
-      if (!Platform.isMobile) {
-        const installed = this.app.loadLocalStorage('obsb-core-installed-v1');
-        new Setting(this.containerEl).setName('桌面 Core').setDesc(this.plugin.developer.selected
-          ? '开发者模式 · 在「账号与设备」中查看工作副本' : installed
-          ? '已安装 · ' + String(installed).slice(0, 12) : '未安装 NAS 发行包或使用自定义目录');
-      }
-    const legacy = this.containerEl.createEl('details');
-    legacy.createEl('summary', { text: '旧版 OpenCode 连接设置' });
-    const field = (name: string, key: keyof Connection | 'serverVault', description: string, secret = false) => {
-      new Setting(legacy).setName(name).setDesc(description).addText(text => {
-        text.setValue(this.plugin.settings[key]); if (secret) text.inputEl.type = 'password';
-        text.onChange(async value => {
-          this.plugin.settings[key] = secret ? value : value.trim();
-          if (key === 'serverUrl' || key === 'directory') this.plugin.settings.lastSession = '';
-          await this.plugin.save();
-        });
-      });
-    };
-    field('服务器地址', 'serverUrl', '现有 OpenCode HTTPS 地址，无需添加 /api。');
-    field('用户名', 'username', '当前部署使用 opencode。');
-    field('登录密码', 'password', '保存在本机插件配置中；不填写 DeepSeek API Key。', true);
-    field('服务器项目目录', 'directory', '日常对话使用 /workspace，避免混入 nightly 项目。');
-    field('服务器笔记根目录', 'serverVault', '默认 /workspace/vault，用于把服务器路径转换成本地笔记链接。');
-    new Setting(legacy).setName('测试连接').addButton(button => button.setButtonText('测试').onClick(async () => {
-      try { const info = await this.plugin.client().info(); new Notice('连接成功 · OpenCode ' + info.version); }
-      catch (error) { new Notice(error instanceof Error ? error.message : '连接失败'); }
-    }));
+    this.containerEl.createEl('h3', { text: 'NAS 管理的组件' });
+    const last = this.app.loadLocalStorage('obsb-last-update-v1');
+    this.containerEl.createEl('p', { text: this.plugin.updateStatus });
+    if (typeof last === 'number') this.containerEl.createEl('small', { text: '上次检查 ' + new Date(last).toLocaleString() });
+    for (const [name, text] of installedVersions(this.app)) new Setting(this.containerEl).setName(name).setDesc(text);
+    if (!Platform.isMobile) {
+      const installed = this.app.loadLocalStorage('obsb-core-installed-v1');
+      new Setting(this.containerEl).setName('桌面 Core').setDesc(this.plugin.developer.selected
+        ? '开发者模式 · 在「账号与设备」中查看工作副本' : installed
+        ? '已安装 · ' + String(installed).slice(0, 12) : '未安装 NAS 发行包或使用自定义目录');
+    }
     this.containerEl.createEl('h2', { text: '一键记录' });
     this.containerEl.createEl('p', { text: '桌面入口直接打开记录框，离线保存到本地 InBox。复制链接后用手机桌面的快捷方式功能配置；冷启动需等待 Obsidian 加载。' });
     new Setting(this.containerEl).setName('桌面链接').addText(text => {

@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { openStore, paths } from '../store.mjs';
 import { createApi } from '../http.mjs';
 import { dockerRunner, taskLimits } from '../docker.mjs';
+import { syncInstaller, signup } from '../signup.mjs';
 
 const images = process.env.OBSB_TEST_IMAGES || 'obsb-agent';
 
@@ -143,7 +144,7 @@ test('模拟 CodeBuddy 和 Antigravity 在独立执行容器中编辑、续接�
   assert.equal(switched.data.text, 'A_edited');
 });
 
-async function setup(t, live = false) {
+async function setup(t, live = false, install) {
   const root = await mkdtemp(join(tmpdir(), 'OBSB 双用户-'));
   const store = openStore(root);
   let api;
@@ -156,7 +157,7 @@ async function setup(t, live = false) {
     store.close();
     await rm(root, { recursive: true, force: true });
   });
-  const alice = await store.add('alice', true);
+  const alice = await store.add('alice', 'developer');
   const bob = await store.add('bob');
   const calls = [];
   const models = { codex: ['first', 'second', 'gpt-5.4'] };
@@ -169,10 +170,10 @@ async function setup(t, live = false) {
       return { text: data.owner, cached: null, cursor: { session: 'private-id' }, resumed: !!data.cursor };
     }
   };
-  api = createApi(store, runner).listen(0, '127.0.0.1');
+  api = createApi(store, runner, undefined, undefined, install).listen(0, '127.0.0.1');
   await once(api, 'listening');
   const request = async (url, token, body, method = body ? 'POST' : 'GET', signal) => {
-    const res = await fetch('http://127.0.0.1:' + api.address().port + '/v1/' + url, {
+    const res = await fetch('http://127.0.0.1:' + api.address().port + (url.startsWith('admin/') ? '/' : '/v1/') + url, {
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
       method, body: body && JSON.stringify(body), signal
     });
@@ -385,4 +386,322 @@ test('Linux 容器内并发读写、原生会话恢复、切换模型和运行�
   assert.equal((await request('devices/' + a.device, a.token, null, 'DELETE')).status, 200);
   assert.equal((await pending).status, 401);
   assert.equal((await turn(b.token, '继续', { chatId: second.data.chatId })).data.text, '乙 edited');
+});
+
+test('管理员包含开发者资格，概况仅显示授权字段，撤权即时生效', async t => {
+  const { alice, bob, store, login, request } = await setup(t);
+  const a = await login(alice), b = await login(bob);
+  const create = { action: 'create', name: 'new-user' };
+  const signin = ({name, password}) => request('admin/login', '', { name, password });
+  assert.equal((await request('admin/accounts', '')).status, 401);
+  assert.equal((await signin(alice)).status, 401);
+  store.setAdmin('bob', true);
+  assert.equal((await request('admin/accounts', b.token, create)).status, 401);
+  assert.equal((await request('admin', b.token, create)).status, 404);
+  assert.equal((await request('me', b.token)).data.developer, true);
+  const { token } = (await signin(bob)).data;
+  assert.equal(store.devices(bob.id).length, 1);
+  assert.equal((await request('me', token)).status, 401);
+  const second = (await signin(bob)).data;
+  assert.equal((await request('admin/logout', second.token, {})).status, 200);
+  assert.equal((await request('admin/accounts', second.token)).status, 401);
+  store.accountUsage(alice.id, 'codex', 'one', { input: 1 });
+  const rows = (await request('admin/accounts', token)).data;
+  assert.deepEqual(rows[0], { id:alice.id, name: 'alice', role: 'developer', self: false, devices: 1, sync: false,
+    status: 'active', changed: null, deviceList: store.devices(alice.id).map(d => ({...d})),
+    usage: [{ agent: 'codex', model: 'one', metric: 'input', total: 1 }] });
+  assert.deepEqual(rows[1].usage, []);
+  assert.equal(rows[1].role, 'admin');
+  assert.equal(rows[1].self, true);
+  for (const payload of [{ ...create, enabled: true }, { ...create, admin: true }, { ...create, name: '../x' },
+    { ...create, role: 'owner' }, { ...create, role: null }, { action: 'role', id:bob.id, name: 'bob', role: 'user' },
+    { action: 'role', id:alice.id, name: 'alice', role: ['admin'] }, { action: 'sync', id:alice.id, name: 'alice', role: 'admin' },
+    { action: 'admin', name: 'alice', enabled: true }, { action: 'developer', name: 'alice', enabled: 1 }]) {
+    assert.equal((await request('admin/accounts', token, payload)).status, 400);
+  }
+  const result = await request('admin/accounts', token, create);
+  assert.equal(result.status, 201);
+  assert.deepEqual(Object.keys(result.data).sort(), ['name', 'password']);
+  const c = await login(result.data);
+  assert.equal((await request('admin/accounts', token, create)).status, 409);
+  for (const enabled of [true, false]) {
+    const role = enabled ? 'developer' : 'user';
+    assert.equal((await request('admin/accounts', token, { action: 'role', id:store.owner(create.name), name: create.name, role })).status, 200);
+    assert.equal((await request('me', c.token)).data.developer, enabled);
+    assert.equal((await request('admin/accounts', c.token)).status, 401);
+  }
+  assert.ok(!JSON.stringify((await request('admin/accounts', token)).data).includes(result.data.password));
+  const add = store.add;
+  store.add = (...args) => {
+    const result = add(...args);
+    store.setAdmin('bob', false);
+    return result;
+  };
+  assert.equal((await request('admin/accounts', token, { action: 'create', name: 'late' })).status, 401);
+  assert.throws(() => store.owner('late'), /不存在/);
+  assert.equal((await request('admin/accounts', token)).status, 401);
+});
+
+test('创建时选角色，管理员可授权同级，降级立即撤销网页会话且保留设备', async t => {
+  const { alice, bob, store, request, login } = await setup(t);
+  store.setAdmin('alice', true);
+  const signin = ({name, password}) => request('admin/login', '', {name, password});
+  const first = (await signin(alice)).data.token;
+  const manage = (token, name, role, action = 'role') => request('admin/accounts', token, {action, name, role,
+    id: action === 'create' ? undefined : store.accounts().find(r => r.name === name)?.id});
+  const created = await manage(first, 'other', 'admin', 'create');
+  assert.equal(created.status, 201);
+  const third = (await signin(created.data)).data.token;
+  assert.ok(third);
+  const dev = await manage(third, 'coder', 'developer', 'create');
+  assert.equal((await signin(dev.data)).status, 401);
+  assert.equal((await request('me', (await login(dev.data)).token)).data.developer, true);
+  const device = await login(bob);
+  assert.equal((await manage(third, 'bob', 'admin')).status, 200);
+  assert.equal((await request('me', device.token)).data.developer, true);
+  const second = (await signin(bob)).data.token;
+  assert.equal((await manage(second, 'other', 'developer')).status, 200);
+  assert.equal((await request('admin/accounts', third)).status, 401);
+  assert.equal((await signin(created.data)).status, 401);
+  assert.equal((await manage(first, 'bob', 'user')).status, 200);
+  assert.equal((await request('me', device.token)).data.developer, false);
+  assert.equal((await manage(first, 'bob', 'admin')).status, 200);
+  assert.equal((await request('admin/accounts', second)).status, 401);
+  assert.equal((await signin(bob)).status, 200);
+  assert.equal((await manage(first, 'missing', 'admin')).status, 404);
+});
+
+test('停用、删除、恢复及永久删除隔离账号，旧授权和同名账号不能继承数据', async t => {
+  const pauses = [];
+  const install = async () => {};
+  install.pause = async id => { pauses.push(id); };
+  const {alice,bob,store,login,request,turn,calls} = await setup(t, false, install);
+  const admin = async ({name,password}) => request('admin/login', '', {name,password});
+  store.setAdmin('alice', true);
+  store.setAdmin('bob', true);
+  const a = (await admin(alice)).data.token, b = (await admin(bob)).data.token;
+  const first = await login(bob), second = await login(bob), mine = await login(alice);
+  const act = (action, extras = {}, token = a) => request('admin/accounts',token,
+    {id:bob.id, name:bob.name, action, ...extras});
+  for (const action of ['disable','delete','purge']) {
+    assert.equal((await act(action, {id:alice.id,name:alice.name})).status, 400);
+  }
+  assert.equal((await act('disable',{},mine.token)).status, 401);
+  assert.equal((await act('revoke',{device:mine.device})).status, 404);
+  assert.equal((await act('revoke',{device:first.device})).status, 200);
+  assert.equal((await request('me',first.token)).status, 401);
+  assert.equal((await request('me',second.token)).status, 200);
+  const pending = turn(second.token, 'wait');
+  while (!calls.length) await pause(10);
+  assert.equal((await act('disable')).status, 200);
+  assert.equal((await pending).status, 401);
+  assert.equal((await request('admin/accounts',b)).status, 401);
+  assert.equal((await admin(bob)).status, 401);
+  assert.equal((await store.login('bob',bob.password,'old')), null);
+  assert.equal((await act('sync')).status, 409);
+  assert.equal((await act('enable')).status, 200);
+  assert.equal((await request('me',second.token)).status, 401);
+  const now = await login(bob);
+  const note = join(paths(store.root,bob.id).vault,'Raw','keep.md');
+  await writeFile(note,'keep');
+  store.accountUsage(bob.id,'codex','one',{input:42});
+  store.savePreferences(bob.id,0,{test:true});
+  store.claimOrigin(bob.id,'server');
+  const purge = {confirm:'bob',password:alice.password};
+  assert.equal((await act('purge',purge)).status,409);
+  assert.equal((await act('delete',{confirm:'wrong'})).status,400);
+  assert.equal((await act('delete',{confirm:'bob'})).data.status,'deleted');
+  assert.equal((await request('me',now.token)).status,401);
+  assert.equal((await act('enable')).status,409);
+  assert.equal((await act('role',{role:'user'})).status,409);
+  await assert.rejects(store.add('bob'),/已存在/);
+  assert.equal((await act('restore')).data.status,'disabled');
+  assert.equal((await admin(bob)).status,401);
+  assert.equal((await act('enable')).status,200);
+  assert.equal((await admin(bob)).status,200);
+  assert.equal(store.usage(bob.id)[0].total,42);
+  assert.equal((await act('delete',{confirm:'bob'})).status,200);
+  assert.equal((await act('purge',{...purge,password:'invalid'})).status,400);
+  install.pause = async () => { throw Error('wrong container'); };
+  assert.equal((await act('purge',purge)).status,503);
+  assert.equal(store.status(bob.id),'deleted');
+  install.pause = async id => { pauses.push(id); };
+  assert.equal((await act('purge',purge)).data.status,'purged');
+  assert.ok(pauses.length && pauses.every(id => id === bob.id));
+  assert.throws(() => store.owner('bob'),/不存在/);
+  const replacement = await store.add('bob');
+  assert.notEqual(replacement.id,bob.id);
+  assert.equal(store.isAdmin(replacement.id),false);
+  assert.deepEqual(await readdir(join(paths(store.root,replacement.id).vault,'Raw')),[]);
+  assert.equal(await readFile(note,'utf8'),'keep');
+  assert.equal((await act('delete',{confirm:'bob'})).status,409);
+  assert.equal((await request('me',mine.token)).status,200);
+});
+
+test('重启保持停用，停止同步前核对容器、项目和知识库归属', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'obsb-disabled-'));
+  let store = openStore(root);
+  t.after(async () => { store.close(); await rm(root, {recursive:true, force:true}); });
+  const user = await store.add('member');
+  const device = await store.login(user.name,user.password,'test');
+  store.changeStatus(user.name,user.id,'disable',()=>{});
+  store.close();
+  store = openStore(root);
+  assert.equal(await store.verify(user.name,user.password),null);
+  assert.ok(!store.auth(device.token));
+  const project = 'obsb-nas-0123456789ab', container = 'a'.repeat(64);
+  const info = {Name:'/'+project+'-sync-'+user.id, Config:{Labels:{'org.obsb.pilot':project}},
+    Mounts:[{Destination:'/vault',Source:'unrelated'}],
+    HostConfig:{RestartPolicy:{Name:'unless-stopped'}},State:{Running:true}};
+  const install = syncInstaller(store,project,'127.0.0.1',5984,async args => {
+    if (args[0] === 'ps') return container;
+    if (args[0] === 'inspect') return args[2] === '{{json .}}' ? JSON.stringify(info) : String(info.State.Running);
+    assert.deepEqual(args,['stop','-t','8',container]);
+    info.State.Running = false;
+  });
+  const lifecycle = signup(store,install,new Map());
+  await pause(10);
+  assert.equal(lifecycle.summary(user.id).setup,'stop-failed');
+  assert.ok(info.State.Running);
+  info.Mounts[0].Source=paths(store.root,user.id).vault;
+  assert.equal(await lifecycle.pause(user.id),true);
+  assert.equal(info.State.Running,false);
+  assert.equal(lifecycle.prepare(user.name),false);
+});
+
+test('管理员用自己的密码重置其他账号，旧密码、所有设备和后台会话立即失效', async t => {
+  const { alice, bob, login, request, store, turn, calls } = await setup(t);
+  const signin = ({name, password}) => request('admin/login', '', {name, password});
+  store.setAdmin(alice.name, true);
+  store.setAdmin(bob.name, true);
+  const token = (await signin(alice)).data.token;
+  const oldWeb = (await signin(bob)).data.token;
+  const own = await login(alice), a = await login(bob), b = await login(bob);
+  const note = join(paths(store.root, bob.id).vault, 'Raw', 'preserve.md');
+  await writeFile(note, 'unchanged');
+  const next = 'abcdefg1';
+  const reset = (extra = {}, key = token) => request('admin/accounts', key, {
+    action:'reset-password', name:bob.name, id:bob.id, password:alice.password, next, ...extra
+  });
+  assert.equal((await reset({}, own.token)).status, 401);
+  assert.equal((await reset({name:alice.name, id:alice.id})).status, 400);
+  assert.equal((await reset({id:randomUUID()})).status, 409);
+  for (const payload of [{password:'wrong'}, {password:undefined}, {next:'abcdef1'}, {next:' '.repeat(12)},
+    {next:'onlylettersabc'}, {next:'123456789012'}, {next:'1234!@#$'},
+    {next:'x'.repeat(257)}, {current:bob.password}, {role:'user'}]) {
+    assert.equal((await reset(payload)).status, 400);
+  }
+  assert.equal((await request('me', a.token)).status, 200);
+  assert.equal((await request('admin/accounts', oldWeb)).status, 200);
+  const pending = turn(a.token, 'wait');
+  while (!calls.length) await pause(10);
+  assert.deepEqual(await reset(), {status:200, data:{ok:true}});
+  assert.equal((await pending).status, 401);
+  for (const d of [a,b]) assert.equal((await request('me',d.token)).status, 401);
+  assert.equal((await request('admin/accounts',oldWeb)).status, 401);
+  assert.equal((await signin(bob)).status, 401);
+  assert.equal((await signin({...bob, password:next})).status, 200);
+  await login({...bob, password:next});
+  assert.equal((await request('me',own.token)).status, 200);
+  assert.equal((await request('admin/accounts',token)).status, 200);
+  assert.equal(await readFile(note,'utf8'), 'unchanged');
+});
+
+test('停用中可以重置，不自动启用，回收站和写入前撤权时拒绝重置', async t => {
+  const {alice, bob, request, store} = await setup(t);
+  store.setAdmin(alice.name,true);
+  const {token} = (await request('admin/login','',{name:alice.name,password:alice.password})).data;
+  const post = (action, extra = {}) => request('admin/accounts',token,{action, name:bob.name,id:bob.id,...extra});
+  const data = {password:alice.password,next:'ABC123!@'};
+  assert.equal((await post('delete',{confirm:bob.name})).status,200);
+  assert.equal((await post('reset-password',data)).status,409);
+  await post('restore');
+  assert.equal((await post('reset-password',data)).status,200);
+  assert.equal(await store.verify(bob.name,data.next),null);
+  await post('enable');
+  assert.equal(await store.verify(bob.name,data.next),bob.id);
+  const reset = store.resetPassword;
+  store.resetPassword = (...args) => {
+    const pending = reset(...args);
+    store.setAdmin(alice.name,false);
+    return pending;
+  };
+  assert.equal((await post('reset-password',{...data,next:'another-test-password2'})).status,401);
+  assert.equal(await store.verify(bob.name,data.next),bob.id);
+});
+
+test('管理员自助改密退出该账号所有后台会话并保留已授权设备', async t => {
+  const { alice, bob, store, login, request } = await setup(t);
+  const device = await login(alice);
+  store.setAdmin('alice', true);
+  store.setAdmin('bob', true);
+  const admin = ({name, password}) => request('admin/login', '', {name, password});
+  const first = (await admin(alice)).data.token, second = (await admin(alice)).data.token;
+  const other = (await admin(bob)).data.token;
+  const change = {current:alice.password, next:'A1234567'};
+  const set = (token, data = change) => request('admin/password', token, data);
+  for (const token of ['', device.token]) assert.equal((await set(token)).status, 401);
+  for (const invalid of [{current:'wrong'}, {next:alice.password}, {next:'short'}, {next:' '.repeat(13)},
+    {next:'abcdef1'}, {next:'12345678'}, {next:'abcdefgh'}, {next:'a'.repeat(256)+'1'}, {next:'a'.repeat(12)+'1\n'}, {name:'bob'}]) {
+    const r = await set(first, {...change, ...invalid});
+    assert.equal(r.status, 400);
+    assert.ok(!JSON.stringify(r.data).includes(alice.password));
+  }
+  assert.deepEqual(await set(first), {status:200, data:{ok:true}});
+  for (const token of [first, second]) assert.equal((await request('admin/accounts', token)).status, 401);
+  assert.equal((await request('admin/accounts', other)).status, 200);
+  assert.equal((await request('me', device.token)).data.id, alice.id);
+  assert.equal((await admin(alice)).status, 401);
+  assert.equal((await admin({...alice, password:change.next})).status, 200);
+  await login({...alice, password:change.next});
+  assert.equal((await admin(bob)).status, 200);
+});
+
+test('改密写入前复核管理员授权，被撤权时保留原密码', async t => {
+  const { alice, store, request } = await setup(t);
+  store.setAdmin('alice', true);
+  const {token} = (await request('admin/login', '', {name:alice.name, password:alice.password})).data;
+  const change = store.changePassword;
+  store.changePassword = (...args) => {
+    const pending = change(...args);
+    store.setAdmin('alice', false);
+    return pending;
+  };
+  const result = await request('admin/password', token, {current:alice.password, next:'replacement-secret1'});
+  assert.equal(result.status, 401);
+  assert.equal(await store.verify(alice.name, alice.password), alice.id);
+});
+
+test('管理员建号后后台开通同步，失败可重试，公共 CLI 只读并独立于用户', async t => {
+  let calls = 0, done;
+  const install = async name => {
+    assert.equal(name, 'new');
+    if (++calls === 1) throw Error('private database settings');
+    await new Promise(resolve => { done = resolve; });
+  };
+  const { alice, bob, login, store, runner, request } = await setup(t, false, install);
+  const b = await login(bob);
+  store.setAdmin('alice', true);
+  const a = (await request('admin/login', '', { name: alice.name, password: alice.password })).data;
+  const send = (action, token = a.token) => request('admin/accounts', token, { action, name: 'new',
+    id: action === 'create' ? undefined : store.owner('new') });
+  const summary = async () => (await request('admin/accounts', a.token)).data.find(u => u.name === 'new');
+  assert.equal((await send('create')).status, 201);
+  assert.equal((await summary()).setup, 'failed');
+  assert.equal(store.pendingSync(store.owner('new')), true);
+  assert.equal((await send('sync', b.token)).status, 401);
+  assert.equal((await send('sync')).status, 202);
+  assert.equal((await send('sync')).status, 409);
+  assert.equal((await summary()).setup, 'starting');
+  assert.equal((await send('disable')).status, 409);
+  done();
+  assert.equal((await summary()).setup, 'ready');
+  assert.equal(store.pendingSync(store.owner('new')), false);
+  assert.equal(calls, 2);
+  assert.equal((await send('codebuddy')).status, 400);
+  runner.sharedAgents = async () => [{ agent: 'codebuddy', ready: true }];
+  assert.deepEqual((await request('admin/agents', a.token)).data, [{ agent: 'codebuddy', ready: true }]);
+  assert.equal((await request('admin/agents', b.token)).status, 401);
+  store.setAdmin('alice', false);
+  assert.equal((await request('admin/agents', a.token)).status, 401);
 });

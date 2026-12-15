@@ -33,7 +33,8 @@ export async function buildCore(destination) {
     await writeFile(out, contents, { flag: 'wx' });
     sha256[relative] = createHash('sha256').update(contents).digest('hex');
   }
-  const manifest = { id: 'obsb-core', version: '0.3.0-beta.2', capabilities: ['probe', 'ask', 'turn', 'full-access', 'personal-skills', 'tags', 'validate'], sha256 };
+  const { version } = JSON.parse(await readFile(join(root, '../plugins/obsb-chat/manifest.json'), 'utf8'));
+  const manifest = { id: 'obsb-core', version, capabilities: ['probe', 'ask', 'turn', 'full-access', 'personal-skills', 'tags', 'validate'], sha256 };
   await writeFile(join(destination, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx' });
   return manifest;
 }

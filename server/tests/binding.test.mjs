@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -83,6 +83,13 @@ test('首次绑定核验 NAS 目录、CouchDB、并发来源和重启后的归�
   assert.equal((await call(c.token, randomUUID())).status, 409);
   assert.equal((await call(c.token)).data.owner, c.id);
   const d = await user('fourth');
+  // Simulate a restart after creating the database and its user, before
+  // publishing the settings file. The original encryption key must survive.
+  const config = join(root, 'server', 'livesync', d.id + '.json');
+  const passphrase = liveSync(store, port).settings({ id: d.id, device: randomUUID() }).passphrase;
+  await rename(config, config + '.pending');
+  await provision(store, 'fourth', port, admin);
+  assert.equal(liveSync(store, port).settings({ id: d.id, device: randomUUID() }).passphrase, passphrase);
   assert.equal((await call(d.token)).status, 200);
   assert.equal((await call(d.token, randomUUID())).status, 409);
   const sync = liveSync(store, port), signal = AbortSignal.timeout(15000);
@@ -96,4 +103,21 @@ test('首次绑定核验 NAS 目录、CouchDB、并发来源和重启后的归�
   const deleted = await fetch(base + b.database + '/raw%2Ftest.md?rev=' + revisions[0], { method: 'DELETE', headers });
   assert.ok(deleted.ok);
   assert.deepEqual(await sync.conflicts(b.id, signal), []);
+});
+
+test('新建账号拒绝已重定向的用户或笔记父目录，不写入外部文件', async t => {
+  for (const parent of ['users', 'vaults']) {
+    const root = await mkdtemp(join(tmpdir(), 'obsb-store-'));
+    const outside = await mkdtemp(join(tmpdir(), 'obsb-other-'));
+    const store = openStore(root);
+    t.after(async () => {
+      store.close();
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    });
+    await symlink(outside, join(store.root, parent), 'junction');
+    await assert.rejects(store.add('first'), /账号目录异常/);
+    assert.deepEqual(store.accounts(), []);
+    assert.deepEqual(await readdir(outside), []);
+  }
 });

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Shared NAS tools. Only a trusted host operator or service may invoke Docker.
+set -eu
+PATH=/var/packages/ContainerManager/target/usr/bin:/usr/local/bin:/usr/bin:/bin:$PATH
+export PATH
+unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+export DOCKER_HOST=unix:///var/run/docker.sock
+image=nas-cli:1
+network=nas-cli-egress
+volume=nas-cli-codebuddy-auth
+uid=1026
+gid=100
+auth=/tmp/home/.local/share/CodeBuddyExtension/Data/Public/auth
+test "$(docker image inspect -f '{{index .Config.Labels "org.nas.cli"}}' "$image")" = 1
+if [ "${1:-}" = install ]; then
+  if ! docker network inspect "$network" >/dev/null 2>&1; then
+    docker network create --label org.nas.cli=1 --opt com.docker.network.bridge.enable_icc=false "$network" >/dev/null
+  fi
+  if ! docker volume inspect "$volume" >/dev/null 2>&1; then
+    docker volume create --label org.nas.cli=1 "$volume" >/dev/null
+  fi
+fi
+test "$(docker network inspect -f '{{index .Labels "org.nas.cli"}} {{index .Options "com.docker.network.bridge.enable_icc"}}' "$network")" = '1 false'
+test "$(docker volume inspect -f '{{index .Labels "org.nas.cli"}}' "$volume")" = 1
+run() {
+  flags=$1
+  shift
+  docker run --rm --init $flags --network "$network" --user "$uid:$gid" --read-only \
+    --security-opt=no-new-privileges --cap-drop=ALL --log-driver none --memory=1g \
+    --tmpfs /tmp:rw,nosuid,nodev,size=128m --tmpfs "/tmp/home:rw,nosuid,nodev,uid=$uid,gid=$gid,mode=0700" \
+    --mount "type=volume,src=$volume,dst=$auth,volume-nocopy" -e HOME=/tmp/home "$image" "$@"
+}
+case "${1:-}" in
+  install)
+    docker run --rm --network none --read-only --user 0:0 --mount "type=volume,src=$volume,dst=/auth" \
+      "$image" sh -ec 'chmod 700 /auth; chown "$1:$2" /auth' sh "$uid" "$gid" ;;
+  status) run '' node /opt/nas-cli/session.mjs codebuddy status ;;
+  login) run '-it' node /opt/nas-cli/session.mjs codebuddy login ;;
+  run) shift; run '-i' codebuddy "$@" ;;
+  *) echo 'Usage: nas-cli install|login|status|run [codebuddy arguments]' >&2; exit 1 ;;
+esac

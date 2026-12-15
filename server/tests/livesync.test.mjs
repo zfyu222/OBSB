@@ -75,4 +75,20 @@ test('每台设备单独授权，复制只允许本人库，撤权终止长轮�
   assert.equal((await wait).status, 401);
   assert.equal((await call(one, database)).status, 401);
   assert.equal((await call(two, database + '/_local/checkpoint')).status, 200);
+  store.setAdmin(other.name, true);
+  const post = async (path, body, token = '') => fetch(new URL('/admin/' + path, url), {
+    method:'POST', body:JSON.stringify(body), headers:{'content-type':'application/json', authorization:'Bearer '+token}
+  });
+  const {token} = await (await post('login', {name:other.name,password:other.password})).json();
+  const started = new Promise(resolve => { notify = resolve; });
+  const poll = call(two, database + '/_changes?feed=longpoll');
+  await started;
+  const target = {name:owner.name, id:owner.id};
+  assert.equal((await post('accounts', {...target,action:'disable'}, token)).status,200);
+  assert.equal((await poll).status,401);
+  assert.equal((await post('accounts', {...target,action:'enable'}, token)).status,200);
+  assert.equal((await call(two, database)).status,401);
+  const three = await grant(await login(owner));
+  assert.equal(three.passphrase,two.passphrase);
+  assert.equal((await call(three, database)).status,200);
 });

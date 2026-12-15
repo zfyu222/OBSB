@@ -13,7 +13,17 @@ const installedKey = 'obsb-core-installed-v1';
 let installedRoot: string | undefined;
 // null means developer mode was requested but has not passed validation.
 let sourceRoot: string | null | undefined;
-export function selectSource(root: string | null | undefined) { sourceRoot = root; }
+const coreListeners = new Set<() => void>();
+export function onCoreChange(refresh: () => void) {
+  coreListeners.add(refresh);
+  return () => { coreListeners.delete(refresh); };
+}
+function coreChanged() { for (const refresh of coreListeners) refresh(); }
+export function selectSource(root: string | null | undefined) {
+  if (sourceRoot === root) return;
+  sourceRoot = root;
+  coreChanged();
+}
 function destination(hash: string) {
   const load = (window as Window & { require?: NodeRequire }).require;
   if (Platform.isMobile || !load || !/^[a-f0-9]{64}$/.test(hash)) return;
@@ -54,6 +64,7 @@ export function installCore(app: App, files: Record<string, string>, hash: strin
   }
   app.saveLocalStorage(installedKey, hash);
   installedRoot = root;
+  coreChanged();
 }
 
 // Desktop only. Resolve executables from the host environment, never from
@@ -105,15 +116,14 @@ function run(args: string[], input: string, signal: AbortSignal): Promise<string
 }
 
 export const desktopCore = {
-  async check(agent: LocalAgent, signal: AbortSignal) {
+  async discover(signal: AbortSignal): Promise<{agent: LocalAgent; version: string; models: string[]}[]> {
     const text = await run(['probe'], '', signal);
-    type Probe = { agent: string; available: boolean; version?: string; error?: string; models?: string[]; access?: string };
-    let result: Probe | undefined;
-    try { result = (JSON.parse(text) as Probe[]).find(entry => entry.agent === agent); }
-    catch { throw new Error('本地 Core 检测失败，请检查安装和 Node.js 版本'); }
-    if (!result?.available || !result.version) throw new Error(result?.error || names[agent] + ' 不可用');
-    if (result.access !== 'full' || !Array.isArray(result.models)) throw new Error('请更新本地 Core 以支持完全访问模式');
-    return { version: result.version, models: result.models };
+    try {
+      return JSON.parse(text).filter((item: Record<string, unknown>) =>
+        item.available === true && item.access === 'full' && typeof item.version === 'string' &&
+        typeof item.agent === 'string' && Object.prototype.hasOwnProperty.call(names, item.agent) &&
+        Array.isArray(item.models) && item.models.every(m => typeof m === 'string'));
+    } catch { throw new Error('本地 Core 检测失败，请检查安装和 Node.js 版本'); }
   },
   async turn(vault: Vault, agent: LocalAgent, question: string, signal: AbortSignal,
     state: ChatState & { model: string; personal?: { root: string; entries: { name: string; hash: string }[] }; owner?: string }): Promise<Reply> {

@@ -208,9 +208,13 @@ export function releaseStore(root, get = download) {
 
 // Small uncompressed ZIP, only three fixed UTF-8 plugin files and optionally
 // the empty vault's enable list. No local data.json or vault state is read.
-export function installer(pack, vault) {
+export function installer(pack, vault, origin) {
   const files = names.map(name => [(vault ? 'OBSB/.obsidian/plugins/' : '') + chat + '/' + name, pack.files[name]]);
   if (vault) files.push(['OBSB/.obsidian/community-plugins.json', '["obsb-chat"]']);
+  if (vault && typeof origin === 'string' && origin.startsWith('https://') &&
+      URL.canParse(origin) && new URL(origin).origin === origin) {
+    files.push(['OBSB/.obsidian/plugins/' + chat + '/server.json', JSON.stringify({ url: origin })]);
+  }
   const parts = [], central = [];
   let offset = 0;
   for (const [name, value] of files) {

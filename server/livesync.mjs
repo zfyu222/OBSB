@@ -75,6 +75,7 @@ export function liveSync(store, port, host = '127.0.0.1') {
     } catch { /* unprovisioned accounts cannot access any database */ }
   }
   return {
+    configured: id => !!config(id),
     async conflicts(id, signal) {
       if (!port) return [];
       const s = config(id);

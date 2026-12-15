@@ -112,3 +112,28 @@ test('无权限和手机不启动 Git，缺少 Git、只读仓库和网络异常
   assert.equal(run(info.root, 'rev-parse', 'HEAD'), info.head);
   assert.equal(dev.ready, true);
 });
+
+test('新克隆的开发版可以离线读取标签和校验 YAML，重新初始化不覆盖开发依赖', async t => {
+  const { dev, run, repo, base } = fixture(t);
+  const work = path.join(base, 'starting');
+  for (const p of ['core/cli.mjs', 'core/index.mjs', 'core/adapters/cli.mjs',
+    'plugins/obsb-chat/package.json', 'plugins/obsb-chat/package-lock.json', 'plugins/obsb-chat/scripts/metadata.mjs']) {
+    const file = path.join(work, p);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.copyFileSync(path.resolve('../..', p), file);
+  }
+  run(work, 'add', '.');
+  run(work, 'commit', '-m', 'checkout');
+  run(work, 'push', repo, 'main');
+  const { root } = await dev.run('initialize');
+  fs.mkdirSync(path.join(base, 'Raw'));
+  fs.writeFileSync(path.join(base, 'Raw', 'note.md'), '---\ntags: [test]\nsummary_final: 测试\n---\n测试');
+  const cli = (...args) => JSON.parse(execFileSync(process.execPath, [path.join(root, 'core/cli.mjs'), ...args],
+    { cwd: base, windowsHide: true, encoding: 'utf8' }));
+  assert.deepEqual(cli('tags').tags, [['test', 1]]);
+  assert.ok(cli('validate', 'Raw/note.md').ok);
+  const sentinel = path.join(root, 'plugins', 'obsb-chat', 'node_modules', 'keep.txt');
+  fs.writeFileSync(sentinel, 'keep');
+  await dev.run('initialize');
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep');
+});

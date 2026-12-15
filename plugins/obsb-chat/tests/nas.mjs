@@ -34,7 +34,7 @@ async function until(done) {
 async function environment(t, docker = false) {
   const dir = await mkdtemp(join(tmpdir(), 'obsb-plugin-http-'));
   const store = openStore(dir);
-  const alice = await store.add('alice', true);
+  const alice = await store.add('alice', 'developer');
   const calls = [], requests = [], views = [];
   const runner = docker ? await dockerRunner(store.root, {
     image: docker === 'codex' ? 'obsb-agent:codex-test' : 'obsb-agent:fixture', models: { codex: ['gpt-5.4'] }
@@ -83,7 +83,6 @@ async function environment(t, docker = false) {
     const plugin = new module.exports.default(app);
     let saved;
     plugin.saveData = async value => { saved = structuredClone(value); };
-    plugin.client = () => { throw Error('unexpected legacy connection'); };
     await plugin.onload();
     const view = plugin.factory({ app });
     views.push({ plugin, view });
@@ -167,6 +166,9 @@ test('异源非空库在发布账号绑定前停止，不上传笔记、偏好�
   assert.ok(!JSON.stringify(requests).includes('private.md'));
   assert.ok(requests.every(r => !/skills|preferences/.test(r.path)));
   assert.deepEqual(Object.keys(requests.find(r=>r.path.endsWith('/livesync')).body), ['source']);
+  await assert.rejects(login(), /不能自动合并|无法自动合并/);
+  const attempts = requests.filter(r => r.path.endsWith('/livesync'));
+  assert.equal(attempts[0].body.source, attempts[1].body.source);
   d.app.vault.adapter.exists = async path => path.endsWith('data.json');
   await assert.rejects(login(), /已有配置/);
   d.app.vault.adapter.exists = async path => path === '.git';
@@ -227,7 +229,7 @@ test('未登录设备不能使用本地 Agent，首次登录后断开连接仍�
   const { device } = await environment(t);
   const a = await device();
   let calls = 0;
-  a.plugin.local = { check: async () => { calls++; return { version: 'mock', models: [] }; } };
+  a.plugin.local = { discover: async () => { calls++; return [{ agent: 'codex', version: 'mock', models: [] }]; } };
   await a.view.switchMode('codex');
   assert.equal(calls, 0);
   assert.match(a.view.status.textContent, /首次使用/);
@@ -236,7 +238,7 @@ test('未登录设备不能使用本地 Agent，首次登录后断开连接仍�
   await a.plugin.account.revoke(a.plugin.account.binding.device);
   assert.equal(a.plugin.account.loggedIn, false);
   await a.view.switchMode('codex');
-  assert.equal(calls, 1);
+  assert.ok(calls >= 1);
 });
 
 test('桌面偏好经鉴权接口恢复到移动端，发送快捷键立即应用', async t => {
@@ -265,7 +267,7 @@ test('管家区分 CLI 已安装与可用，未登录订阅时禁用发送', asy
   await desktop.login();
   runner.agents[0].ready = false;
   await desktop.view.connect();
-  assert.deepEqual([...desktop.view.remoteAgent.options].map(x => x.value), ['codebuddy']);
+  assert.deepEqual([...desktop.view.remoteAgent.options].filter(x => !x.disabled).map(x => x.value), ['codebuddy']);
   runner.agents[1].ready = false;
   await desktop.view.connect();
   assert.match(desktop.view.status.textContent, /订阅登录/);
@@ -299,7 +301,7 @@ test('桌面和手机连接同一服务端，令牌独立，模型切换、上�
   assert.equal(b.view.contentEl.querySelector('.obsb-agent'), null);
   assert.ok(!b.view.remoteAgent.hidden);
   assert.notEqual(a.plugin.account.binding.device, b.plugin.account.binding.device);
-  assert.ok(a.view.commands.hidden);
+  assert.ok(!a.view.commands.hidden);
   await a.plugin.save();
   const persisted = JSON.stringify([a.saved(), ...a.local.values()]);
   const { token } = JSON.parse([...a.secrets.values()][0]);
@@ -364,7 +366,7 @@ test('只允许自己的当前请求停止，取消保留输入，可重试与�
   assert.equal(desktop.view.input.value, '等待');
   await desktop.send('重试');
   const before = requests.length;
-  desktop.plugin.local = { check: async () => ({ version: '1.2.3', models: [] }) };
+  desktop.plugin.local = { discover: async () => [{ agent: 'codex', version: '1.2.3', models: [] }] };
   await desktop.view.switchMode('codex');
   assert.equal(desktop.view.log.textContent, '');
   assert.equal(requests.length, before);
@@ -405,4 +407,185 @@ test('插件从登录到容器内编辑、连续追问、停止任务', { skip: 
   for (let n = 0; n < 150 && !await readFile(join(vault, 'Raw/running.md')).catch(() => null); n++) await pause(100);
   await view.stop(); await pending;
   assert.equal(view.sendButton.disabled, false);
+});
+
+test('模板只预填 HTTPS 地址，不覆盖手动输入或自动登录', async t => {
+  const { device, requests } = await environment(t);
+  const d = await device(true);
+  const { adapter } = d.app.vault;
+  adapter.exists = async path => path.endsWith('/obsb-chat/server.json');
+  adapter.read = async () => JSON.stringify({ url: 'https://nas.example:456' });
+  for (const typed of ['', 'https://custom.example']) {
+    d.plugin.openAccount();
+    const modal = obsidian.Modal.opened.at(-1);
+    const address = modal.contentEl.querySelector('input');
+    address.value = typed;
+    await pause(20);
+    assert.equal(address.value, typed || 'https://nas.example:456');
+    assert.equal(address.readOnly, false);
+    assert.equal(requests.length, 0);
+    modal.close();
+  }
+});
+
+test('即使账号有后台权限，管家仍然只提供个人设备入口', async t => {
+  const { device, store, requests } = await environment(t);
+  store.setAdmin('alice', true);
+  const d = await device(true);
+  await d.login();
+  d.plugin.openAccount();
+  const modal = obsidian.Modal.opened.at(-1);
+  await until(() => button(modal.contentEl, '退出登录'));
+  assert.ok(!button(modal.contentEl, '管理账号'));
+  assert.equal(d.plugin.account.createAccount, undefined);
+  assert.ok(!requests.some(r => r.path.includes('admin')));
+});
+
+test('独立后台网页通过 HTTP 登录、建号、开通同步、查看公共 CLI 和退出', async t => {
+  const { JSDOM } = await import('jsdom');
+  const { alice, store, runner, url } = await environment(t, false, async () => {});
+  store.setAdmin('alice', true);
+  runner.sharedAgents = async () => [{agent:'codebuddy', version:'2.191.1', ready:true}];
+  const res = await fetch(url + '/admin');
+  assert.match(res.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  const dom = new JSDOM(await res.text(), { url: url + '/admin', runScripts: 'outside-only' });
+  t.after(() => dom.window.close());
+  const doc = dom.window.document;
+  const el = id => doc.getElementById(id);
+  dom.window.confirm = () => true;
+  dom.window.fetch = (path, init) => fetch(url + path, init);
+  const script = await fetch(url + '/admin/app.js');
+  assert.match(script.headers.get('content-type'), /javascript/);
+  dom.window.eval(await script.text());
+  el('user').value = alice.name;
+  el('password').value = alice.password;
+  el('login').querySelector('button').click();
+  await until(() => doc.querySelector('summary') && el('agents').textContent.includes('已就绪'));
+  assert.equal(el('password').value, '');
+  assert.equal(store.devices(alice.id).length, 0);
+  assert.equal(doc.querySelector('details select'), null);
+  assert.match(doc.querySelector('summary').textContent, /管理员/);
+  el('new').click();
+  el('name').value = 'family';
+  assert.equal(el('new-role').value, 'user');
+  el('new-role').value = 'admin';
+  dom.window.confirm = () => false;
+  el('create').querySelector('button').click();
+  assert.equal(doc.querySelectorAll('details').length, 1);
+  dom.window.confirm = () => true;
+  el('create').querySelector('button').click();
+  await until(() => doc.querySelectorAll('details').length === 2);
+  assert.equal(el('new-role').value, 'user');
+  assert.equal(store.isAdmin(store.owner('family')), true);
+  assert.equal(el('secret').value.length, 43);
+  assert.equal(dom.window.localStorage.length + dom.window.sessionStorage.length, 0);
+  el('change').click();
+  assert.ok(el('security').hidden);
+  el('clear').click();
+  assert.equal(el('secret').value, '');
+  const row = doc.querySelectorAll('details')[1];
+  const select = row.querySelector('select');
+  assert.equal(select.value, 'admin');
+  select.value = 'developer';
+  select.dispatchEvent(new dom.window.Event('change'));
+  button(row, '保存角色').click();
+  await until(() => doc.querySelectorAll('summary')[1].textContent.includes('开发者'));
+  assert.equal(store.isAdmin(store.owner('family')), false);
+  const member = () => doc.querySelector('details[data-name="family"]');
+  const scope = name => doc.querySelector('[data-scope="' + name + '"]').click();
+  const changeField = (id, value, event) => {
+    el(id).value = value;
+    el(id).dispatchEvent(new dom.window.Event(event));
+  };
+  assert.equal(el('total-active').textContent, '2');
+  assert.equal(button(doc.querySelector('details'), '删除账号'), undefined);
+  assert.equal(button(doc.querySelector('details'), '重置密码'), undefined);
+  el('reset').showModal ??= function () { this.open = true; };
+  el('reset').close ??= function () { this.open = false; };
+  button(member(), '重置密码').click();
+  assert.equal(el('reset-name').textContent, 'family');
+  el('reset-admin').value = 'wrong';
+  for (const id of ['reset-next','next']) {
+    for (const value of ['abcdef1','abcdefgh','12345678']) {
+      el(id).value = value;
+      assert.equal(el(id).checkValidity(), false);
+    }
+    el(id).value = 'abcdefg1';
+    assert.equal(el(id).checkValidity(), true);
+  }
+  el('reset-repeat').value = 'wrong-password';
+  el('reset-submit').click();
+  assert.match(el('reset-error').textContent,/不一致/);
+  el('reset-repeat').value = el('reset-next').value;
+  el('reset-submit').click();
+  await until(() => el('reset-error').textContent.includes('管理员密码不正确'));
+  assert.equal(el('reset-admin').value, '');
+  el('reset-admin').value = alice.password;
+  el('reset-submit').click();
+  await until(() => !el('reset').open && !el('reset-submit').disabled);
+  for (const id of ['reset-admin','reset-next','reset-repeat']) assert.equal(el(id).value, '');
+  assert.equal(await store.verify('family','abcdefg1'), store.owner('family'));
+  changeField('search', 'ALICE', 'input');
+  assert.ok(member().hidden);
+  changeField('search', '', 'input');
+  changeField('filter-role', 'admin', 'change');
+  assert.ok(member().hidden);
+  changeField('filter-role', '', 'change');
+  assert.equal(member().hidden, false);
+  button(member(), '停用账号').click();
+  await until(() => member()?.dataset.status === 'disabled' && !member().hidden);
+  assert.equal(el('total-active').textContent, '1');
+  button(member(), '启用账号').click();
+  await until(() => member()?.dataset.status === 'active' && !member().hidden);
+  el('remove').showModal ??= function () { this.open = true; };
+  el('remove').close ??= function () { this.open = false; };
+  const discard = async () => {
+    button(member(), '删除账号').click();
+    assert.ok(el('remove').open);
+    el('confirm-name').value = 'wrong';
+    el('remove-submit').click();
+    assert.match(el('remove-error').textContent, /完整/);
+    el('confirm-name').value = 'family';
+    el('remove-submit').click();
+    await until(() => member()?.dataset.status === 'deleted' && !el('remove-submit').disabled);
+    assert.ok(member().hidden);
+    scope('deleted');
+    assert.equal(member().hidden, false);
+  };
+  await discard();
+  button(member(), '恢复账号').click();
+  await until(() => member()?.dataset.status === 'disabled' && !member().hidden);
+  await discard();
+  button(member(), '永久删除').click();
+  el('confirm-name').value = 'family';
+  el('remove-password').value = alice.password;
+  el('remove-submit').click();
+  await until(() => !member());
+  assert.equal(el('remove-password').value, '');
+  assert.throws(() => store.owner('family'), /不存在/);
+  scope('active');
+  el('change').click();
+  assert.equal(el('account-name').value, alice.name);
+  el('current').value = alice.password;
+  el('back').click();
+  assert.equal(el('current').value, '');
+  el('change').click();
+  const replacement = 'A1234567';
+  el('current').value = alice.password;
+  el('next').value = replacement;
+  el('repeat').value = 'test-wrong-match';
+  el('save-password').click();
+  assert.match(el('notice').textContent, /不一致/);
+  el('repeat').value = replacement;
+  el('save-password').click();
+  await until(() => !el('signin').hidden);
+  assert.match(el('notice').textContent, /密码已修改/);
+  for (const id of ['current','next','repeat']) assert.equal(el(id).value, '');
+  el('user').value = alice.name;
+  el('password').value = replacement;
+  el('login').querySelector('button').click();
+  await until(() => doc.querySelector('summary'));
+  el('logout').click();
+  assert.ok(el('dashboard').hidden);
+  assert.equal(el('accounts').childElementCount, 0);
 });

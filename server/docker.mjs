@@ -46,7 +46,7 @@ export function taskLimits(info) {
 
 // Host-only configuration. No client input becomes a mount, Docker option,
 // executable or environment variable. A turn owns its temporary containers.
-export async function dockerRunner(root, { image, models = {}, network = 'none', workspaceRoot = root, tools }) {
+export async function dockerRunner(root, { image, models = {}, network = 'none', workspaceRoot = root, tools, taskDir = process.env.OBSB_TASK_DIR }) {
   const enabled = tools === undefined ? undefined : tools.split(',').map(name => name.trim());
   if (enabled && (new Set(enabled).size !== enabled.length || enabled.some(name => !agentNames.includes(name)))) {
     throw new Error('OBSB_AGENT_TOOLS 必须是已支持且不重复的 CLI 名称');
@@ -58,7 +58,10 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
   createCore({ models }); // validate the same model IDs as the desktop
   const uid = process.getuid?.() ?? 1000, gid = process.getgid?.() ?? 1000;
   if (!uid || !gid) throw new Error('请使用非 root 服务账号启动');
-  const [digest, mode] = (await docker(['image', 'inspect', '--format', '{{.Id}} {{index .Config.Labels "org.obsb.agent"}}', image])).split(' ');
+  const [digest, kind, cli] = (await docker(['image', 'inspect', '--format',
+    '{{.Id}}|{{index .Config.Labels "org.obsb.agent"}}|{{index .Config.Labels "org.nas.cli"}}', image])).split('|');
+  const shared = cli === '1' && (!kind || kind === '<no value>');
+  const mode = shared ? 'preview' : kind;
   if (!/^sha256:[a-f0-9]{64}$/.test(digest)) throw new Error('无效镜像');
   if (!['fixture', 'codex-test', 'preview'].includes(mode)) throw new Error('请重新构建 OBSB 任务镜像');
   const isolated = mode !== 'fixture';
@@ -74,22 +77,35 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
   const common = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
     '--user', uid + ':' + gid, ...limits,
     '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m', '--log-driver=none', '--entrypoint=node'];
+  const auth = '.local/share/CodeBuddyExtension/Data/Public/auth';
+  const mountAuth = home => ['--mount', 'type=volume,src=nas-cli-codebuddy-auth,dst=' + home + '/' + auth + ',volume-nocopy'];
+  if (shared) {
+    if (tools !== 'codebuddy' || !taskDir || !taskDir.startsWith('/') || /[,"\r\n]/.test(taskDir) ||
+        taskDir.split('/').some(p => p === '..' || p === '.')) throw Error('请配置 NAS CLI 任务目录和工具');
+    if (await docker(['volume', 'inspect', '-f', '{{index .Labels "org.nas.cli"}}', 'nas-cli-codebuddy-auth']) !== '1')
+      throw Error('请先安装 NAS CLI');
+    common.push('--mount', 'type=bind,src=' + taskDir + ',dst=/opt/obsb,readonly');
+  }
   // Only launch explicitly enabled CLIs. The probe reuses the packaged adapter.
-  const probeArgs = enabled ? ['--input-type=module', '-e',
+  const probeArgs = ['--input-type=module', '-e',
     "import { createCli } from '/opt/obsb/core/adapters/cli.mjs';" +
     "const cli = createCli(); console.log(JSON.stringify(await Promise.all(process.argv.slice(1).map(" +
-    "async name => ({...await cli.probe(name), available: true})))));", ...enabled]
-    : ['/opt/obsb/core/cli.mjs', 'probe'];
-  const probe = JSON.parse(await docker(['run', '--rm', ...common, '--network=none',
-    '-e', 'HOME=/tmp', digest, ...probeArgs]));
-  const agents = probe.filter(item => item.available).map(({ agent, version }) => ({
-    agent, version, models: models[agent] ?? [], access: 'full', ready: mode !== 'preview'
-  }));
-  if (!agents.length) throw new Error('镜像内没有可用 CLI');
-  const versions = { codex: '0.177.4', codebuddy: '2.191.1', antigravity: '1.5.30' };
-  if (mode === 'codex-test') versions.codebuddy = versions.antigravity = '1.0.0';
-  if (isolated && (agents.length !== (enabled ?? agentNames).length ||
-      agents.some(item => versions[item.agent] !== item.version))) throw new Error('请重新构建匹配的 CLI 镜像');
+    "name => cli.probe(name).catch(() => null)))));", ...(enabled ?? agentNames)];
+  const agents = [];
+  let probing;
+  function discover() {
+    if (!probing) {
+      probing = docker(['run', '--rm', ...common, '--network=none',
+        '-e', 'HOME=/tmp', digest, ...probeArgs]).then(output => {
+          const installed = JSON.parse(output).filter(Boolean).map(({ agent, version }) => ({
+            agent, version, models: models[agent] ?? [], access: 'full', ready: mode !== 'preview'
+          }));
+          agents.splice(0, agents.length, ...installed);
+        }).finally(() => { probing = undefined; });
+    }
+    return probing;
+  }
+  await discover();
 
   async function controller(owner, agent) {
     if (!validId(owner) || !agents.some(item => item.agent === agent)) throw new Error('无效账号或 Agent');
@@ -97,11 +113,31 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
     const state = join(root, 'server', mode === 'preview' ? agent : 'offline-' + agent, owner);
     await mkdir(state, { recursive: true, mode: 0o700 });
     if (await realpath(state) !== state) throw new Error('会话目录异常');
-    return ['--mount', 'type=bind,src=' + state + ',dst=/controller', '-e', 'HOME=/controller'];
+    const args = ['--mount', 'type=bind,src=' + state + ',dst=/controller', '-e', 'HOME=/controller'];
+    if (shared) {
+      const target = join(state, auth);
+      await mkdir(target, { recursive: true, mode: 0o700 });
+      if (await realpath(target) !== target) throw Error('授权挂载路径异常');
+      args.push(...mountAuth('/controller'));
+    }
+    return args;
   }
 
   const checking = new Map();
+  function sharedStatus() {
+    if (!checking.has('codebuddy')) {
+      const check = docker(['run', '--rm', '--init', ...common, '--network', network,
+        '--tmpfs', '/tmp/home:rw,nosuid,nodev,uid=' + uid + ',gid=' + gid + ',mode=0700',
+        ...mountAuth('/tmp/home'), '-e', 'HOME=/tmp/home', digest, '/opt/nas-cli/session.mjs', 'codebuddy', 'status']);
+      checking.set('codebuddy', check.then(value => value === 'signed-in').finally(() => checking.delete('codebuddy')));
+    }
+    return checking.get('codebuddy');
+  }
   async function status(owner, agent) {
+    if (shared) {
+      if (!validId(owner) || agent !== 'codebuddy') throw Error('无效账号或 Agent');
+      return sharedStatus();
+    }
     if (mode !== 'preview') throw new Error('测试镜像不支持登录');
     const args = await controller(owner, agent);
     const key = owner + ':' + agent;
@@ -116,7 +152,15 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
   return {
     agents,
     status,
+    async sharedAgents() {
+      if (!shared) return [];
+      await discover();
+      if (!agents.length) return [];
+      return [{ agent: 'codebuddy', version: agents[0].version,
+        ready: network !== 'none' && await sharedStatus().catch(() => false) }];
+    },
     async login(owner, agent) {
+      if (shared) throw Error('请在 NAS CLI 中维护公共授权');
       if (mode !== 'preview') throw new Error('测试镜像不支持登录');
       const args = await controller(owner, agent);
       if (network === 'none') throw new Error('登录需要正式 CLI 镜像和专用出站网络');
@@ -131,6 +175,7 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
       if (code !== 0 || !await status(owner, agent)) throw new Error('未确认 CLI 登录，请重新检查');
     },
     async agentsFor(owner) {
+      if (mode === 'preview') await discover();
       if (mode !== 'preview' || network === 'none') return agents;
       return Promise.all(agents.map(async item => ({
         ...item, ready: await status(owner, item.agent).catch(() => false)
