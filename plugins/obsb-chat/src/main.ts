@@ -1,4 +1,4 @@
-import { Component, ItemView, MarkdownRenderer, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, requestUrl } from 'obsidian';
+import { type App, Component, ItemView, MarkdownRenderer, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, requestUrl, requireApiVersion } from 'obsidian';
 import { ApiError, OpenCodeClient, type Connection } from './client';
 import { FormCards } from './forms';
 import { ConfirmAction, SessionManager } from './sessions';
@@ -6,6 +6,13 @@ import { copyMessage } from './clipboard';
 import { CaptureModal, captureUri, type CaptureState } from './capture';
 import { renderChanges } from './changes';
 import { avoidMobileOverlays } from './mobile-layout';
+import { desktopCore, names, restoreCore, type LocalAgent, type ChatState } from './local';
+import { AccountModal, ServerAccount, ServerError, type Agent } from './server';
+import { provisionSync } from './livesync';
+import { Preferences, shortcuts, type Shortcut } from './preferences';
+import { PersonalSkills } from './skills';
+import { DeveloperMode } from './developer';
+import { checkUpdates, installedVersions, scheduleUpdates } from './updates';
 import { applyTextDelta, chatUri, chronological, commandInput, messageText, noteTarget, type Message, type Permission, type Session, type StreamPreview } from './protocol';
 
 const VIEW = 'obsb-chat';
@@ -14,13 +21,74 @@ const DEFAULTS: Settings = { serverUrl: '', username: 'opencode', password: '', 
 type Context = { path: string; selection?: string };
 
 export default class ObsbChatPlugin extends Plugin {
+  local = desktopCore;
+  account!: ServerAccount;
+  preferences!: Preferences;
+  personal!: PersonalSkills;
+  developer!: DeveloperMode;
+  openAccount(): void { new AccountModal(this.app, this.account, this.developer).open(); }
   settings: Settings = { ...DEFAULTS };
   private captureModal?: CaptureModal;
   private captureQueued = false;
   private chatQueued = false;
   private unloaded = false;
+  updateStatus = '启动时及每小时自动检查 NAS 推荐版本';
   private saveQueue: Promise<void> = Promise.resolve();
   async onload(): Promise<void> {
+    this.account = new ServerAccount(this.app);
+    this.preferences = new Preferences(this.app, this.account);
+    this.personal = new PersonalSkills(this.app, this.account);
+    restoreCore(this.app);
+    this.developer = new DeveloperMode(this.app, this.account);
+    this.developer.restore();
+    this.register(() => this.developer.stop());
+    const reloading = !!(this.app as App & { obsbReloading?: boolean }).obsbReloading;
+    if (reloading) this.updateStatus = '管家已更新并重新加载';
+    let pending = Promise.resolve();
+    const sync = (manual = false) => {
+      pending = pending.then(async () => {
+        if (this.unloaded) return;
+        try {
+          this.account.syncStatus = await provisionSync(this.app, this.account);
+          if (manual) new Notice(this.account.syncStatus);
+        } catch (error) {
+          this.account.syncStatus = error instanceof Error && /^(同步库|当前版本|LiveSync)/.test(error.message)
+            ? error.message : '同步配置未完成，请检查网络或在命令面板重试「配置笔记同步」';
+          new Notice(this.account.syncStatus);
+        }
+      });
+      return pending;
+    };
+    if ('plugins' in this.app && this.app.workspace.onLayoutReady) this.app.workspace.onLayoutReady(() => {
+      if (this.unloaded) return;
+      this.register(this.account.subscribe(() => { this.account.syncStatus = ''; }));
+      this.register(this.preferences.start());
+      this.register(this.personal.start());
+      if (reloading) void sync();
+      this.register(scheduleUpdates(this.app, this.account, async () => {
+        let configured = false;
+        await this.developer.refreshRole();
+        try {
+          this.updateStatus = '正在核对 NAS 推荐版本…';
+          this.updateStatus = await checkUpdates(this.app, this.account, requireApiVersion,
+            async () => { configured = true; await sync(); }, () => this.unloaded);
+          this.app.saveLocalStorage('obsb-last-update-v1', Date.now());
+          if (this.updateStatus.startsWith('已安装')) new Notice(this.updateStatus);
+        } catch {
+          this.updateStatus = '更新未完成，将在下次例行检查时重试';
+        }
+        if (!configured && !this.unloaded && this.account.loggedIn) await sync();
+      }, reloading));
+    });
+    this.addCommand({ id: 'configure-sync', name: '配置笔记同步', callback: () => sync(true) });
+    if (!Platform.isMobile) this.addCommand({ id: 'sync-personal-skills', name: '同步个人 Skills', callback: async () => {
+      await this.personal.sync();
+      new Notice(this.personal.status);
+    } });
+    this.addCommand({ id: 'sync-preferences', name: '同步通用偏好', callback: async () => {
+      await this.preferences.sync();
+      new Notice(this.preferences.status);
+    } });
     this.settings = { ...DEFAULTS, ...await this.loadData() };
     this.unloaded = false;
     this.settings.capture = { draft: '', ...this.settings.capture };
@@ -91,7 +159,7 @@ export default class ObsbChatPlugin extends Plugin {
     try { await copyMessage(chatUri(this.app.vault.getName()), document); new Notice('已复制桌面链接；快捷方式名称设为“OBSB AI 管家”'); }
     catch (error) { new Notice(error instanceof Error ? error.message : '复制失败'); }
   }
-  onunload(): void { this.unloaded = true; this.captureModal?.close(); }
+  onunload(): void { this.unloaded = true; this.developer?.stop(); this.captureModal?.close(); }
   currentNote(): { file: TFile; selection?: string } | null {
     // A sidebar may become the active leaf; activeEditor retains the last note.
     const editor = this.app.workspace.activeEditor;
@@ -115,6 +183,21 @@ export default class ObsbChatPlugin extends Plugin {
 }
 
 class ChatView extends ItemView {
+  private nas = false;
+  private remoteAgent!: HTMLSelectElement;
+  private agents: Agent[] = [];
+  private chatId?: string;
+  private runningId?: string;
+  private unsubscribe?: () => void;
+  private localAgent?: LocalAgent;
+  private mode?: HTMLSelectElement;
+  private agentRequest?: AbortController;
+  private agentReady = false;
+  private agentRow = 0;
+  private chat: ChatState = { cursor: null, history: [] };
+  private model!: HTMLSelectElement;
+  private lastSelection = '';
+  private drafts = new Map<string, string>();
   private client!: OpenCodeClient;
   private sessions: Session[] = [];
   private messages = new Map<string, Message>();
@@ -173,13 +256,31 @@ class ChatView extends ItemView {
     const root = this.contentEl; root.empty(); root.addClass('obsb-chat');
     const toolbar = root.createDiv('obsb-toolbar');
     toolbar.createEl('strong', { text: 'AI 管家' });
-    this.button(toolbar, '新对话', () => this.newSession());
+    this.button(toolbar, '新对话', () => {
+      if (!this.localAgent && !this.nas) return this.newSession();
+      if (!this.submitting) { this.resetAgentChat(); this.clearMessages(); this.input.focus(); }
+    });
     this.button(toolbar, '刷新', () => this.connect());
+    this.button(toolbar, '账号与设备', () => this.plugin.openAccount());
     this.button(toolbar, '设置', () => this.plugin.openSettings());
     const close = this.button(toolbar, '×', () => { close.disabled = true; this.leaf.detach(); });
     close.addClass('obsb-close');
     close.setAttribute('aria-label', '关闭 AI 管家');
     close.setAttribute('title', '关闭 AI 管家');
+    if (!Platform.isMobile) {
+      const mode = this.mode = root.createEl('select', { cls: 'obsb-agent', attr: { 'aria-label': '运行位置与 Agent' } });
+      mode.createEl('option', { value: 'server', text: '服务器' });
+      for (const [id, name] of Object.entries(names)) {
+        mode.createEl('option', { value: id, text: '本地 · ' + name + '（完全访问）' });
+      }
+      mode.addEventListener('change', () => { void this.switchMode(mode.value).catch(error => this.fail(error)); });
+    }
+    const choices = root.createDiv('obsb-session-bar');
+    choices.hidden = true;
+    this.remoteAgent = choices.createEl('select', { attr: { 'aria-label': '服务器 Agent' } });
+    this.remoteAgent.addEventListener('change', () => this.populateModels(this.selectedModels()));
+    this.model = choices.createEl('select', { attr: { 'aria-label': '模型' } });
+    this.model.addEventListener('change', () => this.selectionStatus());
     const sessionBar = root.createDiv('obsb-session-bar');
     this.select = sessionBar.createEl('select', { attr: { 'aria-label': '服务器会话' } });
     this.select.addEventListener('change', () => { void this.choose(this.select.value).catch(error => this.fail(error)); });
@@ -240,20 +341,41 @@ class ChatView extends ItemView {
     this.input.addEventListener('keydown', event => {
       // Some mobile IMEs report keyCode 229 instead of isComposing.
       if (event.key !== 'Enter' || event.shiftKey || event.altKey || composing || event.isComposing || event.keyCode === 229) return;
+      const key = this.plugin.preferences.sendKey;
+      if (key === 'button' || (key === 'modifier' && !event.ctrlKey && !event.metaKey)) return;
       event.preventDefault();
       void this.send().catch(error => this.fail(error));
     });
     const actions = composer.createDiv('obsb-actions obsb-send-actions');
     this.sendButton = this.button(actions, '发送', () => this.send()); this.sendButton.addClass('mod-cta');
     this.stopButton = this.button(actions, '停止', () => this.stop()); this.stopButton.addClass('obsb-stop'); this.stopButton.disabled = true;
-    actions.createEl('span', { text: 'Enter 发送 · Shift+Enter 换行', cls: 'obsb-shortcut' });
+    const hint = actions.createEl('span', { text: shortcuts[this.plugin.preferences.sendKey], cls: 'obsb-shortcut' });
+    this.register(this.plugin.preferences.subscribe(() => hint.setText(shortcuts[this.plugin.preferences.sendKey])));
     this.mobileLayoutCleanup?.();
     if (Platform.isMobile) this.mobileLayoutCleanup = avoidMobileOverlays(root);
-    this.registerDomEvent(document, 'visibilitychange', () => { if (!document.hidden) void this.connect().catch(error => this.fail(error)); });
-    this.registerDomEvent(window, 'online', () => { void this.connect().catch(error => this.fail(error)); });
+    this.registerDomEvent(document, 'visibilitychange', () => { if (!this.localAgent && !document.hidden) void this.connect().catch(error => this.fail(error)); });
+    this.registerDomEvent(window, 'online', () => { if (!this.localAgent) void this.connect().catch(error => this.fail(error)); });
+    this.unsubscribe = this.plugin.account.subscribe(() => {
+      this.drafts.delete('server');
+      if (this.closed || this.localAgent) return;
+      this.epoch++;
+      this.stream?.abort(); window.clearTimeout(this.timer);
+      this.active = false; this.pendingForms = 0;
+      this.clearMessages(); this.forms.clear(); this.permissionsEl.empty();
+      this.input.value = ''; this.context = undefined; this.contextEl.empty();
+      this.session = ''; this.agents = []; this.chatId = undefined; this.lastSelection = '';
+      this.runningId = undefined;
+      this.agentReady = false; this.connected = false;
+      if (!this.submitting) void this.connect().catch(error => this.fail(error));
+    });
     await this.connect();
   }
-  async onClose(): Promise<void> { this.mobileLayoutCleanup?.(); this.mobileLayoutCleanup = undefined; this.closed = true; this.epoch++; this.stream?.abort(); window.clearTimeout(this.timer); this.forms?.clear(); this.clearMessages(); }
+  async onClose(): Promise<void> {
+    this.unsubscribe?.();
+    if (this.runningId) void this.plugin.account.stop(this.runningId).catch(() => {});
+    this.mobileLayoutCleanup?.(); this.mobileLayoutCleanup = undefined; this.closed = true; this.epoch++;
+    this.agentRequest?.abort(); this.stream?.abort(); window.clearTimeout(this.timer); this.forms?.clear(); this.clearMessages();
+  }
   private clearMessages(): void {
     for (const row of this.rendered.values()) this.removeChild(row.component);
     this.rendered.clear(); this.messages.clear(); this.previews.clear(); this.log?.empty(); this.messageCursor = undefined;
@@ -265,6 +387,14 @@ class ChatView extends ItemView {
     this.input.focus();
   }
   private controls(): void {
+    if (this.mode) this.mode.disabled = this.submitting;
+    if (this.localAgent || this.nas) {
+      this.remoteAgent.disabled = !this.agentReady || this.submitting;
+      this.model.disabled = !this.agentReady || this.submitting;
+      this.sendButton.disabled = !this.agentReady || this.submitting;
+      this.stopButton.disabled = !this.submitting;
+      return;
+    }
     this.sendButton.disabled = !this.connected || this.submitting || this.active || this.pendingForms > 0;
     this.stopButton.disabled = !(this.active || this.submitting); this.select.disabled = this.submitting;
     this.manageButton.disabled = !this.connected || this.submitting;
@@ -272,18 +402,132 @@ class ChatView extends ItemView {
   }
   private schedule(delay: number): void {
     window.clearTimeout(this.timer);
-    if (!this.closed) this.timer = window.setTimeout(() => { void this.refresh(); }, delay);
+    if (!this.closed && !this.localAgent && !this.nas) this.timer = window.setTimeout(() => { void this.refresh(); }, delay);
+  }
+  private selectedModels(): string[] {
+    return this.agents.find(item => item.agent === this.remoteAgent.value)?.models ?? [];
+  }
+  private resetAgentChat(): void {
+    this.chatId = undefined;
+    this.chat = { cursor: null, history: [] };
+    this.lastSelection = '';
+    this.selectionStatus();
+  }
+  private selectionKey(): string {
+    return JSON.stringify([this.localAgent ?? this.remoteAgent.value, this.model.value]);
+  }
+  private selectionStatus(): void {
+    if ((!this.localAgent && !this.nas) || !this.agentReady) return;
+    this.status.setText(this.lastSelection && this.lastSelection !== this.selectionKey()
+      ? '下一条会将近期问答（含选段）发给新选择，缓存可能失效。可点「新对话」清空上下文。'
+      : this.nas ? '服务器 · ' + this.plugin.account.binding?.name + ' · 使用服务器上的笔记'
+      : '完全访问 · 能以本机用户权限运行命令和修改文件，可能调用云模型');
+  }
+  private populateModels(models: string[], previous = ''): void {
+    this.model.empty();
+    this.model.createEl('option', { value: '', text: 'CLI 默认模型' });
+    for (const id of models) this.model.createEl('option', { value: id, text: id });
+    if (models.includes(previous)) this.model.value = previous;
+    this.selectionStatus();
+  }
+  private async switchMode(value: string): Promise<void> {
+    if (this.submitting || !this.mode || Platform.isMobile) return;
+    if (value !== 'server' && !this.plugin.account.binding) {
+      this.mode.value = 'server';
+      this.status.setText('首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent');
+      return;
+    }
+    const wasLocal = !!this.localAgent;
+    this.drafts.set(wasLocal ? 'local' : 'server', this.input.value);
+    this.localAgent = Object.prototype.hasOwnProperty.call(names, value) ? value as LocalAgent : undefined;
+    this.agentRequest?.abort();
+    this.active = false; this.pendingForms = 0;
+    const local = !!this.localAgent;
+    this.agentReady = false;
+    this.model.empty();
+    if (!wasLocal || !local) {
+      this.resetAgentChat();
+      this.forms.clear(); this.permissionsEl.empty(); this.clearMessages();
+      this.context = undefined; this.contextEl.empty();
+      this.input.value = this.drafts.get(local ? 'local' : 'server') ?? '';
+    }
+    await this.connect();
+  }
+  private async connectNas(epoch: number): Promise<void> {
+    this.agentReady = false; this.controls();
+    const account = this.plugin.account;
+    if (!account.loggedIn) {
+      this.remoteAgent.empty(); this.model.empty(); this.model.parentElement!.hidden = true;
+      this.status.setText('点击「账号与设备」登录 OBSB 服务器');
+      return;
+    }
+    this.status.setText('正在连接 OBSB 服务器…');
+    try {
+      await account.me();
+      if (epoch !== this.epoch || this.closed) return;
+      const list = await account.agents();
+      if (epoch !== this.epoch || this.closed) return;
+      this.agents = list;
+      const previous = this.remoteAgent.value;
+      this.remoteAgent.empty();
+      for (const item of list) {
+        const label = Object.prototype.hasOwnProperty.call(names, item.agent) ? names[item.agent as LocalAgent] : item.agent;
+        this.remoteAgent.createEl('option', { value: item.agent, text: label });
+      }
+      if (list.some(item => item.agent === previous)) this.remoteAgent.value = previous;
+      this.populateModels(this.selectedModels(), previous === this.remoteAgent.value ? this.model.value : '');
+      this.agentReady = true;
+      this.selectionStatus();
+    } catch (error) {
+      if (epoch === this.epoch && !this.closed) {
+        this.agents = [];
+        this.remoteAgent.empty(); this.model.empty();
+        this.model.parentElement!.hidden = true;
+        this.fail(error);
+      }
+    } finally {
+      if (epoch === this.epoch && !this.closed) this.controls();
+    }
   }
   async connect(): Promise<void> {
-    if (this.submitting) return;
+    if (this.submitting || this.closed) return;
+    this.nas = !this.localAgent && (!!this.plugin.account.binding || !this.plugin.settings.serverUrl || !this.plugin.settings.password);
+    const modern = this.nas || !!this.localAgent;
+    this.select.parentElement!.hidden = modern;
+    this.commands.hidden = this.compactButton.hidden = this.clearButton.hidden = modern;
+    this.remoteAgent.hidden = !this.nas;
+    this.model.parentElement!.hidden = !modern;
+    if (modern) this.olderButton.hidden = true;
+    this.input.placeholder = modern && !this.nas ? '问笔记或修改正文，可连续追问' : '问笔记、修改内容，或输入 /run-nightly';
     this.stream?.abort(); this.epoch++; window.clearTimeout(this.timer); this.streaming = false; this.connected = false; this.error = ''; this.controls();
-    if (!this.plugin.settings.serverUrl || !this.plugin.settings.password) { this.status.setText('在设置中填写 OpenCode 服务器地址和登录密码后，点击刷新'); return; }
+    if (this.localAgent) {
+      const agent = this.localAgent;
+      this.agentRequest?.abort();
+      const request = this.agentRequest = new AbortController();
+      this.agentReady = false; this.controls();
+      this.status.setText('正在检测本机 ' + names[agent] + '…');
+      try {
+        const { version, models } = await this.plugin.local.check(agent, request.signal);
+        if (request.signal.aborted) return;
+        this.populateModels(models, this.model.value);
+        this.agentReady = true;
+        this.selectionStatus();
+        this.status.setText(names[agent] + ' ' + version + ' · ' + this.status.textContent);
+      } catch (error) {
+        if (!request.signal.aborted) this.fail(error);
+      } finally {
+        if (!request.signal.aborted) this.controls();
+      }
+      return;
+    }
+    if (this.nas) return this.connectNas(this.epoch);
     const epoch = this.epoch;
     this.client = this.plugin.client(); this.status.setText('正在连接…');
     try {
       const info = await this.client.info(); if (epoch !== this.epoch || this.closed) return;
       if (!info.version.startsWith('2.')) throw new Error(`此插件需要 OpenCode 2.x，服务器版本为 ${info.version}`);
       await this.loadSessions(false);
+      if (epoch !== this.epoch || this.closed) return;
       const commands = await this.client.commands(); if (epoch !== this.epoch || this.closed) return;
       this.commands.empty(); this.commands.createEl('option', { text: '选择命令…', value: '' });
       this.commands.createEl('option', { text: '/compact · 压缩对话历史', value: 'compact' });
@@ -291,6 +535,7 @@ class ChatView extends ItemView {
       const wanted = this.sessions.find(item => item.id === this.plugin.settings.lastSession)?.id ?? this.sessions[0]?.id ?? '';
       this.connected = true;
       await this.choose(wanted);
+      if (epoch !== this.epoch || this.closed) return;
       this.stream = new AbortController(); const signal = this.stream.signal;
       // Native requestUrl remains the authoritative transport. SSE is optional;
       // Android WebViews and CORS restrictions fall back to incremental polling.
@@ -435,8 +680,9 @@ class ChatView extends ItemView {
         if (message.time?.completed) this.previews.delete(message.id);
       }
       if (this.messageCursor === undefined) this.messageCursor = result.cursor?.next ?? null;
-      await this.renderMessages(); this.showPermissions(permissions, id);
+      await this.renderMessages();
       if (id !== this.session || epoch !== this.epoch || this.closed) return;
+      this.showPermissions(permissions, id);
       this.pendingForms = forms.length; this.forms.update(forms);
       // Titles are generated asynchronously on the server. Refresh just this
       // option rather than rebuilding the dropdown and losing loaded history.
@@ -518,7 +764,7 @@ class ChatView extends ItemView {
       // Moving even an unchanged DOM node clears the user's text selection.
       if (current !== row.el) this.log.insertBefore(row.el, current);
     }
-    this.olderButton.hidden = !this.messageCursor;
+    this.olderButton.hidden = !!this.localAgent || this.nas || !this.messageCursor;
     if (scroll && pinned) this.log.scrollTop = this.log.scrollHeight;
   }
   private wireLinks(body: HTMLElement, source: string, component: Component): void {
@@ -546,6 +792,7 @@ class ChatView extends ItemView {
   }
   private async send(): Promise<void> {
     const text = this.input.value.trim(); if (!text || this.submitting || this.active || this.pendingForms) return;
+    if (this.localAgent || this.nas) return this.askAgent(text);
     if (!this.connected || !this.plugin.settings.password) { this.plugin.openSettings(); return; }
     const command = commandInput(text);
     if (command?.name === 'compact') {
@@ -575,16 +822,157 @@ class ChatView extends ItemView {
     await this.loadSessions(false); this.session = session.id; this.select.value = session.id;
     this.plugin.settings.lastSession = session.id; await this.plugin.save();
   }
-  private async stop(): Promise<void> { if (this.session) { await this.client.interrupt(this.session); this.schedule(300); } }
+  private async askAgent(text: string): Promise<void> {
+    const agent = this.localAgent;
+    if (!this.agentReady) return;
+    const nightly = text === '/run-nightly';
+    if (text.startsWith('/')) {
+      if (agent) throw new Error('本地模式不执行服务器命令');
+      if (!nightly && !/^\/(history|references|restore-note|revert-task|move|delete|merge-remove|apply)( |$)/.test(text))
+        throw new Error('未知服务器命令。可使用 /run-nightly 或 /history');
+      if (this.context) throw new Error('服务器命令无需附带笔记，请先移除引用');
+    }
+    const label = agent ? names[agent] : this.remoteAgent.selectedOptions[0].text;
+    const epoch = this.epoch;
+    const context = this.context;
+    const question = text + (context ? '\n\n当前库笔记：' + context.path +
+      (context.selection ? '\n选中文字：\n' + context.selection : '') : '');
+    const request = this.agentRequest = new AbortController();
+    const requestId = agent ? '' : crypto.randomUUID();
+    if (!agent) this.runningId = requestId;
+    this.submitting = true; this.controls();
+    this.status.setText(label + (nightly ? ' 正在服务器隔离副本中整理…' : agent ? ' 正在处理本地笔记…' : ' 正在处理服务器笔记…'));
+    let localStarted = false;
+    try {
+      const personal = agent ? this.plugin.personal.beginLocal() : {};
+      localStarted = !!personal.personal;
+      const reply = agent
+        ? await this.plugin.local.turn(this.app.vault, agent, question, request.signal, { ...this.chat, ...personal, model: this.model.value })
+        : await this.plugin.account.turn({ agent: this.remoteAgent.value, model: this.model.value, question,
+          requestId, chatId: this.chatId });
+      if (request.signal.aborted || this.closed || epoch !== this.epoch) return;
+      const result = reply.text;
+      this.lastSelection = this.selectionKey();
+      if ('chatId' in reply) this.chatId = reply.chatId;
+      else {
+        this.chat.cursor = reply.cursor;
+        this.chat.history = [...this.chat.history.slice(-5), { question, answer: result }];
+      }
+      const id = String(++this.agentRow);
+      const created = Date.now();
+      this.messages.set('q' + id, { id: 'q' + id, type: 'user', text: question, time: { created } });
+      this.messages.set('a' + id, { id: 'a' + id, type: 'assistant', content: [{ type: 'text', text: result }], time: { created: created + 1 } });
+      await this.renderMessages();
+      if (this.closed || epoch !== this.epoch) return;
+      if (this.input.value.trim() === text) {
+        this.input.value = ''; if (Platform.isMobile) this.input.style.height = '44px';
+      }
+      if (this.context === context) { this.context = undefined; this.contextEl.empty(); }
+      const cache = reply.cached === null ? '缓存用量未知' : '缓存读取 ' + reply.cached + ' token';
+      this.status.setText(label + (reply.resumed ? ' · 已续接会话' : agent ? ' · 完全访问' : ' · 服务器') + ' · ' + cache);
+    } catch (error) {
+      // A failed or interrupted native session may already contain this input.
+      if (agent) this.chat.cursor = null;
+      if (!request.signal.aborted && epoch === this.epoch) throw error;
+    } finally {
+      if (localStarted) this.plugin.personal.finishLocal();
+      else if (!agent) void this.plugin.personal.sync();
+      this.runningId = undefined;
+      this.submitting = false;
+      if (!this.closed && this.nas && epoch !== this.epoch) await this.connect();
+      if (!this.closed) this.controls();
+    }
+  }
+  private async stop(): Promise<void> {
+    if (this.nas) {
+      const id = this.runningId;
+      if (!id) return;
+      this.status.setText('正在停止服务器任务…');
+      try { await this.plugin.account.stop(id); }
+      catch (error) {
+        if (this.runningId === id && error instanceof ServerError && error.status === 404) {
+          this.status.setText('服务器未找到运行中的任务，请稍后重试');
+        } else if (this.runningId === id) throw error;
+      }
+      return;
+    }
+    if (this.localAgent) { this.agentRequest?.abort(); this.status.setText('已停止，问题已保留'); return; }
+    if (this.session) { await this.client.interrupt(this.session); this.schedule(300); }
+  }
 }
 
 class ChatSettings extends PluginSettingTab {
   constructor(private plugin: ObsbChatPlugin) { super(plugin.app, plugin); }
+  private unsubscribe?: () => void;
+  private unsubscribeSkills?: () => void;
+  hide(): void { this.unsubscribe?.(); this.unsubscribeSkills?.(); }
   display(): void {
     this.containerEl.empty(); this.containerEl.createEl('h2', { text: 'AI 管家连接' });
-    this.containerEl.createEl('p', { text: '连接现有 NAS OpenCode。保存后在聊天面板点击“刷新”。' });
+    new Setting(this.containerEl).setName('OBSB 服务器').setDesc('登录、查看本机身份或撤销设备。登录后管家优先连接新服务端。')
+      .addButton(button => button.setButtonText('账号与设备').onClick(() => this.plugin.openAccount()));
+    const prefs = this.plugin.preferences;
+    this.containerEl.createEl('h3', { text: '通用偏好' });
+    this.containerEl.createEl('p', { text: '登录后每分钟同步行号、可读行宽、内联标题和发送快捷键。草稿、布局及 Agent 选择仅保存在本机。' });
+    const state = new Setting(this.containerEl).setName('偏好同步')
+      .addButton(button => button.setButtonText('立即同步').onClick(() => prefs.sync()));
+    const controls = this.containerEl.createDiv();
+    const draw = () => {
+      state.setDesc(prefs.status);
+      controls.empty();
+      const conflict = prefs.conflict;
+      if (conflict) {
+        new Setting(controls).setName('选择发送快捷键').setDesc('本机 · ' + shortcuts[conflict.local] + '　NAS · ' + shortcuts[conflict.remote])
+          .addButton(b => b.setButtonText('保留本机').onClick(() => prefs.sync('local')))
+          .addButton(b => b.setButtonText('采用 NAS').onClick(() => prefs.sync('remote')));
+      } else {
+        new Setting(controls).setName('发送快捷键').addDropdown(d => d.addOptions(shortcuts).setValue(prefs.sendKey)
+          .onChange(value => { prefs.sendKey = value as Shortcut; void prefs.sync(); }));
+      }
+    };
+    this.unsubscribe?.();
+    this.unsubscribe = prefs.subscribe(draw);
+    draw();
+    this.containerEl.createEl('h3', { text: '个人 Skills' });
+    this.unsubscribeSkills?.();
+    if (Platform.isMobile) {
+      this.containerEl.createEl('p', { text: '手机使用 NAS 上的个人 Skills，可以让服务器 Agent 查看或修改。' });
+    } else {
+      const personal = this.plugin.personal;
+      const status = new Setting(this.containerEl).setName('个人 Skills 同步')
+        .addButton(b => b.setButtonText('立即同步').onClick(() => personal.sync()));
+      const area = this.containerEl.createDiv();
+      const render = () => {
+        status.setDesc(personal.status);
+        area.empty();
+        if (personal.root) {
+          area.createEl('p', { text: '个人目录下每个 Skill 使用「名称/SKILL.md」。只同步这份 Markdown，公共 Skills 随 Core 更新。' });
+          area.createEl('code', { text: personal.root }).style.overflowWrap = 'anywhere';
+        }
+        for (const c of personal.conflicts) {
+          const describe = (value: string | null) => value ? value.slice(0, 12) : '已删除';
+          new Setting(area).setName(c.name).setDesc('本机 ' + describe(c.local) + ' · NAS ' + describe(c.remote) + '。替换前旧文件会备份到 .history。')
+            .addButton(b => b.setButtonText('保留本机').onClick(() => personal.sync({ ...c, keep: 'local' })))
+            .addButton(b => b.setButtonText('采用 NAS').onClick(() => personal.sync({ ...c, keep: 'remote' })));
+        }
+      };
+      this.unsubscribeSkills = personal.subscribe(render);
+      render();
+    }
+      this.containerEl.createEl('h3', { text: 'NAS 管理的组件' });
+      const last = this.app.loadLocalStorage('obsb-last-update-v1');
+      this.containerEl.createEl('p', { text: this.plugin.updateStatus });
+      if (typeof last === 'number') this.containerEl.createEl('small', { text: '上次检查 ' + new Date(last).toLocaleString() });
+      for (const [name, text] of installedVersions(this.app)) new Setting(this.containerEl).setName(name).setDesc(text);
+      if (!Platform.isMobile) {
+        const installed = this.app.loadLocalStorage('obsb-core-installed-v1');
+        new Setting(this.containerEl).setName('桌面 Core').setDesc(this.plugin.developer.selected
+          ? '开发者模式 · 在「账号与设备」中查看工作副本' : installed
+          ? '已安装 · ' + String(installed).slice(0, 12) : '未安装 NAS 发行包或使用自定义目录');
+      }
+    const legacy = this.containerEl.createEl('details');
+    legacy.createEl('summary', { text: '旧版 OpenCode 连接设置' });
     const field = (name: string, key: keyof Connection | 'serverVault', description: string, secret = false) => {
-      new Setting(this.containerEl).setName(name).setDesc(description).addText(text => {
+      new Setting(legacy).setName(name).setDesc(description).addText(text => {
         text.setValue(this.plugin.settings[key]); if (secret) text.inputEl.type = 'password';
         text.onChange(async value => {
           this.plugin.settings[key] = secret ? value : value.trim();
@@ -598,7 +986,7 @@ class ChatSettings extends PluginSettingTab {
     field('登录密码', 'password', '保存在本机插件配置中；不填写 DeepSeek API Key。', true);
     field('服务器项目目录', 'directory', '日常对话使用 /workspace，避免混入 nightly 项目。');
     field('服务器笔记根目录', 'serverVault', '默认 /workspace/vault，用于把服务器路径转换成本地笔记链接。');
-    new Setting(this.containerEl).setName('测试连接').addButton(button => button.setButtonText('测试').onClick(async () => {
+    new Setting(legacy).setName('测试连接').addButton(button => button.setButtonText('测试').onClick(async () => {
       try { const info = await this.plugin.client().info(); new Notice('连接成功 · OpenCode ' + info.version); }
       catch (error) { new Notice(error instanceof Error ? error.message : '连接失败'); }
     }));

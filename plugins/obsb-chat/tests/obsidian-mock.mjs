@@ -1,6 +1,8 @@
 // Model only Obsidian API boundaries; tests exercise real ChatView lifecycle and events.
+export const requireApiVersion = () => true;
 export class Component {
   children = new Set(); cleanups = [];
+  register(cleanup) { this.cleanups.push(cleanup); }
   addChild(child) { this.children.add(child); return child; }
   removeChild(child) { child.unload(); this.children.delete(child); }
   registerDomEvent(el, name, handler, options) { el.addEventListener(name, handler, options); this.cleanups.push(() => el.removeEventListener(name, handler, options)); }

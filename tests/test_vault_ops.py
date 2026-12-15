@@ -27,6 +27,17 @@ class VaultOpsTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(vault), "add", "."], check=True)
         subprocess.run(["git", "-C", str(vault), "commit", "-m", "base"], check=True, capture_output=True)
 
+    def test_reference_lookup_ignores_opaque_assets_and_configuration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            vault = Path(temp)
+            (vault / "Raw").mkdir()
+            (vault / "Raw/n.md").write_text("note")
+            for folder in ("Assets", ".obsidian"):
+                (vault / folder).mkdir()
+                (vault / folder / "ignored.md").write_bytes(b"\xff[[n]]")
+            result = self.run_cli(vault, "references", "Raw/n.md")
+            self.assertEqual(json.loads(result.stdout)["references"], [])
+
     def test_move_rewrites_full_and_unique_short_links(self):
         with tempfile.TemporaryDirectory() as temp:
             vault = Path(temp)

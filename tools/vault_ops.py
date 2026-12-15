@@ -53,7 +53,16 @@ def atomic_write(path: Path, content: str) -> None:
 
 
 def note_files(vault: Path) -> list[Path]:
-    return sorted(path for path in vault.rglob("*.md") if path.is_file())
+    notes = []
+    for base, dirs, names in os.walk(vault, followlinks=False):
+        folder = Path(base)
+        dirs[:] = [name for name in dirs if not name.startswith(".") and
+                   not (folder == vault and name == "Assets")]
+        for name in names:
+            path = folder / name
+            if name.endswith(".md") and not name.startswith(".") and not path.is_symlink() and path.is_file():
+                notes.append(path)
+    return sorted(notes)
 
 
 def line_number(text: str, offset: int) -> int:
@@ -190,6 +199,13 @@ def git(vault: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
 
 
 def ensure_snapshot(vault: Path, source: Path, operation: str) -> str | None:
+    # The managed nightly executor cannot access the manager's Git metadata.
+    # Its checkout was already snapshotted before mounting this isolated tree.
+    if (operation == "merge" and Path(__file__).resolve().parent == vault / ".nightly-tools"
+            and (vault / ".nightly-context.json").is_file()):
+        context = json.loads((vault / ".nightly-context.json").read_text(encoding="utf-8"))
+        if re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", context.get("baseline", "")):
+            return context["baseline"]
     repo = Path(git(vault, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
     rel = source.relative_to(repo).as_posix()
     current = source.read_bytes()

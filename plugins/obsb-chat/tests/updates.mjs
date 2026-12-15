@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createHash } from 'node:crypto';
+import { checkUpdates, scheduleUpdates, provisionSync, setupFolders, Platform } from '../.test-build/main.mjs';
+
+test('目录初始化只执行一次，保留用户路径，名称冲突时不更改配置', async () => {
+  const config = { newFileLocation:'root', newFileFolderPath:'/', attachmentFolderPath:'/' };
+  const entries = new Map([['Assets',{}]]), saved = new Map();
+  const app = { vault: {
+    getAbstractFileByPath: k=>entries.get(k), createFolder: async k=>entries.set(k,{children:[]}),
+    getConfig: k=>config[k], setConfig: (k,v)=>{config[k]=v;}
+  }, loadLocalStorage:k=>saved.get(k), saveLocalStorage:(k,v)=>saved.set(k,v) };
+  const account = { binding:{owner:'one'}, loggedIn:true };
+  await assert.rejects(setupFolders(app,account),/同名/);
+  assert.equal(entries.size,1);
+  assert.equal(saved.size,0);
+  entries.clear();
+  await setupFolders(app,account);
+  assert.deepEqual(config,{ newFileLocation:'folder', newFileFolderPath:'InBox', attachmentFolderPath:'Assets' });
+  assert.equal(entries.size,4);
+  config.newFileLocation = 'root';
+  config.attachmentFolderPath = 'Photos';
+  await setupFolders(app,account);
+  assert.equal(config.newFileLocation,'root');
+  saved.clear();
+  config.newFileFolderPath = 'Custom';
+  await setupFolders(app,account);
+  assert.equal(config.newFileFolderPath,'Custom');
+  assert.equal(config.attachmentFolderPath,'Photos');
+});
+
+function fixture() {
+  const data = new Map(), installed = [], packs = new Map(), packages = [];
+  const hash = pack => createHash('sha256').update(JSON.stringify(pack)).digest('hex');
+  for (const id of ['obsb-chat','obsb-core','obsb-tasks','obsidian-enhancing-mindmap','obsidian-livesync']) {
+    const manifest = { id, version: id === 'obsidian-livesync' ? '1.0.30' : '0.3.0-beta.2', minAppVersion: '1.11.4', isDesktopOnly: id === 'obsb-core' };
+    const pack = { id, version: manifest.version, files: {
+      'manifest.json': JSON.stringify(manifest), 'main.js': 'new', 'styles.css': 'new css'
+    } };
+    packs.set(hash(pack), pack);
+    packages.push({ ...manifest, desktopOnly: manifest.isDesktopOnly, sha256: hash(pack) });
+  }
+  const dir = id => '.obsidian/plugins/' + id;
+  const host = {
+    manifests: {}, plugins: {},
+    async disablePlugin(id) { delete this.plugins[id]; },
+    async enablePluginAndSave(id) {
+      if (this.fail === id && data.get(dir(id) + '/main.js') === 'new') throw Error('reload');
+      installed.push(id);
+      this.plugins[id] = { manifest: this.manifests[id] };
+      if (id === 'obsb-chat') assert.equal(app.obsbReloading, true);
+    }
+  };
+  for (const id of ['obsb-chat', 'obsb-tasks']) {
+    host.manifests[id] = { id, version: '0.3.0-beta.1', dir: dir(id) };
+    host.plugins[id] = { manifest: host.manifests[id] };
+    data.set(dir(id) + '/data.json', 'personal');
+    data.set(dir(id) + '/main.js', 'old');
+    data.set(dir(id) + '/manifest.json', JSON.stringify(host.manifests[id]));
+    data.set(dir(id) + '/styles.css', 'old css');
+  }
+  const app = { plugins: host, vault: { configDir: '.obsidian', adapter: {
+    exists: async path => data.has(path), mkdir: async () => {},
+    read: async path => data.get(path), write: async (path, value) => data.set(path,value), remove: async path => data.delete(path)
+  } } };
+  const account = { binding: {}, loggedIn: true, releases: async () => ({ packages }), release: async digest => packs.get(digest) };
+  const run = () => checkUpdates(app, account, () => true, async () => installed.push('sync'), () => false);
+  return { data, installed, packs, packages, host, run, app, account };
+}
+
+test('移动端不下载 Core，先保存 LiveSync 配置，管家最后重载，个人设置原样保留', async () => {
+  const old = Platform.isMobile;
+  Platform.isMobile = true;
+  try {
+    const f = fixture();
+    await f.run();
+    assert.deepEqual(f.installed, ['obsb-tasks','obsidian-enhancing-mindmap','sync','obsb-chat']);
+    assert.equal(f.data.get('.obsidian/plugins/obsb-tasks/data.json'), 'personal');
+    assert.equal(f.host.plugins['obsb-chat'].manifest.version, '0.3.0-beta.2');
+    assert.equal(f.app.obsbReloading, undefined);
+    await f.run();
+    assert.equal(f.installed.filter(id => id === 'obsb-chat').length, 1);
+  } finally { Platform.isMobile = old; }
+});
+
+test('拒绝被替换的包或路径，整批下载完成之前不改动任何文件', async () => {
+  const f = fixture();
+  const original = new Map(f.data);
+  const pack = [...f.packs.values()].find(p => p.id === 'obsb-chat');
+  pack.files['../data.json'] = 'attack';
+  await assert.rejects(f.run(), /校验/);
+  assert.deepEqual(f.data, original);
+  assert.equal(f.installed.length, 0);
+  f.packages[0].id = '../unrelated';
+  await assert.rejects(f.run(), /校验/);
+});
+
+test('首次安装只有管家的空库，LiveSync 在密文落盘后才启用', async () => {
+  const { app, account, host, data, installed } = fixture();
+  const key = 'obsidian-livesync';
+  const state = new Map();
+  app.loadLocalStorage = k => state.get(k);
+  app.saveLocalStorage = (k, value) => state.set(k, value);
+  app.vault.adapter.list = async () => ({ files: [], folders: ['.obsidian'] });
+  delete host.plugins['obsb-tasks'];
+  delete host.manifests['obsb-tasks'];
+  for (const k of data.keys()) if (k.includes('/obsb-tasks/')) data.delete(k);
+  const owner = crypto.randomUUID(), device = crypto.randomUUID();
+  account.binding = { url: 'https://test.example', owner, device };
+  account.persistent = true;
+  account.liveSync = async () => ({ owner, device, database: 'obsb_' + owner.replaceAll('-', ''),
+    password: 'p'.repeat(43), passphrase: 's'.repeat(43) });
+  const enable = host.enablePluginAndSave.bind(host);
+  host.enablePluginAndSave = async id => {
+    if (id === key) {
+      const settings = JSON.parse(data.get('.obsidian/plugins/' + key + '/data.json'));
+      assert.ok(settings.encrypt && settings.encryptedPassphrase && !settings.usePluginSync);
+    }
+    return enable(id);
+  };
+  try {
+    await checkUpdates(app, account, () => true, () => provisionSync(app, account), () => false);
+    assert.deepEqual(installed, ['obsb-tasks', 'obsidian-enhancing-mindmap', key, 'obsb-chat']);
+  } finally { window.localStorage.clear(); }
+});
+
+test('插件重载失败后恢复三个旧文件和之前正在运行的版本', async () => {
+  const f = fixture();
+  const original = new Map(f.data);
+  f.host.fail = 'obsb-tasks';
+  await assert.rejects(f.run(), /reload/);
+  assert.deepEqual(f.data, original);
+  assert.equal(f.host.plugins['obsb-tasks'].manifest.version, '0.3.0-beta.1');
+});
+
+for (const phase of ['write','reload']) test('管家自身更新中断时恢复旧版并保留配置 · ' + phase, async () => {
+  const f = fixture();
+  const prefix = '.obsidian/plugins/obsb-chat/';
+  const original = new Map([...f.data].filter(([path])=>path.startsWith(prefix)));
+  if (phase === 'write') {
+    const adapter = f.app.vault.adapter, write = adapter.write;
+    adapter.write = async (path, value) => {
+      if (path === prefix+'styles.css' && value === 'new css') throw Error('write');
+      return write(path,value);
+    };
+  } else f.host.fail = 'obsb-chat';
+  await assert.rejects(f.run(), new RegExp(phase));
+  for (const [path, content] of original) assert.equal(f.data.get(path),content);
+  assert.equal(f.host.plugins['obsb-chat'].manifest.version,'0.3.0-beta.1');
+  assert.equal(f.app.obsbReloading,undefined);
+});
+
+test('启动和每小时只检查一次，自更新跳过重复检查，卸载清理定时器', async () => {
+  const orig = [window.setInterval,window.clearInterval];
+  const timers = new Set();
+  window.setInterval = (fn, ms) => { assert.equal(ms, 3600000); timers.add(fn); return fn; };
+  window.clearInterval = handle => timers.delete(handle);
+  let calls = 0;
+  const start = app => scheduleUpdates(app, { loggedIn: true, subscribe: () => () => {} }, async () => { calls++; });
+  try {
+    let stop = start({});
+    await Promise.resolve();
+    assert.equal(calls, 1);
+    for (const timer of timers) timer();
+    await Promise.resolve();
+    assert.equal(calls, 2);
+    stop();
+    stop = start({ obsbReloading: true });
+    assert.equal(calls, 2);
+    assert.equal(timers.size, 1);
+    for (const timer of timers) timer();
+    await Promise.resolve();
+    assert.equal(calls, 3);
+    stop();
+    assert.equal(timers.size, 0);
+  } finally { [window.setInterval,window.clearInterval] = orig; }
+});

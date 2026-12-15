@@ -29,10 +29,12 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: npm run build
-      - name: Create release with BRAT assets
+      - run: node scripts/package-core.mjs
+      - name: Create release with plugin and Core assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
           gh release create "$RELEASE_TAG"
           dist/obsb-chat/main.js dist/obsb-chat/manifest.json dist/obsb-chat/styles.css
+          dist/obsb-core.json
           --verify-tag --title "$RELEASE_TAG" --generate-notes

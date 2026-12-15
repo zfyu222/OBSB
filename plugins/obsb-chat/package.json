@@ -1,8 +1,8 @@
 {
   "name": "obsb-chat",
-  "version": "0.2.5",
+  "version": "0.3.0-beta.9",
   "private": true,
-  "description": "Obsidian native chat for the OBSB OpenCode server",
+  "description": "Obsidian native chat for OBSB server and desktop agents",
   "scripts": {
     "build": "node scripts/build.mjs",
     "check": "tsc --noEmit",
@@ -11,9 +11,14 @@
     "smoke:features": "node scripts/live-features.mjs"
   },
   "devDependencies": {
+    "@types/node": "22.20.8",
     "esbuild": "0.28.2",
     "jsdom": "26.1.0",
     "obsidian": "1.13.1",
-    "typescript": "5.9.3"
+    "typescript": "5.9.3",
+    "yaml": "2.9.1"
+  },
+  "dependencies": {
+    "octagonal-wheels": "0.1.54"
   }
 }

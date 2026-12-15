@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -157,6 +158,16 @@ def previous_successful_baseline(state_dir: Path) -> str | None:
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise NightlyError("could not read nightly-state.json") from exc
     return baseline if isinstance(baseline, str) and baseline else None
+
+
+def save_baseline(state_dir: Path, baseline: str) -> None:
+    target = state_dir / "nightly-state.json"
+    tmp = target.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    with tmp.open("x", encoding="utf-8") as output:
+        output.write(json.dumps({"baseline": baseline}) + "\n")
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(tmp, target)
 
 
 def nightly_worktree_path(worktrees: Path) -> Path:
@@ -336,6 +347,10 @@ def write_report(vault: Path, *, status: str, baseline: str, session: str | None
     report_stamp = timestamp.strftime("%Y-%m-%d-%H%M%S")
     display_time = timestamp.strftime("%Y-%m-%d %H:%M:%S %z")
     report = vault / "Drived" / "整理日志" / f"{report_stamp}.md"
+    if report.parent.resolve() != report.parent or report.parent.is_symlink():
+        raise NightlyError("unsafe report directory")
+    if report.exists():
+        report = report.with_name(f"{report_stamp}-{uuid.uuid4().hex[:8]}.md")
     report.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         f"# 记忆整理报告 {display_time}",
@@ -343,7 +358,7 @@ def write_report(vault: Path, *, status: str, baseline: str, session: str | None
         f"- 运行时间：{display_time}",
         f"- 状态：{status}",
         f"- 开始基准：`{baseline}`",
-        f"- OpenCode Session：{session or '未启动'}",
+        f"- 整理会话：{session or '未启动'}",
     ]
     if operations:
         lines.extend(["", "## 笔记处理", ""])
@@ -354,13 +369,14 @@ def write_report(vault: Path, *, status: str, baseline: str, session: str | None
         lines.extend(f"- `{path}`" for path in changes)
     if error:
         lines.extend(["", "## 失败原因", "", error])
-    report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with report.open("x", encoding="utf-8") as output:
+        output.write("\n".join(lines) + "\n")
     return report
 
 
 def commit_report(vault: Path, report: Path, message: str) -> None:
     git(vault, "add", "--", str(report.relative_to(vault)))
-    git(vault, "commit", "-m", message)
+    git(vault, "commit", "--only", "-m", message, "--", str(report.relative_to(vault)))
 
 
 def tool_bundle_manifest(bundle: Path) -> dict[str, bytes]:
@@ -471,9 +487,14 @@ def exclusive_lock(state_dir: Path):
 
 def remove_stale_worktree(vault: Path, worktree: Path) -> None:
     """Clear only the stable nightly worktree after holding the run lock."""
-    git(vault, "worktree", "remove", "--force", str(worktree), check=False)
-    shutil.rmtree(worktree, ignore_errors=True)
-    git(vault, "worktree", "prune", check=False)
+    if worktree.name != NIGHTLY_WORKTREE_DIRECTORY or worktree.is_symlink():
+        raise NightlyError("unexpected nightly worktree path")
+    registered = git(vault, "worktree", "list", "--porcelain", "-z").stdout.split("\0")
+    owned = any(line.startswith("worktree ") and Path(line[9:]).resolve() == worktree.resolve() for line in registered)
+    if not owned and worktree.exists():
+        raise NightlyError("nightly worktree ownership could not be verified")
+    if owned:
+        git(vault, "worktree", "remove", "--force", str(worktree))
 
 
 @dataclass
@@ -516,12 +537,21 @@ def run_agent(command: str, worktree: Path, session_file: Path, context_file: Pa
     return result.stdout.strip() or None
 
 
-def execute(vault: Path, worktrees: Path, state_dir: Path, agent_command: str) -> Outcome:
+def execute(vault: Path, worktrees: Path, state_dir: Path, agent_command: str | Callable,
+            *, checkpoint: Callable[[], None] | None = None) -> Outcome:
     vault = vault.resolve()
     if not (vault / ".git").exists():
         raise NightlyError("vault is not an initialized Git repository")
     with exclusive_lock(state_dir):
         run_at = datetime.now().astimezone()
+        if checkpoint:
+            head = git(vault, "rev-parse", "HEAD").stdout.strip()
+            try:
+                checkpoint()
+            except NightlyError as exc:
+                report = write_report(vault, status="失败", baseline=head, session=None, changes=[], error=str(exc), run_at=run_at)
+                commit_report(vault, report, "Nightly preflight failed")
+                return Outcome("failed", head, None, [], str(exc))
         baseline = snapshot_visible_state(vault)
         candidate_raw = raw_candidates(vault, previous_successful_baseline(state_dir), baseline)
         skipped_paths = skipped_maintenance_paths(vault)
@@ -544,7 +574,12 @@ def execute(vault: Path, worktrees: Path, state_dir: Path, agent_command: str) -
         session: str | None = None
         try:
             bundle, bundle_manifest = prepare_tool_bundle(worktree)
-            session = run_agent(agent_command, worktree, session_file, context_file)
+            def invoke(errors=None):
+                if callable(agent_command):
+                    return agent_command(worktree, errors or [])
+                return run_agent(agent_command, worktree, session_file, context_file, errors)
+
+            session = invoke()
             assert_tool_bundle_intact(bundle, bundle_manifest)
             tracked_markdown_status(worktree, allow_internal_tools=True)
             stage_managed(worktree)
@@ -553,11 +588,11 @@ def execute(vault: Path, worktrees: Path, state_dir: Path, agent_command: str) -
             assert_agent_did_not_write_reports(changes)
             assert_skipped_notes_unchanged(changes, skipped_paths)
             assert_raw_changes_are_in_scope(worktree, baseline, changes, candidate_raw)
-            errors = validate(worktree, changes)
+            errors = validate(worktree, sorted(set(changes + candidate_raw)) if checkpoint else changes)
             for _ in range(2):
                 if not errors:
                     break
-                session = run_agent(agent_command, worktree, session_file, context_file, errors)
+                session = invoke(errors)
                 assert_tool_bundle_intact(bundle, bundle_manifest)
                 tracked_markdown_status(worktree, allow_internal_tools=True)
                 stage_managed(worktree)
@@ -566,11 +601,15 @@ def execute(vault: Path, worktrees: Path, state_dir: Path, agent_command: str) -
                 assert_agent_did_not_write_reports(changes)
                 assert_skipped_notes_unchanged(changes, skipped_paths)
                 assert_raw_changes_are_in_scope(worktree, baseline, changes, candidate_raw)
-                errors = validate(worktree, changes)
+                errors = validate(worktree, sorted(set(changes + candidate_raw)) if checkpoint else changes)
             if errors:
                 raise NightlyError("validation failed:\n" + "\n".join(errors))
+            if checkpoint:
+                checkpoint()
+                if git(vault, "rev-parse", "HEAD").stdout.strip() != baseline or git(vault, "diff", "--cached", "--quiet", check=False).returncode:
+                    raise NightlyError("formal Git history or index changed during organization")
             if not changes:
-                (state_dir / "nightly-state.json").write_text(json.dumps({"baseline": baseline}, ensure_ascii=False) + "\n", encoding="utf-8")
+                save_baseline(state_dir, baseline)
                 return Outcome("no_changes", baseline, session, [])
 
             # Include a deterministic review report in the same isolated change set.
@@ -592,13 +631,18 @@ def execute(vault: Path, worktrees: Path, state_dir: Path, agent_command: str) -
             overlap = sorted(set(changes) & set(concurrent))
             if overlap:
                 raise NightlyError("formal vault changed concurrently: " + ", ".join(overlap))
-            patch = git(worktree, "diff", "--cached", "--binary", baseline).stdout
-            applied = subprocess.run(["git", "-C", str(vault), "apply", "--index", "--binary", "-"], input=patch, text=True, encoding="utf-8", capture_output=True)
+            # Text pipes translate LF/CRLF on Windows and corrupt mixed-ending patches.
+            patch = subprocess.run(["git", "-C", str(worktree), "diff", "--cached", "--binary", baseline],
+                                   capture_output=True)
+            if patch.returncode:
+                raise NightlyError("could not export validated worktree patch")
+            applied = subprocess.run(["git", "-C", str(vault), "apply", "--index", "--binary", "-"],
+                                     input=patch.stdout, capture_output=True)
             if applied.returncode:
-                raise NightlyError("could not apply validated worktree patch: " + applied.stderr.strip())
+                raise NightlyError("could not apply validated worktree patch")
             git(vault, "commit", "-m", f"Nightly memory organization {run_at.strftime('%Y-%m-%d %H:%M:%S')}")
             new_baseline = git(vault, "rev-parse", "HEAD").stdout.strip()
-            (state_dir / "nightly-state.json").write_text(json.dumps({"baseline": new_baseline}, ensure_ascii=False) + "\n", encoding="utf-8")
+            save_baseline(state_dir, new_baseline)
             return Outcome("success", new_baseline, session, changes)
         except NightlyError as exc:
             report = write_report(vault, status="失败", baseline=baseline, session=session, changes=[], error=str(exc), run_at=run_at)

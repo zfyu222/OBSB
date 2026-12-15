@@ -1,8 +1,11 @@
 import { JSDOM } from 'jsdom';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://localhost' });
+import { readFile, mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
+const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://localhost', pretendToBeVisual: true });
 globalThis.window = dom.window; globalThis.document = dom.window.document;
 const proto = dom.window.HTMLElement.prototype;
 proto.empty = function () { this.replaceChildren(); };
@@ -23,6 +26,93 @@ const { default: Plugin } = await import('../.test-build/main.mjs');
 const { Platform } = await import('../.test-build/main.mjs');
 const { Modal, FormCards } = await import('../.test-build/main.mjs');
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+await import('./nas.mjs');
+await import('./updates.mjs');
+await import('./preferences.mjs');
+await import('./developer.mjs');
+
+test('管理空库的加密同步，重启不重复配置，重新登录更换设备凭据，拒绝未知来源', async () => {
+  const { provisionSync } = await import('../.test-build/main.mjs');
+  const { decryptWithEphemeralSalt } = await import('octagonal-wheels/encryption/hkdf');
+  const id = 'obsidian-livesync';
+  const owner = crypto.randomUUID();
+  const local = new Map();
+  let raw, writes = 0, files = ['personal.md'];
+  const grant = { owner, device: crypto.randomUUID(), database: 'obsb_' + owner.replaceAll('-', ''),
+    password: 'x'.repeat(43), passphrase: 'y'.repeat(43) };
+  const account = { persistent: true, loggedIn: true, binding: { owner, device: grant.device, url: 'https://example.org' },
+    liveSync: async () => grant };
+  const app = {
+    loadLocalStorage: key => local.get(key), saveLocalStorage: (key, v) => local.set(key, v),
+    vault: { configDir: '.obsidian', adapter: {
+      exists: async () => raw !== undefined, list: async () => ({ files, folders: ['.obsidian'] }),
+      read: async () => raw, write: async (_, v) => { raw = v; writes++; }
+    } },
+    plugins: { manifests: { [id]: { version: '1.0.30' } }, plugins: {},
+      async disablePlugin(key) { delete this.plugins[key]; },
+      async enablePluginAndSave(key) { this.plugins[key] = {}; return true; } }
+  };
+  await assert.rejects(provisionSync(app, account), /独立空库/);
+  files = [];
+  raw = '{}';
+  await assert.rejects(provisionSync(app, account), /原配置已保留/);
+  raw = undefined;
+  await provisionSync(app, account);
+  assert.equal(writes, 1);
+  const settings = JSON.parse(raw);
+  assert.ok(settings.liveSync && settings.encrypt && !settings.usePluginSync && !settings.syncInternalFiles);
+  const key = window.localStorage.getItem('ls-setting-passphrase') + 'rHGMPtr6oWw7VSa3W3wpa8fT8U';
+  assert.equal(await decryptWithEphemeralSalt(settings.encryptedPassphrase, key), grant.passphrase);
+  assert.ok(!raw.includes(grant.password) && !raw.includes(grant.passphrase));
+  files = ['synced.md'];
+  await provisionSync(app, account);
+  assert.equal(writes, 1);
+  account.binding.device = grant.device = crypto.randomUUID();
+  grant.password = 'z'.repeat(43);
+  await provisionSync(app, account);
+  const auth = JSON.parse(await decryptWithEphemeralSalt(JSON.parse(raw).encryptedCouchDBConnection, key));
+  assert.equal(auth.couchDB_USER, grant.device);
+  assert.equal(auth.couchDB_PASSWORD, grant.password);
+  const active = JSON.parse(raw).remoteConfigurations['legacy-couchdb'];
+  assert.ok(active.isEncrypted);
+  const remote = new URL((await decryptWithEphemeralSalt(active.uri, key)).slice(4));
+  assert.equal(remote.username, grant.device);
+  assert.equal(remote.password, grant.password);
+  assert.equal(remote.pathname, '/v1/couch');
+  assert.equal(remote.searchParams.get('db'), grant.database);
+  account.binding.owner = crypto.randomUUID();
+  await assert.rejects(provisionSync(app, account), /原配置已保留/);
+  assert.equal(writes, 2);
+  window.localStorage.clear();
+});
+
+test('已核验的本机非空库可接入全新 NAS，写配置前必须再次核对来源', async () => {
+  const { provisionSync } = await import('../.test-build/main.mjs');
+  const owner = crypto.randomUUID(), device = crypto.randomUUID(), source = crypto.randomUUID();
+  const id = 'obsidian-livesync';
+  const data = new Map(), stored = new Map();
+  const app = {
+    loadLocalStorage: key => stored.get(key), saveLocalStorage: (key,v) => stored.set(key,v),
+    vault: { configDir: '.obsidian', adapter: {
+      exists: async path => data.has(path), list: async () => ({ files: ['private.md'], folders: [] }),
+      write: async (path, value) => data.set(path,value)
+    } },
+    plugins: { manifests: { [id]: { version: '1.0.30' } }, plugins: {}, async disablePlugin() {},
+      async enablePluginAndSave(key) { this.plugins[key] = {}; return true; } }
+  };
+  const account = { binding: { url: 'https://example.org', owner, device, source }, loggedIn: true, persistent: true,
+    liveSync: async key => { assert.equal(key, source); throw Error('已有数据'); } };
+  await assert.rejects(provisionSync(app,account), /已有数据/);
+  assert.equal(data.size, 0);
+  account.liveSync = async key => {
+    assert.equal(key, source);
+    return { owner, device, database: 'obsb_' + owner.replaceAll('-', ''), password: 'a'.repeat(43), passphrase: 'b'.repeat(43) };
+  };
+  await provisionSync(app,account);
+  assert.equal(data.size, 1);
+  assert.ok(JSON.parse(data.get('.obsidian/plugins/' + id + '/data.json')).encrypt);
+  window.localStorage.clear();
+});
 
 async function captureSetup(initial = {}, ready = true) {
   const { TFolder, TFile } = await import('../.test-build/main.mjs');
@@ -376,6 +466,146 @@ async function setup() {
   await view.onOpen();
   return { view, plugin, opened, sent, messages, sessions, client, offline: () => { network = false; }, online: () => { network = true; } };
 }
+async function switchAgent(view, name) {
+  // Legacy view fixtures use a mock local bridge and a separate legacy server.
+  view.plugin.account.binding = name === 'server' ? undefined : { owner: 'offline', url: 'https://example.org' };
+  view.plugin.personal.beginLocal = () => ({});
+  const mode = view.contentEl.querySelector('.obsb-agent');
+  mode.value = name;
+  mode.dispatchEvent(new dom.window.Event('change'));
+  await tick();
+}
+const localCheck = async agent => ({ version: '1.2.3', models: agent === 'codex' ? ['one', 'two'] : ['three'] });
+const localReply = text => ({ text, cursor: { key: 'example', session: 'abc' }, resumed: false, cached: null });
+
+test('desktop local Q&A keeps server history, prompts and commands separate', async () => {
+  const { view, plugin, opened, sent } = await setup();
+  try {
+    const calls = [];
+    plugin.local = { check: localCheck, turn: async (_vault, agent, question) => {
+      calls.push({ agent, question }); return localReply('[[Raw/笔记#标题|引用]]');
+    } };
+    view.input.value = '服务器草稿';
+    await switchAgent(view, 'codex');
+    assert.ok(view.select.parentElement.hidden && view.commands.hidden);
+    assert.equal(view.input.value, '');
+    assert.equal(view.log.children.length, 0);
+    view.attach({ path: 'Raw/笔记.md', selection: '测试选段' });
+    view.input.value = '只读'; await view.send();
+    assert.deepEqual(calls, [{agent: 'codex', question: '只读\n\n当前库笔记：Raw/笔记.md\n选中文字：\n测试选段'}]);
+    view.log.querySelector('.obsb-assistant a').click();
+    assert.equal(opened[0][0], 'Raw/笔记#标题');
+    view.input.value = '/run-nightly'; await assert.rejects(view.send(), /不执行服务器命令/);
+    assert.equal(calls.length, 1);
+    await switchAgent(view, 'server');
+    assert.equal(view.input.value, '服务器草稿');
+    assert.equal(view.session, 'ses_one');
+    assert.equal(view.log.children.length, 1);
+    assert.ok(!view.commands.hidden); assert.deepEqual(sent, []);
+  } finally { await view.onClose(); view.unload(); }
+});
+test('同一聊天更换模型与本地工具，保留追问和草稿，新对话清空上下文', async () => {
+  const { view, plugin } = await setup();
+  try {
+    const calls = [];
+    plugin.local = { check: localCheck, turn: async (_v, agent, question, _signal, state) => {
+      calls.push({ agent, question, ...state });
+      return { ...localReply('答' + question), cached: calls.length === 1 ? null : 0 };
+    } };
+    await switchAgent(view, 'codex');
+    const change = (el, value) => { el.value = value; el.dispatchEvent(new dom.window.Event('change')); };
+    change(view.model, 'one');
+    view.input.value = '一'; await view.send();
+    assert.match(view.status.textContent, /用量未知/);
+    change(view.model, 'two');
+    assert.match(view.status.textContent, /近期问答/);
+    view.input.value = '二'; await view.send();
+    assert.equal(calls[1].cursor.session, 'abc');
+    assert.match(view.status.textContent, /缓存读取 0/);
+    assert.equal(view.contentEl.querySelector('select[aria-label="订阅"]'), null);
+    await switchAgent(view, 'codebuddy');
+    assert.match(view.status.textContent, /近期问答/);
+    assert.deepEqual(Array.from(view.model.options, m => m.value), ['', 'three']);
+    change(view.model, 'three');
+    view.input.value = '三'; await view.send();
+    assert.equal(calls[2].agent, 'codebuddy');
+    assert.deepEqual(calls.map(c => c.model), ['one', 'two', 'three']);
+    view.input.value = '四';
+    await switchAgent(view, 'antigravity');
+    assert.match(view.log.textContent, /答一/);
+    assert.equal(view.input.value, '四');
+    await view.send();
+    assert.equal(calls[3].agent, 'antigravity');
+    assert.equal(calls[3].history.length, 3);
+    Array.from(view.contentEl.querySelectorAll('button')).find(b => b.textContent === '新对话').click();
+    await tick();
+    view.input.value = '五'; await view.send();
+    assert.equal(calls[4].cursor, null);
+    assert.deepEqual(calls[4].history, []);
+    assert.doesNotMatch(view.log.textContent, /答一/);
+  } finally { await view.onClose(); view.unload(); }
+});
+test('local mode needs no server credentials, never falls back and supports cancel then retry', async () => {
+  const { view, plugin, sent } = await setup();
+  try {
+    plugin.settings.password = '';
+    plugin.local = { check: async () => { throw new Error('CLI 不可用'); } };
+    await switchAgent(view, 'codebuddy');
+    assert.equal(view.status.textContent, 'CLI 不可用'); assert.equal(view.sendButton.disabled, true);
+    plugin.local.check = localCheck;
+    plugin.local.turn = (_v, _agent, _text, signal) => new Promise((_, reject) =>
+      signal.addEventListener('abort', () => reject(new Error('cancel'))));
+    await view.connect();
+    view.input.value = '保留本地问题';
+    const pending = view.send();
+    assert.equal(view.stopButton.disabled, false);
+    await view.stop(); await pending;
+    assert.equal(view.input.value, '保留本地问题');
+    assert.equal(view.sendButton.disabled, false);
+    plugin.local.turn = async () => localReply('已重试');
+    await view.send();
+    assert.equal(view.input.value, '');
+    assert.match(view.log.textContent, /已重试/);
+    assert.deepEqual(sent, []);
+  } finally { await view.onClose(); view.unload(); }
+});
+test('mobile has no local selector and does not load desktop dependencies', async () => {
+  Platform.isMobile = true;
+  try {
+    const { view } = await setup();
+    try { assert.equal(view.contentEl.querySelector('.obsb-agent'), null); }
+    finally { await view.onClose(); view.unload(); }
+  } finally { Platform.isMobile = false; }
+});
+test('desktop bridge launches Node with UTF-8 stdin and a vault path containing spaces', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'OBSB 管家 & 测试-'));
+  const previous = process.env.OBSB_CORE_DIR;
+  const { view, plugin, sent } = await setup();
+  try {
+    await writeFile(join(root, 'cli.mjs'), `
+      if (process.argv[2] === 'probe') console.log(JSON.stringify([{ agent:'codex',available:true,version:'1.3.4',models:[],access:'full' }]));
+      else {
+        let question = ''; process.stdin.setEncoding('utf8');
+        for await (const chunk of process.stdin) question += chunk;
+        console.log(JSON.stringify({ text: [process.argv[3], process.argv[4], JSON.parse(question).question].join(' '), cursor: null, cached: null }));
+      }
+    `);
+    window.require = createRequire(import.meta.url);
+    process.env.OBSB_CORE_DIR = root;
+    plugin.app.vault = { adapter: { getBasePath: () => root } };
+    plugin.account.binding = { owner: 'offline', url: 'https://example.org' };
+    plugin.personal.beginLocal = () => ({});
+    await view.switchMode('codex');
+    assert.match(view.status.textContent, /1\.3\.4.*完全访问/);
+    view.input.value = '测试 & $VAR'; await view.send();
+    assert.equal(view.log.querySelector('.obsb-assistant .obsb-body').textContent, 'codex ' + root + ' 测试 & $VAR');
+    assert.deepEqual(sent, []);
+  } finally {
+    await view.onClose(); view.unload(); delete window.require;
+    if (previous === undefined) delete process.env.OBSB_CORE_DIR; else process.env.OBSB_CORE_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
 test('native view: wikilink heading and server-path block clicks invoke Obsidian navigation', async () => {
   const { view, opened } = await setup();
   try {
@@ -464,7 +694,7 @@ test('IME confirmation Enter never sends, including legacy mobile events', async
 test('refresh updates server-generated title without losing dropdown history or selection', async () => {
   const { view } = await setup();
   try {
-    const select = view.contentEl.querySelector('.obsb-session-bar select');
+    const select = view.contentEl.querySelector('select[aria-label="服务器会话"]');
     select.createEl('option', { text: '更早会话', value: 'ses_older' });
     view.client.session = async () => ({ id: 'ses_one', title: '宝宝饮食记录' });
     await view.refresh();
@@ -602,6 +832,22 @@ test('mobile composer clears floating navbar and keyboard without double-countin
     dispose(); root.remove(); nav.remove(); window.requestAnimationFrame = originalRaf; window.cancelAnimationFrame = originalCancel;
     if (originalViewport) Object.defineProperty(window, 'visualViewport', originalViewport); else delete window.visualViewport;
   }
+});
+
+test('Obsidian button styles cannot reveal hidden history controls', async () => {
+  const style = document.createElement('style');
+  style.textContent = 'button { display: inline-flex; }\n' + await readFile(new URL('../styles.css', import.meta.url), 'utf8');
+  const root = document.createElement('div');
+  root.className = 'obsb-chat';
+  const button = root.appendChild(document.createElement('button'));
+  document.head.append(style);
+  document.body.append(root);
+  try {
+    button.hidden = true;
+    assert.equal(window.getComputedStyle(button).display, 'none');
+    button.hidden = false;
+    assert.equal(window.getComputedStyle(button).display, 'inline-flex');
+  } finally { root.remove(); style.remove(); }
 });
 
 test('mobile navbar hide rule applies only to the active chat leaf and restores on switching views', async () => {
