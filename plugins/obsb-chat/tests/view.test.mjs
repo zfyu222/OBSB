@@ -969,3 +969,133 @@ test('首次安装 Core 与切换源码后自动重查本机，保留服务器�
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('记住上次使用的运行位置、订阅和模型，重开与切换时恢复且不因临时不可用丢失偏好', async () => {
+  const storage = new Map();
+  let remoteList = [
+    { agent: 'codex', models: ['one', 'two'] },
+    { agent: 'codebuddy', models: ['three'] }
+  ];
+  let discover = localDiscover;
+  let bound = true;
+  const openView = async () => {
+    const app = {
+      workspace: { openLinkText: async () => {}, getActiveFile: () => null },
+      metadataCache: { getFirstLinkpathDest: () => null },
+      loadLocalStorage: key => { const v = storage.get(key); return v === undefined ? undefined : structuredClone(v); },
+      saveLocalStorage: (key, v) => storage.set(key, structuredClone(v))
+    };
+    const plugin = new Plugin(app);
+    await plugin.onload();
+    Object.defineProperty(plugin.account, 'loggedIn', { configurable: true, get: () => bound });
+    plugin.account.binding = bound ? { owner: 'u1', name: 'demo', url: 'https://example.org' } : undefined;
+    plugin.account.me = async () => ({});
+    plugin.account.agents = async () => remoteList;
+    plugin.personal.sync = async () => {};
+    plugin.local = { discover: (...args) => discover(...args) };
+    const view = plugin.factory({ app });
+    await view.onOpen();
+    return { plugin, view, close: async () => { await view.onClose(); view.unload(); plugin.onunload(); } };
+  };
+  const change = (el, value) => { el.value = value; el.dispatchEvent(new dom.window.Event('change')); };
+  const previousMobile = Platform.isMobile;
+  try {
+    // 1. 桌面：选择服务器 Agent 与模型、再切本地并选模型，重开直接恢复本地及模型
+    let session = await openView();
+    change(session.view.remoteAgent, 'codebuddy');
+    change(session.view.model, 'three');
+    await switchAgent(session.view, 'codex');
+    change(session.view.model, 'two');
+    await switchAgent(session.view, 'codebuddy');
+    change(session.view.model, 'three');
+    await switchAgent(session.view, 'codex');
+    assert.equal(session.view.model.value, 'two');
+    await session.close();
+
+    session = await openView();
+    assert.equal(session.view.mode.value, 'codex');
+    assert.equal(session.view.model.value, 'two');
+    // 切回默认模型后重开应保持默认模型
+    change(session.view.model, '');
+    await session.close();
+    session = await openView();
+    assert.equal(session.view.mode.value, 'codex');
+    assert.equal(session.view.model.value, '');
+
+    // 切回服务器自动恢复之前保存的服务器 Agent 和模型，再重开保持服务器选择
+    await switchAgent(session.view, 'server');
+    assert.equal(session.view.remoteAgent.value, 'codebuddy');
+    assert.equal(session.view.model.value, 'three');
+    await session.close();
+    session = await openView();
+    assert.equal(session.view.mode.value, 'server');
+    assert.equal(session.view.remoteAgent.value, 'codebuddy');
+    assert.equal(session.view.model.value, 'three');
+    await session.close();
+
+    // 2. 服务器偏好临时不可用时降级，不覆盖记录；恢复就绪后再打开自动恢复
+    remoteList = [
+      { agent: 'codex', models: ['one', 'two'] },
+      { agent: 'codebuddy', models: ['three'], ready: false }
+    ];
+    session = await openView();
+    assert.equal(session.view.remoteAgent.value, 'codex');
+    assert.equal(session.view.model.value, '');
+    await session.close();
+    remoteList = [
+      { agent: 'codex', models: ['one', 'two'] },
+      { agent: 'codebuddy', models: ['three'] }
+    ];
+    session = await openView();
+    assert.equal(session.view.remoteAgent.value, 'codebuddy');
+    assert.equal(session.view.model.value, 'three');
+    await session.close();
+
+    // 3. 本地 CLI 临时不可用时不静默切回服务器也不丢模型偏好，刷新恢复后还原模型
+    session = await openView();
+    await switchAgent(session.view, 'codex');
+    change(session.view.model, 'two');
+    await session.close();
+    discover = async () => [];
+    session = await openView();
+    assert.match(session.view.status.textContent, /Codex 不可用/);
+    assert.equal(session.view.sendButton.disabled, true);
+    discover = localDiscover;
+    await session.view.connect();
+    assert.equal(session.view.mode.value, 'codex');
+    assert.equal(session.view.model.value, 'two');
+    await session.close();
+
+    // 4. 移动端忽略本地模式记录，只恢复并保存服务器 Agent 与模型
+    Platform.isMobile = true;
+    session = await openView();
+    assert.equal(session.view.contentEl.querySelector('.obsb-agent'), null);
+    assert.equal(session.view.remoteAgent.value, 'codebuddy');
+    assert.equal(session.view.model.value, 'three');
+    change(session.view.remoteAgent, 'codex');
+    change(session.view.model, 'one');
+    await session.close();
+    session = await openView();
+    assert.equal(session.view.remoteAgent.value, 'codex');
+    assert.equal(session.view.model.value, 'one');
+    await session.close();
+
+    // 5. 未绑定账号不恢复本地模式；损坏存储安全回退默认
+    Platform.isMobile = false;
+    bound = false;
+    storage.set('obsb-chat-selection-v1', { mode: 'codex', serverAgent: 'codebuddy', models: { 'local:codex': 'two' } });
+    session = await openView();
+    assert.match(session.view.status.textContent, /登录 OBSB/);
+    await session.close();
+
+    bound = true;
+    storage.set('obsb-chat-selection-v1', { mode: 'toString', serverAgent: '', models: { '__proto__': 'bad', 'server:codex': 123 } });
+    session = await openView();
+    assert.equal(session.view.mode.value, 'server');
+    assert.equal(session.view.remoteAgent.value, 'codex');
+    assert.equal(session.view.model.value, '');
+    await session.close();
+  } finally {
+    Platform.isMobile = previousMobile;
+  }
+});

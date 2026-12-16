@@ -14,6 +14,27 @@ import { checkUpdates, installedVersions, scheduleUpdates } from './updates';
 import { chatUri, noteTarget } from './protocol';
 
 const VIEW = 'obsb-chat';
+const SELECTION_KEY = 'obsb-chat-selection-v1';
+type SavedSelection = {
+  mode: 'server' | LocalAgent;
+  serverAgent?: string;
+  models: Record<string, string>;
+};
+function loadSelection(app: App): SavedSelection {
+  const raw = app.loadLocalStorage?.(SELECTION_KEY);
+  const models: Record<string, string> = {};
+  if (!raw || typeof raw !== 'object') return { mode: 'server', models };
+  const data = raw as Record<string, unknown>;
+  const mode = typeof data.mode === 'string' && (data.mode === 'server' || Object.prototype.hasOwnProperty.call(names, data.mode))
+    ? data.mode as SavedSelection['mode'] : 'server';
+  const serverAgent = typeof data.serverAgent === 'string' && data.serverAgent ? data.serverAgent : undefined;
+  if (data.models && typeof data.models === 'object') {
+    for (const [key, value] of Object.entries(data.models as Record<string, unknown>)) {
+      if (typeof value === 'string' && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') models[key] = value;
+    }
+  }
+  return { mode, serverAgent, models };
+}
 interface Settings { capture: CaptureState }
 type Context = { path: string; selection?: string };
 
@@ -348,9 +369,18 @@ class ChatView extends ItemView {
     const choices = picker.createDiv('obsb-session-bar');
     choices.hidden = true;
     this.remoteAgent = choices.createEl('select', { attr: { 'aria-label': '服务器 Agent' } });
-    this.remoteAgent.addEventListener('change', () => this.populateModels(this.selectedModels()));
+    this.remoteAgent.addEventListener('change', () => {
+      const agent = this.remoteAgent.value;
+      this.rememberSelection({ mode: 'server', serverAgent: agent });
+      this.populateModels(this.selectedModels(), this.savedModel('server', agent));
+    });
     this.model = choices.createEl('select', { attr: { 'aria-label': '模型' } });
     this.model.addEventListener('change', () => {
+      if (this.localAgent) {
+        this.rememberSelection({ mode: this.localAgent, model: { scope: 'local', agent: this.localAgent, value: this.model.value } });
+      } else if (this.remoteAgent.value) {
+        this.rememberSelection({ mode: 'server', serverAgent: this.remoteAgent.value, model: { scope: 'server', agent: this.remoteAgent.value, value: this.model.value } });
+      }
       this.selectionStatus();
       this.menus.close(true);
     });
@@ -433,6 +463,10 @@ class ChatView extends ItemView {
       this.agentReady = false;
       if (!this.submitting) void this.connect().catch(error => this.fail(error));
     });
+    if (!Platform.isMobile && this.plugin.account.binding) {
+      const saved = this.savedSelection();
+      if (saved.mode !== 'server') this.localAgent = saved.mode;
+    }
     await this.connect();
   }
   async onClose(): Promise<void> {
@@ -654,6 +688,23 @@ class ChatView extends ItemView {
       ? '下一条会将近期问答（含选段）发给新选择，缓存可能失效。可点「新对话」清空上下文。'
       : this.nas ? this.plugin.account.binding?.name ?? '' : '完全访问 · 可运行命令和修改文件，可能调用云模型');
   }
+  private savedSelection(): SavedSelection {
+    return loadSelection(this.app);
+  }
+  private savedModel(scope: 'server' | 'local', agent: string): string {
+    if (!agent) return '';
+    const key = scope + ':' + agent;
+    const models = this.savedSelection().models;
+    return Object.prototype.hasOwnProperty.call(models, key) ? models[key] : '';
+  }
+  private rememberSelection(patch: { mode?: SavedSelection['mode']; serverAgent?: string; model?: { scope: 'server' | 'local'; agent: string; value: string } }): void {
+    if (!this.app.saveLocalStorage) return;
+    const saved = this.savedSelection();
+    if (patch.mode) saved.mode = patch.mode;
+    if (patch.serverAgent) saved.serverAgent = patch.serverAgent;
+    if (patch.model?.agent) saved.models[patch.model.scope + ':' + patch.model.agent] = patch.model.value;
+    this.app.saveLocalStorage(SELECTION_KEY, saved);
+  }
   private populateModels(models: string[], previous = ''): void {
     this.model.empty();
     this.model.createEl('option', { value: '', text: 'CLI 默认模型' });
@@ -671,6 +722,7 @@ class ChatView extends ItemView {
     const wasLocal = !!this.localAgent;
     this.drafts.set(wasLocal ? 'local' : 'server', this.input.value);
     this.localAgent = Object.prototype.hasOwnProperty.call(names, value) ? value as LocalAgent : undefined;
+    this.rememberSelection({ mode: this.localAgent ?? 'server' });
     this.agentRequest?.abort();
     const local = !!this.localAgent;
     this.agentReady = false;
@@ -684,6 +736,9 @@ class ChatView extends ItemView {
     await this.connect();
   }
   private async connectNas(epoch: number): Promise<void> {
+    const preserve = this.model.options.length > 0;
+    const previousAgent = preserve ? this.remoteAgent.value : '';
+    const previousModel = preserve ? this.model.value : '';
     this.agentReady = false; this.controls();
     const account = this.plugin.account;
     if (!account.loggedIn) {
@@ -699,7 +754,7 @@ class ChatView extends ItemView {
       if (epoch !== this.epoch || this.closed) return;
       if (!list.length) throw new Error('服务器暂未配置可用的 Agent');
       this.agents = list;
-      const previous = this.remoteAgent.value;
+      const saved = this.savedSelection();
       this.remoteAgent.empty();
       for (const item of list) {
         const label = Object.prototype.hasOwnProperty.call(names, item.agent) ? names[item.agent as LocalAgent] : item.agent;
@@ -712,8 +767,14 @@ class ChatView extends ItemView {
         this.status.setText('服务器暂无可用 Agent，请管理员检查公共 CLI 的订阅登录和网络');
         return;
       }
-      this.remoteAgent.value = ready.some(item => item.agent === previous) ? previous : ready[0].agent;
-      this.populateModels(this.selectedModels(), previous === this.remoteAgent.value ? this.model.value : '');
+      const preferred = previousAgent || saved.serverAgent || '';
+      const chosen = ready.some(item => item.agent === preferred)
+        ? preferred
+        : saved.serverAgent && ready.some(item => item.agent === saved.serverAgent)
+          ? saved.serverAgent
+          : ready[0].agent;
+      this.remoteAgent.value = chosen;
+      this.populateModels(this.selectedModels(), preserve && previousAgent === chosen ? previousModel : this.savedModel('server', chosen));
       this.agentReady = true;
       this.selectionStatus();
     } catch (error) {
@@ -754,6 +815,8 @@ class ChatView extends ItemView {
     const local = this.discoverLocal();
     if (this.localAgent) {
       const agent = this.localAgent;
+      const preserve = this.model.options.length > 0;
+      const previousModel = preserve ? this.model.value : '';
       this.agentRequest?.abort();
       this.agentReady = false; this.controls();
       this.status.setText('正在检测本机 ' + names[agent] + '…');
@@ -762,9 +825,10 @@ class ChatView extends ItemView {
       if (!found) {
         this.model.empty();
         this.status.setText(names[agent] + ' 不可用，请检查本机安装后刷新或切换运行位置');
+        this.controls();
         return;
       }
-      this.populateModels(found.models, this.model.value);
+      this.populateModels(found.models, preserve ? previousModel : this.savedModel('local', agent));
       this.agentReady = true;
       this.selectionStatus();
       this.status.setText(names[agent] + ' ' + found.version + ' · ' + this.status.textContent);
