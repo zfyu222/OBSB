@@ -111,6 +111,7 @@ export default class ObsbChatPlugin extends Plugin {
     this.addSettingTab(new ChatSettings(this));
     this.addRibbonIcon('messages-square', '打开 AI 管家', () => { void this.openChat(); });
     this.addCommand({ id: 'open-chat', name: '打开 AI 管家', callback: () => { void this.openChat(); } });
+    if (Platform.isMobile) this.initializePullAction();
     this.addCommand({ id: 'ask-selection', name: '将选中文字附给 AI', editorCallback: (editor, view) => {
       if (view.file && editor.getSelection()) void this.openChat({ path: view.file.path, selection: editor.getSelection() });
       else new Notice('请先选中一段笔记文字');
@@ -121,6 +122,27 @@ export default class ObsbChatPlugin extends Plugin {
       if (!checking) void this.openChat({ path: file.path });
       return true;
     } });
+  }
+  private initializePullAction(): void {
+    const marker = 'obsb-mobile-pull-initialized-v1';
+    try {
+      if (!this.app.loadLocalStorage || !this.app.saveLocalStorage || this.app.loadLocalStorage(marker)) return;
+      // Obsidian's internal getConfig merges saved values with built-in defaults.
+      const vault = this.app.vault as unknown as {
+        config?: Record<string, unknown>;
+        getConfig?(key: string): unknown;
+        setConfig?(key: string, value: string): void;
+      };
+      const key = 'mobilePullAction';
+      if (!vault?.config || !vault.getConfig || !vault.setConfig) return;
+      if (!Object.prototype.hasOwnProperty.call(vault.config, key) && vault.getConfig(key) === 'command-palette:open') {
+        vault.setConfig(key, this.manifest.id + ':open-chat');
+      }
+      this.app.saveLocalStorage(marker, true);
+    } catch {
+      // A change to the private configuration API must not prevent chat startup.
+      console.warn('OBSB 无法初始化下拉命令，可在 Obsidian 界面设置中手动选择「打开 AI 管家」');
+    }
   }
   save(): Promise<void> {
     this.saveQueue = this.saveQueue.catch(() => {}).then(() => this.saveData({ ...this.settings, capture: this.settings.capture ? { ...this.settings.capture, pending: this.settings.capture.pending ? { ...this.settings.capture.pending } : undefined } : undefined }));

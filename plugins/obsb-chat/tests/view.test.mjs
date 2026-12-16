@@ -326,6 +326,27 @@ test('手机和桌面通过加号展开附件，手机输入高度不超过 104p
   try { assert.equal(desktop.view.contentEl.querySelector('.obsb-attachments').hidden, true); }
   finally { await desktop.view.onClose(); desktop.view.unload(); }
 });
+test('手机首次下拉默认打开管家，保留指定命令、禁用和后续恢复默认，桌面不写入', async () => {
+  const previous = Platform.isMobile;
+  try {
+    for (const [mobile, saved] of [[true, undefined], [true, 'other:action'], [true, ''], [true, 'command-palette:open'], [false, undefined]]) {
+      Platform.isMobile = mobile;
+      const local = new Map();
+      const config = saved === undefined ? {} : { mobilePullAction: saved };
+      const app = { workspace: {}, loadLocalStorage: k => local.get(k), saveLocalStorage: (k,v) => local.set(k,v),
+        vault: { config, getConfig: k => config[k] ?? 'command-palette:open', setConfig: (k,v) => { config[k] = v; } } };
+      const plugin = new Plugin(app);
+      await plugin.onload();
+      assert.equal(config.mobilePullAction, mobile && saved === undefined ? 'obsb-chat:open-chat' : saved);
+      plugin.onunload();
+      delete config.mobilePullAction;
+      const restart = new Plugin(app);
+      await restart.onload();
+      assert.equal(config.mobilePullAction, undefined);
+      restart.onunload();
+    }
+  } finally { Platform.isMobile = previous; }
+});
 
 async function setup(mock = true) {
   const opened = []; const sent = [];
