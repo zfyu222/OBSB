@@ -1,32 +1,116 @@
+import { createInterface } from 'node:readline';
+import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
-import { mkdir, realpath } from 'node:fs/promises';
+import { StringDecoder } from 'node:string_decoder';
+import { mkdir, realpath, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { paths, validId, personalSkills } from './store.mjs';
 import { createCore } from '../core/index.mjs';
 import { agentNames } from '../core/adapters/cli.mjs';
+import { workspaces } from './workspaces.mjs';
+import { draftSpace } from './drafts.mjs';
 
-function docker(args, input = '', signal, timeout = 30000) {
+function docker(args, input = '', signal, timeout = 30000, onDelta, activity) {
   return new Promise((resolve, reject) => {
     const child = spawn('docker', args, {
-      shell: false, windowsHide: true, signal, timeout,
+      shell: false, windowsHide: true, signal:signal??undefined, timeout,
       stdio: ['pipe', 'pipe', 'ignore']
     });
     let size = 0;
     const chunks = [];
+    const decoder = new StringDecoder('utf8');
+    let pending = '';
     child.on('error', reject);
     child.stdin.on('error', () => {});
     child.stdout.on('data', buf => {
       size += buf.length;
       if (size > 10 * 1024 * 1024) child.kill();
-      else chunks.push(buf);
+      else if (!onDelta) chunks.push(buf);
+      else {
+        const lines = (pending + decoder.write(buf)).split('\n');
+        pending = lines.pop();
+        for (const line of lines) {
+          let event;
+          try { event = JSON.parse(line); } catch { continue; }
+          if (typeof event?.delta === 'string' && !signal.aborted) onDelta(event.delta);
+          if (typeof event?.kind === 'string' && !signal.aborted) activity?.(event.kind);
+        }
+      }
     });
     child.once('close', code => {
-      if (code === 0 && size <= 10 * 1024 * 1024) resolve(Buffer.concat(chunks).toString('utf8').trim());
+      if (code === 0 && size <= 10 * 1024 * 1024) resolve(onDelta
+        ? (pending + decoder.end()).trim() : Buffer.concat(chunks).toString('utf8').trim());
       else reject(new Error('容器执行失败'));
     });
-    child.stdin.end(input);
+    if (typeof input==='string') child.stdin.end(input);
+    else pipeline(input,child.stdin).catch(error=>{ child.kill(); reject(error); });
   });
+}
+
+// No port or shared task filesystem. A command travels only over the
+// manager's private pipes. Never relay tool input/output to an API caller.
+async function runSlot(name, slot, data, space, signal, onDelta, activity) {
+  const lease=randomUUID();
+  const uid=41000+slot;
+  const forward=['exec','-i',name,'node','/opt/obsb/worker.mjs','forward'];
+  const exec=(action,input='',cancel=signal)=>docker(['exec','-i','--user',uid+':'+uid,
+    name+'-exec','node','/opt/obsb/worker.mjs','slot',action],input,cancel,40000);
+  const child=spawn('docker',forward,{stdio:['pipe','pipe','ignore'],windowsHide:true});
+  let sent=false, staged=false, answer, bytes=0;
+  const done=new Promise(resolve=>{
+    child.once('error',()=>resolve(-1));
+    child.once('close',resolve);
+  });
+  const deadline=AbortSignal.timeout(145000);
+  const halt=AbortSignal.any([signal,deadline]);
+  const abort=()=>child.kill();
+  halt.addEventListener('abort',abort,{once:true});
+  child.stdin.on('error',()=>{});
+  child.stdout.on('data',chunk=>{ bytes+=chunk.length; if (bytes>10*1024*1024) abort(); });
+  try {
+    halt.throwIfAborted();
+    child.stdin.write(JSON.stringify({...data,slot,lease})+'\n');
+    sent=true;
+    for await (const line of createInterface({input:child.stdout})) {
+      halt.throwIfAborted();
+      const event=JSON.parse(line);
+      if (event.failed && ['agent_format','agent_steps','agent_timeout','agent_incomplete'].includes(event.code))
+        throw Object.assign(Error('控制端任务失败'), {code:event.code});
+      if (answer || event.failed) throw Error('控制端任务失败');
+      if (typeof event.delta==='string') onDelta?.(event.delta);
+      else if (typeof event.kind==='string') activity?.(event.kind);
+      else if (event.answer) { answer=event.answer; child.stdin.end(); }
+      else if (typeof event.command==='string') {
+        if (!staged) {
+          staged=true;
+          await exec('init',space.snapshot(),halt);
+        }
+        const output=JSON.parse(await exec('command',JSON.stringify(event.command),halt));
+        child.stdin.write(JSON.stringify({...output,reply:true})+'\n');
+      } else throw Error('无法识别的控制端响应');
+    }
+    if (await done!==0 || !answer?.text || bytes>10*1024*1024) throw Error('任务未完成');
+    if (staged) {
+      const changes=JSON.parse(await exec('finish',JSON.stringify(space.manifest()),halt));
+      space.apply(changes);
+      staged=false;
+    }
+    halt.throwIfAborted();
+    return answer;
+  } catch (error) {
+    if (deadline.aborted && !signal.aborted) throw Object.assign(Error('任务超时'), {code:'agent_timeout'});
+    throw error;
+  } finally {
+    halt.removeEventListener('abort',abort);
+    child.stdin.end();
+    if (!answer) abort();
+    const cleanup=[];
+    if (sent && !answer) cleanup.push(docker(forward,JSON.stringify({cancel:lease})+'\n',undefined,5000));
+    if (staged) cleanup.push(exec('clear','',null));
+    const results=await Promise.allSettled(cleanup);
+    if (results.some(r=>r.status==='rejected')) throw Object.assign(Error('清理任务失败'),{retire:true});
+  }
 }
 
 // Some NAS kernels expose cpusets but no CFS bandwidth or pids controller.
@@ -45,8 +129,9 @@ export function taskLimits(info) {
 }
 
 // Host-only configuration. No client input becomes a mount, Docker option,
-// executable or environment variable. A turn owns its temporary containers.
-export async function dockerRunner(root, { image, models = {}, network = 'none', workspaceRoot = root, tools, taskDir = process.env.OBSB_TASK_DIR }) {
+// executable or environment variable.
+export async function dockerRunner(root, { image, models = {}, network = 'none', workspaceRoot = root, tools,
+    taskDir = process.env.OBSB_TASK_DIR, idleMs = Infinity }) {
   const enabled = tools === undefined ? undefined : tools.split(',').map(name => name.trim());
   if (enabled && (new Set(enabled).size !== enabled.length || enabled.some(name => !agentNames.includes(name)))) {
     throw new Error('OBSB_AGENT_TOOLS 必须是已支持且不重复的 CLI 名称');
@@ -61,6 +146,7 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
   const [digest, kind, cli] = (await docker(['image', 'inspect', '--format',
     '{{.Id}}|{{index .Config.Labels "org.obsb.agent"}}|{{index .Config.Labels "org.nas.cli"}}', image])).split('|');
   const shared = cli === '1' && (!kind || kind === '<no value>');
+  const pool = shared && idleMs > 0 ? workspaces(docker, idleMs) : undefined;
   const mode = shared ? 'preview' : kind;
   if (!/^sha256:[a-f0-9]{64}$/.test(digest)) throw new Error('无效镜像');
   if (!['fixture', 'codex-test', 'preview'].includes(mode)) throw new Error('请重新构建 OBSB 任务镜像');
@@ -86,19 +172,29 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
       throw Error('请先安装 NAS CLI');
     common.push('--mount', 'type=bind,src=' + taskDir + ',dst=/opt/obsb,readonly');
   }
-  // Only launch explicitly enabled CLIs. The probe reuses the packaged adapter.
-  const probeArgs = ['--input-type=module', '-e',
-    "import { createCli } from '/opt/obsb/core/adapters/cli.mjs';" +
-    "const cli = createCli(); console.log(JSON.stringify(await Promise.all(process.argv.slice(1).map(" +
-    "name => cli.probe(name).catch(() => null)))));", ...(enabled ?? agentNames)];
+  // Shared CodeBuddy advertises a different catalog when signed out. Probe in
+  // the same machine account as the login check, without any user's files.
+  const sharedHome = ['--tmpfs', '/tmp/home:rw,nosuid,nodev,uid=' + uid + ',gid=' + gid + ',mode=0700',
+    ...mountAuth('/tmp/home'), '-e', 'HOME=/tmp/home'];
+  const autoModels = shared && !Object.hasOwn(models, 'codebuddy');
+  const probeArgs = ['--input-type=module', '-e', `
+    import { createCli } from '/opt/obsb/core/adapters/cli.mjs';
+    const cli = createCli();
+    const [mode, ...names] = process.argv.slice(1);
+    console.log(JSON.stringify(await Promise.all(names.map(async name => {
+      const item = await cli.probe(name).catch(() => null);
+      if (!item) return null;
+      return { ...item, models: mode === 'catalog' ? await cli.models(name) : [] };
+    }))));
+  `, autoModels ? 'catalog' : 'version', ...(enabled ?? agentNames)];
   const agents = [];
   let probing;
   function discover() {
     if (!probing) {
-      probing = docker(['run', '--rm', ...common, '--network=none',
-        '-e', 'HOME=/tmp', digest, ...probeArgs]).then(output => {
-          const installed = JSON.parse(output).filter(Boolean).map(({ agent, version }) => ({
-            agent, version, models: models[agent] ?? [], access: 'full', ready: mode !== 'preview'
+      const context = autoModels ? ['--network', network, ...sharedHome] : ['--network=none', '-e', 'HOME=/tmp'];
+      probing = docker(['run', '--rm', '--init', ...common, ...context, digest, ...probeArgs]).then(output => {
+          const installed = JSON.parse(output).filter(Boolean).map(({ agent, version, models: detected }) => ({
+            agent, version, models: models[agent] ?? detected, access: 'full', ready: mode !== 'preview'
           }));
           agents.splice(0, agents.length, ...installed);
         }).finally(() => { probing = undefined; });
@@ -124,12 +220,20 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
   }
 
   const checking = new Map();
-  function sharedStatus() {
+  // Cache only a positive machine CLI probe. Every real CLI call still
+  // authenticates with the mounted subscription, never with this flag.
+  let readyUntil = 0;
+  function sharedStatus(fresh = false) {
+    if (!fresh && Date.now() < readyUntil) return Promise.resolve(true);
     if (!checking.has('codebuddy')) {
       const check = docker(['run', '--rm', '--init', ...common, '--network', network,
-        '--tmpfs', '/tmp/home:rw,nosuid,nodev,uid=' + uid + ',gid=' + gid + ',mode=0700',
-        ...mountAuth('/tmp/home'), '-e', 'HOME=/tmp/home', digest, '/opt/nas-cli/session.mjs', 'codebuddy', 'status']);
-      checking.set('codebuddy', check.then(value => value === 'signed-in').finally(() => checking.delete('codebuddy')));
+        ...sharedHome, digest, '/opt/nas-cli/session.mjs', 'codebuddy', 'status']);
+      readyUntil = 0;
+      checking.set('codebuddy', check.then(value => {
+        if (value !== 'signed-in') return false;
+        readyUntil = Date.now() + 120000;
+        return true;
+      }).finally(() => checking.delete('codebuddy')));
     }
     return checking.get('codebuddy');
   }
@@ -151,13 +255,16 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
 
   return {
     agents,
+    parallelism: pool ? 4 : 1,
     status,
+    release: pool?.release,
+    close: pool?.close,
     async sharedAgents() {
       if (!shared) return [];
       await discover();
       if (!agents.length) return [];
       return [{ agent: 'codebuddy', version: agents[0].version,
-        ready: network !== 'none' && await sharedStatus().catch(() => false) }];
+        ready: network !== 'none' && await sharedStatus(true).catch(() => false) }];
     },
     async login(owner, agent) {
       if (shared) throw Error('请在 NAS CLI 中维护公共授权');
@@ -175,32 +282,93 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
       if (code !== 0 || !await status(owner, agent)) throw new Error('未确认 CLI 登录，请重新检查');
     },
     async agentsFor(owner) {
+      if (shared && network !== 'none' && validId(owner)) {
+        const [,ready] = await Promise.all([discover(), sharedStatus().catch(() => false)]);
+        return agents.map(item => ({ ...item, ready }));
+      }
       if (mode === 'preview') await discover();
       if (mode !== 'preview' || network === 'none') return agents;
       return Promise.all(agents.map(async item => ({
         ...item, ready: await status(owner, item.agent).catch(() => false)
       })));
     },
-    async turn({ owner, agent, model, question, cursor, history, signal, nightly = false }) {
-      if (!agents.some(item => item.agent === agent)) throw new Error('Agent 未配置');
+    async turn({ owner, device, chatKey, slot = 0, authorized, agent, model, question, cursor, history, signal, nightly = false, onDelta, activity }) {
+      const selected = agents.find(item => item.agent === agent);
+      if (!selected) throw new Error('Agent 未配置');
+      if (model && !selected.models.includes(model)) throw new Error('模型未配置');
+      if (mode === 'preview' && (!shared || Date.now() >= readyUntil)) activity?.('login');
       if (mode === 'preview' && (network === 'none' || !await status(owner, agent))) {
+        await pool?.release(owner);
         throw Object.assign(new Error('CLI 未登录或网络未配置'), { code: 'OBSB_LOGIN_REQUIRED' });
       }
       const dirs = paths(workspaceRoot, owner);
       if (nightly) dirs.vault = join(workspaceRoot, 'users', owner, 'worktrees', 'nightly');
-      const mounts = [];
+      const mounts = [], roots = [];
       for (const [key, dst] of [['vault', '/vault'], ['skills', '/skills'], ['home', '/agent']]) {
         if (nightly && key !== 'vault') continue;
         const src = dirs[key];
         if (await realpath(src) !== src) throw new Error('用户目录绑定异常');
+        roots.push(src);
         mounts.push('--mount', 'type=bind,src=' + src + ',dst=' + dst);
       }
       signal.throwIfAborted();
-      const name = 'obsb-turn-' + randomUUID();
-      const executor = name + '-exec';
       const base = ['--init', ...common];
       const home = nightly ? 'HOME=/tmp' : 'HOME=/agent';
       const role = nightly ? ['nightly'] : [];
+      const stream = !nightly && !!onDelta;
+      const invoke = async (args, entries) => {
+        const personal = nightly ? undefined : { root: '/skills', entries: entries ?? personalSkills(workspaceRoot, owner).list(true) };
+        activity?.('launch');
+        const input = JSON.stringify({ owner, device, chatKey, agent, model, question, cursor, history, stream,
+          models: { [agent]: selected.models }, personal });
+        const out = await docker(args, input, signal, nightly ? 1200000 : 145000,
+          stream ? onDelta : undefined, activity);
+        const result = JSON.parse(out);
+        if (shared && result.text && !signal.aborted) readyUntil = Date.now() + 120000;
+        return result;
+      };
+      if (pool && !nightly && agent === 'codebuddy') {
+        try {
+          const state = await controller(owner, agent);
+          // A restored directory may have the same path but a new inode.
+          roots.push(join(root, 'server', agent, owner));
+          const identity = (await Promise.all(roots.map(async path => {
+            const entry = await stat(path, { bigint: true });
+            return entry.dev + ':' + entry.ino;
+          }))).join('|');
+          return await pool.run({owner,slot,identity,signal,activity,authorized,cancelSafe:true,
+            draft:()=>draftSpace(dirs),
+            start:async(name,executor)=>{
+              const tmp=Array.from({length:4},(_,n)=>['--tmpfs',
+                '/job'+n+':rw,nosuid,nodev,mode=0700,uid='+(41000+n)+',gid='+(41000+n)+',size=256m']).flat();
+              const restricted=base.map(flag=>flag.startsWith('/tmp:') ? flag+',mode=0700,uid='+uid+',gid='+gid : flag);
+              const control=base.map(flag=>flag==='--memory=1g'?'--memory=3g':flag);
+              const starts=await Promise.allSettled([
+                docker(['run','-d','--rm','--name',executor,...restricted,'--network',network,...tmp,
+                  digest,'/opt/obsb/worker.mjs','standby-terminal']),
+                docker(['run','-d','--rm','--name',name,...control,'--network',network,...state,
+                  '-w','/vault',digest,'/opt/obsb/worker.mjs','standby'])
+              ]);
+              for (const r of starts) if (r.status==='rejected') throw r.reason;
+            },
+            execute:async(name,entries,space)=>{
+              activity?.('launch');
+              const personal={root:'../skills',entries};
+              const topic=space.topic(question,activity);
+              const result=await runSlot(name,slot,{owner,device,chatKey,agent,model,question,cursor,history,
+                stream,models:{[agent]:selected.models},personal,topic},space,signal,onDelta,activity);
+              readyUntil=Date.now()+120000;
+              return result;
+            }
+          });
+        } catch (error) {
+          if (!signal.aborted && !['write_conflict','unsupported_change','agent_format','agent_steps','agent_timeout','agent_incomplete'].includes(error.code)) readyUntil = 0;
+          throw error;
+        }
+      }
+      activity?.('workspace');
+      const name = 'obsb-turn-' + randomUUID();
+      const executor = name + '-exec';
       let controllerArgs = ['--network', 'none', ...mounts, '-e', home];
       try {
         if (isolated) {
@@ -216,14 +384,19 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
         await docker(['create', '--name', name, '-i', ...base, ...controllerArgs,
           '-w', '/vault', digest, '/opt/obsb/worker.mjs', mode, ...role]);
         signal.throwIfAborted();
-        const personal = nightly ? undefined : { root: '/skills', entries: personalSkills(workspaceRoot, owner).list() };
-        const input = JSON.stringify({ owner, agent, model, question, cursor, history, models, personal });
-        const out = await docker(['start', '-ai', name], input, signal, nightly ? 1200000 : 145000);
-        return JSON.parse(out);
+        return await invoke(['start', '-ai', name]);
+      } catch (error) {
+        if (shared && !signal.aborted) readyUntil = 0;
+        throw error;
       } finally {
         // Killing docker start alone does not stop the actual CLI.
-        try { await docker(['rm', '-f', name]); }
-        finally { if (isolated) await docker(['rm', '-f', executor]); }
+        activity?.('cleanup');
+        const pending = [docker(['rm', '-f', name])];
+        // The executor was launched with --rm. Wait for process termination
+        // and let Docker reclaim its layers instead of racing auto-removal.
+        if (isolated) pending.push(docker(['kill', executor]).catch(() => docker(['rm', '-f', executor])));
+        const cleanup = await Promise.allSettled(pending);
+        for (const item of cleanup) if (item.status === 'rejected') throw item.reason;
       }
     }
   };

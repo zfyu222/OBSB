@@ -101,6 +101,7 @@ test('首次安装只有管家的空库，LiveSync 在密文落盘后才启用',
   const state = new Map();
   app.loadLocalStorage = k => state.get(k);
   app.saveLocalStorage = (k, value) => state.set(k, value);
+  app.vault.getName = () => '手机';
   app.vault.adapter.list = async () => ({ files: [], folders: ['.obsidian'] });
   delete host.plugins['obsb-tasks'];
   delete host.manifests['obsb-tasks'];
@@ -115,6 +116,8 @@ test('首次安装只有管家的空库，LiveSync 在密文落盘后才启用',
     if (id === key) {
       const settings = JSON.parse(data.get('.obsidian/plugins/' + key + '/data.json'));
       assert.ok(settings.encrypt && settings.encryptedPassphrase && !settings.usePluginSync);
+      assert.equal(window.localStorage.getItem('手机-' + settings.additionalSuffixOfDatabaseName + '-database-compatibility-version'), '12');
+      assert.equal(settings.doctorProcessedVersion, '1.0.0');
     }
     return enable(id);
   };

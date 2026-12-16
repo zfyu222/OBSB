@@ -18,10 +18,10 @@ export async function buildCore(destination) {
   for (const relative of files) {
     const source = relative.startsWith('skills/') ? join(root, '..', '.opencode', relative) : join(root, relative);
     let contents = await readFile(source);
-    if (relative === 'cli.mjs') {
+    if (relative.endsWith('cli.mjs') || relative === 'index.mjs') {
       const { build } = createRequire(new URL('../plugins/obsb-chat/package.json', import.meta.url))('esbuild');
       const result = await build({ entryPoints:[source], format:'esm', platform:'node', target:'node20',
-        external:['./index.mjs'], bundle:true, write:false, minify:true,
+        external:['./index.mjs', './adapters/cli.mjs'], bundle:true, write:false, minify:relative==='cli.mjs',
         banner: { js: 'import { createRequire as obsbRequire } from "node:module";const require=obsbRequire(import.meta.url);' } });
       contents = result.outputFiles[0].contents;
     }

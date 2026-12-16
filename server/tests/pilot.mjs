@@ -17,8 +17,9 @@ const store = openStore(env.OBSB_ROOT);
 const owner = store.owner(name);
 store.close();
 const workspaceRoot = await mkdtemp(join(store.root, 'pilot-'));
+let runner;
 try {
-  const runner = await dockerRunner(store.root, {
+  runner = await dockerRunner(store.root, {
     tools: env.OBSB_AGENT_TOOLS,
     image: live ? env.OBSB_AGENT_IMAGE : (env.OBSB_TEST_IMAGES || 'obsb-agent') + ':codex-test',
     models: live ? {} : { codex: ['gpt-5.4'] },
@@ -48,5 +49,6 @@ try {
   }
   console.log(JSON.stringify({ agent, mode, read: true, edit: true, resumed: true, cached: second.cached }));
 } finally {
+  await runner?.close?.();
   await rm(workspaceRoot, { recursive: true, force: true });
 }

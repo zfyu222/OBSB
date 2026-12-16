@@ -210,11 +210,14 @@ export function openStore(directory) {
     auth: token => lookup.get(hash(token), Date.now()),
     accountUsage(owner, agent, model, usage) {
       if (!usage) return;
-      const put = db.prepare('INSERT INTO usage_totals VALUES(?,?,?,?,?) ON CONFLICT(owner,agent,model,metric) DO UPDATE SET total=total+excluded.total');
+      const rows = [];
       for (const metric of ['input','output','cached']) {
         const value = usage[metric];
-        if (Number.isSafeInteger(value) && value >= 0) put.run(owner, agent, model, metric, value);
+        if (Number.isSafeInteger(value) && value >= 0) rows.push([owner, agent, model, metric, value]);
       }
+      // Commit all valid metrics together instead of forcing three NAS disk syncs.
+      if (rows.length) db.prepare('INSERT INTO usage_totals VALUES ' + rows.map(() => '(?,?,?,?,?)').join(',') +
+        ' ON CONFLICT(owner,agent,model,metric) DO UPDATE SET total=total+excluded.total').run(...rows.flat());
     },
     usage(owner) {
       return db.prepare('SELECT agent,model,metric,total FROM usage_totals WHERE owner=? ORDER BY agent,model,metric').all(owner);

@@ -44,7 +44,7 @@ test('管理空库的加密同步，重启不重复配置，重新登录更换�
     liveSync: async () => grant };
   const app = {
     loadLocalStorage: key => local.get(key), saveLocalStorage: (key, v) => local.set(key, v),
-    vault: { configDir: '.obsidian', adapter: {
+    vault: { getName: () => '新设备', configDir: '.obsidian', adapter: {
       exists: async () => raw !== undefined, list: async () => ({ files, folders: ['.obsidian'] }),
       read: async () => raw, write: async (_, v) => { raw = v; writes++; }
     } },
@@ -70,6 +70,12 @@ test('管理空库的加密同步，重启不重复配置，重新登录更换�
   assert.equal(local.get('obsb-livesync-v1-pending'), null);
   assert.equal(writes, 1);
   const settings = JSON.parse(raw);
+  const marker = '新设备-' + settings.additionalSuffixOfDatabaseName + '-database-compatibility-version';
+  assert.equal(window.localStorage.getItem(marker), '12');
+  assert.equal(settings.doctorProcessedVersion, '1.0.0');
+  assert.equal(settings.customChunkSize, 0);
+  assert.equal(settings.usePluginSyncV2, false);
+  assert.equal(settings.ignoreVersionCheck, undefined);
   assert.ok(settings.liveSync && settings.encrypt && !settings.usePluginSync && !settings.syncInternalFiles);
   const key = window.localStorage.getItem('ls-setting-passphrase') + 'rHGMPtr6oWw7VSa3W3wpa8fT8U';
   assert.equal(await decryptWithEphemeralSalt(settings.encryptedPassphrase, key), grant.passphrase);
@@ -77,9 +83,15 @@ test('管理空库的加密同步，重启不重复配置，重新登录更换�
   files = ['synced.md'];
   await provisionSync(app, account);
   assert.equal(writes, 1);
+  window.localStorage.setItem(marker, '13');
+  raw = JSON.stringify({ ...settings, liveSync: false, versionUpFlash: 'review', doctorProcessedVersion: '' });
+  assert.match(await provisionSync(app, account), /已暂停同步/);
   account.binding.device = grant.device = crypto.randomUUID();
   grant.password = 'z'.repeat(43);
-  await provisionSync(app, account);
+  assert.match(await provisionSync(app, account), /已暂停同步/);
+  assert.equal(window.localStorage.getItem(marker), '13');
+  assert.equal(JSON.parse(raw).doctorProcessedVersion, '');
+  assert.equal(JSON.parse(raw).liveSync, false);
   const auth = JSON.parse(await decryptWithEphemeralSalt(JSON.parse(raw).encryptedCouchDBConnection, key));
   assert.equal(auth.couchDB_USER, grant.device);
   assert.equal(auth.couchDB_PASSWORD, grant.password);
@@ -104,7 +116,7 @@ test('已核验的本机非空库可接入全新 NAS，写配置前必须再次�
   const app = {
     loadLocalStorage: key => stored.get(key), saveLocalStorage: (key,v) => stored.set(key,v),
     vault: { configDir: '.obsidian', adapter: {
-      exists: async path => data.has(path), list: async () => ({ files: ['private.md'], folders: [] }),
+      exists: async path => data.has(path), read: async path => data.get(path), list: async () => ({ files: ['private.md'], folders: [] }),
       write: async (path, value) => data.set(path,value)
     } },
     plugins: { manifests: { [id]: { version: '1.0.30' } }, plugins: {}, async disablePlugin() {},
@@ -121,6 +133,8 @@ test('已核验的本机非空库可接入全新 NAS，写配置前必须再次�
   await provisionSync(app,account);
   assert.equal(data.size, 1);
   assert.ok(JSON.parse(data.get('.obsidian/plugins/' + id + '/data.json')).encrypt);
+  assert.equal(JSON.parse([...data.values()][0]).doctorProcessedVersion, undefined);
+  assert.equal(window.localStorage.length, 1);
   window.localStorage.clear();
 });
 
@@ -291,15 +305,17 @@ test('mobile opens a main tab and replaces a restored sidebar; desktop keeps its
   }
 });
 
-test('mobile extras start collapsed and composer grows only to 104px; desktop extras remain visible', async () => {
+test('手机和桌面通过加号展开附件，手机输入高度不超过 104px', async () => {
   Platform.isMobile = true;
   const { view } = await setup();
   try {
-    const extras = view.contentEl.querySelector('details');
-    assert.equal(extras.open, false);
-    extras.open = true;
+    const extras = view.contentEl.querySelector('.obsb-attachments');
+    assert.equal(extras.hidden, true);
+    view.contentEl.querySelector('[aria-label="附加笔记或命令"]').click();
+    assert.equal(extras.hidden, false);
     assert.ok(extras.querySelector('select[aria-label="服务器命令"]'));
     const input = view.contentEl.querySelector('textarea');
+    input.value = '多行消息';
     Object.defineProperty(input, 'scrollHeight', { value: 500 });
     input.dispatchEvent(new window.Event('input'));
     assert.equal(input.style.height, '104px');
@@ -307,9 +323,10 @@ test('mobile extras start collapsed and composer grows only to 104px; desktop ex
     assert.equal(input.style.height, '44px');
   } finally { await view.onClose(); view.unload(); Platform.isMobile = false; }
   const desktop = await setup();
-  try { assert.equal(desktop.view.contentEl.querySelector('details').open, true); }
+  try { assert.equal(desktop.view.contentEl.querySelector('.obsb-attachments').hidden, true); }
   finally { await desktop.view.onClose(); desktop.view.unload(); }
 });
+
 async function setup(mock = true) {
   const opened = []; const sent = [];
   const app = { workspace: { openLinkText: async (...args) => { opened.push(args); }, getActiveFile: () => null }, metadataCache: { getFirstLinkpathDest: path => path === 'Raw/笔记' ? file : null } };
@@ -442,6 +459,57 @@ test('mobile has no local selector and does not load desktop dependencies', asyn
     finally { await view.onClose(); view.unload(); }
   } finally { Platform.isMobile = false; }
 });
+test('桌面按会话优先借用空闲进程，并发、身份隔离、停止与空闲回收', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'OBSB 进程复用-'));
+  const previous = process.env.OBSB_CORE_DIR;
+  const plugin = new Plugin({});
+  const timeout = globalThis.setTimeout;
+  const idle = [];
+  try {
+    await writeFile(join(root,'cli.mjs'), `
+      if (process.argv[2] !== 'obsb-local-worker-v1') process.exit(2);
+      process.on('message', ({id,request}) => {
+        process.send({id,type:'answer',text:String(process.pid)});
+        if (request.question==='wait') return;
+        process.send({id,type:'done',reply:{text:String(process.pid),cursor:{key:'x',session:request.question}}});
+      });
+    `);
+    window.require = createRequire(import.meta.url);
+    process.env.OBSB_CORE_DIR = root;
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms===60000) idle.push(fn);
+      return timeout(fn,ms,...args);
+    };
+    const vault = {adapter:{getBasePath:()=>root}};
+    const ask = (question, state={}, ctl=new AbortController(), delta=()=>{}) =>
+      plugin.local.turn(vault,'codex',question,ctl.signal,{model:'m1',owner:'A',history:[],cursor:null,...state},delta);
+    const [a,b] = await Promise.all([ask('a'),ask('b')]);
+    assert.notEqual(a.text,b.text);
+    assert.equal((await ask('c',{cursor:a.cursor})).text,a.text);
+    assert.equal((await ask('d')).text,a.text);
+    const c = new AbortController();
+    let active;
+    await assert.rejects(ask('wait',{},c,pid=>{active=pid;c.abort();}),/已停止/);
+    assert.equal(active,a.text);
+    assert.equal((await ask('e')).text,b.text);
+    const other = await ask('f',{owner:'B'});
+    assert.notEqual(other.text,b.text);
+    const model = await ask('g',{model:'m2'});
+    assert.notEqual(model.text,b.text);
+    assert.ok(idle.length>=7);
+    idle.at(-1)();
+    assert.notEqual((await ask('h',{model:'m2'})).text,model.text);
+    plugin.onunload();
+    assert.notEqual((await ask('i')).text,b.text);
+  } finally {
+    globalThis.setTimeout = timeout;
+    plugin.onunload();
+    delete window.require;
+    if (previous === undefined) delete process.env.OBSB_CORE_DIR; else process.env.OBSB_CORE_DIR = previous;
+    await rm(root, {recursive:true,force:true,maxRetries:5});
+  }
+});
+
 test('desktop bridge launches Node with UTF-8 stdin and a vault path containing spaces', async () => {
   const root = await mkdtemp(join(tmpdir(), 'OBSB 管家 & 测试-'));
   const previous = process.env.OBSB_CORE_DIR;
@@ -489,6 +557,154 @@ test('missing local note never creates a file; repeated refresh does not duplica
     await view.connect(); await view.connect();
     assert.equal(view.contentEl.querySelectorAll('.obsb-message').length, 1);
   } finally { await view.onClose(); view.unload(); }
+});
+test('对话独立保留输入、引用、聊天编号和渲染节点，切换运行位置清空列表', async () => {
+  const { view, plugin, sent } = await setup();
+  try {
+    view.input.value = '第一个问题'; await view.send();
+    const id = view.chatId, original = view.log.lastChild;
+    view.attach({ path: 'Raw/旧.md', selection: '原来的选段' });
+    view.input.value = '下一条';
+    view.newButton.click(); await tick();
+    assert.equal(view.welcome.hidden, false);
+    assert.equal(view.input.value, '');
+    assert.equal(view.context, undefined);
+    view.input.value = '另一段对话'; await view.send();
+    assert.notEqual(view.chatId, id);
+    view.recent.click();
+    const recent = view.contentEl.querySelector('.obsb-recent');
+    assert.match(recent.textContent, /第一个问题/);
+    recent.querySelector('button').click(); await tick();
+    assert.equal(view.log.lastChild, original);
+    assert.equal(view.chatId, id);
+    assert.equal(view.input.value, '下一条');
+    assert.equal(view.context.selection, '原来的选段');
+    assert.equal(sent.length, 2);
+    assert.equal(recent.textContent, '');
+    view.recent.click();
+    assert.match(recent.textContent, /另一段对话/);
+    plugin.local = { discover: localDiscover };
+    await switchAgent(view, 'codex');
+    assert.equal(view.sessions.length, 0);
+    assert.equal(recent.textContent, '');
+    assert.equal(view.lastPrompt, undefined);
+    assert.equal(view.context, undefined);
+  } finally { await view.onClose(); view.unload(); }
+});
+test('最近对话最多保留 12 条，按标题筛选并回到原对话', async () => {
+  const { view } = await setup();
+  try {
+    for (let i = 1; i <= 14; i++) {
+      view.input.value = '第' + i + '个'; await view.send(); view.newChat();
+    }
+    assert.equal(view.sessions.length, 12);
+    assert.equal(view.sessions.at(-1).title, '第3个');
+    view.recent.click();
+    const search = view.contentEl.querySelector('.obsb-recent input');
+    search.value = '第8个'; search.dispatchEvent(new window.Event('input'));
+    assert.equal(view.contentEl.querySelectorAll('.obsb-recent button:not([hidden])').length, 1);
+    search.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await tick();
+    assert.equal(view.title.textContent, '第8个');
+    assert.equal(view.welcome.hidden, true);
+  } finally { await view.onClose(); view.unload(); }
+});
+test('快捷提问、上箭头和斜杠菜单只填入草稿，Escape 收起菜单', async () => {
+  const { view, sent } = await setup();
+  const press = key => view.input.dispatchEvent(new window.KeyboardEvent('keydown', { key, cancelable: true, bubbles: true }));
+  try {
+    view.newChat();
+    view.suggestions.querySelector('button').click(); await tick();
+    assert.match(view.input.value, /查找/);
+    assert.equal(sent.length, 0);
+    view.input.value = '/'; view.input.dispatchEvent(new window.Event('input'));
+    press('ArrowDown'); press('Enter'); await tick();
+    assert.equal(view.input.value, '/history ');
+    assert.ok(view.slash.hidden);
+    view.input.value = '/del'; view.input.dispatchEvent(new window.Event('input'));
+    assert.equal(view.slash.childElementCount, 1);
+    press('Escape'); assert.ok(view.slash.hidden);
+    assert.equal(sent.length, 0);
+    view.input.value = '上条提问'; view.attach({ path: 'Raw/文件.md' }); await view.send();
+    press('ArrowUp');
+    assert.equal(view.input.value, '上条提问');
+    assert.equal(view.context.path, 'Raw/文件.md');
+    assert.equal(sent.length, 1);
+    view.input.value = '未发草稿'; press('ArrowUp');
+    assert.equal(view.input.value, '未发草稿');
+  } finally { await view.onClose(); view.unload(); }
+});
+test('慢回复时先显示问题及折叠选段，保留同文新草稿，快捷键不会重复发送', async () => {
+  const { view, plugin } = await setup();
+  const calls = [];
+  let finish;
+  plugin.account.turn = data => new Promise(resolve => { calls.push(data); finish = resolve; });
+  try {
+    view.attach({ path: 'Raw/第一篇.md', selection: '旧选段' });
+    view.input.value = '你好';
+    view.sendButton.click();
+    await tick();
+    assert.equal(view.input.value, '');
+    assert.equal(view.context, undefined);
+    assert.equal(view.log.querySelector('.obsb-user .obsb-prompt').textContent, '你好');
+    assert.equal(view.log.querySelector('.obsb-reference').open, false);
+    assert.match(view.log.querySelector('.obsb-progress').textContent, /Codex.*服务器/);
+    assert.ok(view.sendButton.disabled && !view.stopButton.hidden && !view.input.disabled);
+    view.input.value = '你好';
+    view.attach({ path: 'Raw/第二篇.md' });
+    view.input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    await view.send();
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].question, /旧选段/);
+    finish({ text: '收到', chatId: crypto.randomUUID(), cached: null });
+    await tick();
+    assert.equal(view.log.querySelectorAll('.obsb-user').length, 1);
+    assert.equal(view.log.querySelector('.obsb-progress'), null);
+    assert.equal(view.log.lastElementChild.querySelector('.obsb-body').textContent, '收到');
+    assert.ok(!view.sendButton.disabled && view.stopButton.hidden);
+    assert.equal(view.input.value, '你好');
+    assert.equal(view.context.path, 'Raw/第二篇.md');
+  } finally { await view.onClose(); view.unload(); }
+});
+test('网络中断时不覆盖下一条，重新编辑可带回原选段且不会自动发出', async () => {
+  const { view, plugin } = await setup();
+  let fail;
+  plugin.account.turn = () => new Promise((_, reject) => { fail = reject; });
+  try {
+    view.attach({ path: 'Raw/笔记.md', selection: '段落' });
+    view.input.value = '旧问题';
+    const pending = view.send();
+    view.input.value = '下一条';
+    fail(new Error('offline'));
+    await assert.rejects(pending, /offline/);
+    assert.match(view.log.querySelector('.obsb-interrupted').textContent, /offline/);
+    const edit = view.log.querySelector('.obsb-interrupted button');
+    edit.click(); await tick();
+    assert.equal(view.input.value, '下一条');
+    assert.equal(view.context, undefined);
+    view.input.value = '';
+    edit.click(); await tick();
+    assert.equal(view.input.value, '旧问题');
+    assert.equal(view.context.selection, '段落');
+    assert.equal(view.log.querySelectorAll('.obsb-user').length, 1);
+    assert.equal(view.progress, undefined);
+  } finally { await view.onClose(); view.unload(); }
+});
+test('关闭聊天后忽略迟到回复，清理计时器及问题', async () => {
+  const { view, plugin } = await setup();
+  let finish;
+  plugin.account.stop = async () => {};
+  plugin.account.turn = () => new Promise(resolve => { finish = resolve; });
+  view.input.value = '仅限当前聊天';
+  const pending = view.send();
+  assert.ok(view.progress);
+  await view.onClose();
+  assert.equal(view.progress, undefined);
+  finish({ text: '迟到', chatId: crypto.randomUUID(), cached: null });
+  await pending;
+  assert.equal(view.log.textContent, '');
+  assert.equal(view.input.value, '');
+  view.unload();
 });
 test('服务器命令不会覆盖草稿或自动执行，网络失败后可以重试', async () => {
   const { view, plugin, sent } = await setup();
@@ -581,7 +797,7 @@ test('copy button copies original Markdown', async () => {
 });
 
 test('mobile composer clears floating navbar and keyboard without double-counting existing space', async () => {
-  const { avoidMobileOverlays } = await import('../.test-build/main.mjs');
+  const { avoidChatOverlays } = await import('../.test-build/main.mjs');
   const root = document.createElement('div'); document.body.append(root);
   const nav = document.createElement('div'); nav.className = 'mobile-navbar'; nav.style.opacity = '1'; document.body.append(nav);
   const originalRaf = window.requestAnimationFrame; const originalCancel = window.cancelAnimationFrame;
@@ -596,7 +812,7 @@ test('mobile composer clears floating navbar and keyboard without double-countin
   nav.getBoundingClientRect = () => ({ top: navTop, bottom: navTop + 60, left: 30, right: 370, width: 340, height: 60 });
   const flush = async () => { await tick(); for (const [id, callback] of [...callbacks]) { callbacks.delete(id); callback(); } };
   const space = () => root.style.getPropertyValue('--obsb-bottom-obstruction');
-  const dispose = avoidMobileOverlays(root);
+  const dispose = avoidChatOverlays(root);
   try {
     assert.equal(space(), '80px');
     nav.style.display = 'none'; await flush(); assert.equal(space(), '0px');
@@ -608,6 +824,8 @@ test('mobile composer clears floating navbar and keyboard without double-countin
     viewBottom = 480; window.dispatchEvent(new window.Event('resize')); await flush(); assert.equal(space(), '70px');
     nav.style.visibility = 'hidden'; await flush(); assert.equal(space(), '0px');
     viewport.height = 800; viewBottom = 800; nav.style.visibility = ''; navTop = 720; await flush(); assert.equal(space(), '80px');
+    nav.className = 'status-bar'; navTop = 775; await flush(); assert.equal(space(), '25px');
+    viewBottom = 775; window.dispatchEvent(new window.Event('resize')); await flush(); assert.equal(space(), '0px');
     window.dispatchEvent(new window.Event('resize')); dispose(); await flush(); assert.equal(space(), '');
     nav.style.display = 'none'; window.dispatchEvent(new window.Event('resize')); viewport.dispatchEvent(new window.Event('scroll')); await flush();
     assert.equal(space(), ''); assert.equal(callbacks.size, 0);

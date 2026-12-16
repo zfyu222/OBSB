@@ -5,7 +5,7 @@ export { Platform } from 'obsidian';
 export { Modal } from 'obsidian';
 export { captureUri, saveCapture } from '../src/capture.ts';
 export { chatUri } from '../src/protocol.ts';
-export { avoidMobileOverlays } from '../src/mobile-layout.ts';
+export { avoidChatOverlays } from '../src/mobile-layout.ts';
 export { provisionSync, setupFolders } from '../src/livesync.ts';
 export { Preferences } from '../src/preferences.ts';
 export { PersonalSkills } from '../src/skills.ts';

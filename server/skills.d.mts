@@ -7,6 +7,7 @@ export function skillFiles(root: string, modules: { fs: typeof import('node:fs')
   root: string;
   read(name: string): SkillDocument | null;
   write(name: string, base: string | null, content: string | null): string | null;
+  list(withDescriptions: true): (SkillEntry & { description: string })[];
   list(): SkillEntry[];
   digest(text: string): string;
 };

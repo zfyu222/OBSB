@@ -1,5 +1,25 @@
 // Shared by the authenticated server and the desktop plugin. Node modules are
 // supplied by the host so mobile can load the plugin without a Node runtime.
+// Extract only the top-level description. Never use Markdown body as a fallback.
+export function skillDescription(text) {
+  const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)?.[1];
+  const field = header && /^description:[ \t]*([^\r\n]*)/m.exec(header);
+  if (!field) return '';
+  let value = field[1].trim();
+  if (/^[>|][+-]?(?:\s+#.*)?$/.test(value)) {
+    const lines = header.slice(field.index + field[0].length).split(/\r?\n/).slice(1);
+    value = '';
+    for (const line of lines) {
+      if (line && !/^\s/.test(line)) break;
+      value += ' ' + line.trim();
+    }
+  } else if (value.startsWith('"')) {
+    try { value = JSON.parse(value); } catch { return ''; }
+  } else if (value.startsWith("'") && value.endsWith("'")) {
+    value = value.slice(1,-1).replaceAll("''", "'");
+  } else value = value.replace(/\s+#.*$/, '');
+  return value.replace(/\s+/g, ' ').trim().slice(0, 512);
+}
 export function skillName(name) {
   return typeof name === 'string' && /^[a-z0-9\p{Script=Han}][a-z0-9_\p{Script=Han}-]{0,63}$/u.test(name)
     && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name);
@@ -40,14 +60,15 @@ export function skillFiles(root, { fs, path, crypto }) {
       return { name, hash: digest(content), content };
     } finally { fs.closeSync(fd); }
   }
-  function list() {
+  function list(withDescriptions = false) {
     directory(root);
     const result = [];
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
       if (entry.name.startsWith('.') || entry.isFile()) continue;
       check(entry.isDirectory() && skillName(entry.name));
       const row = read(entry.name);
-      if (row) result.push({ name: entry.name, hash: row.hash });
+      if (row) result.push({ name: entry.name, hash: row.hash,
+        ...(withDescriptions ? { description: skillDescription(row.content) } : {}) });
       check(result.length <= 128);
     }
     return result.sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);

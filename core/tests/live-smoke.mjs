@@ -25,25 +25,30 @@ async function packagedCore(directory) {
   const code = await readFile(new URL('dist/obsb-chat/main.js', base), 'utf8');
   const module = { exports: {} };
   runInNewContext(code, {
-    module, window: { require: createRequire(import.meta.url) },
+    module, TextEncoder, TextDecoder, URL, crypto, AbortController, setTimeout, clearTimeout,
+    window: { require: createRequire(import.meta.url) },
     require(name) {
       if (name !== 'obsidian') throw new Error('意外依赖 ' + name);
       return obsidian;
     }
   });
-  const bridge = new module.exports.default({}).local;
+  const plugin = new module.exports.default({});
+  const bridge = plugin.local;
   return {
+    close: () => plugin.onunload(),
     async turn({ agent, vaultPath, question, cursor }) {
       const { signal } = new AbortController();
-      await bridge.check(agent, signal);
+      if (!cursor && !(await bridge.discover(signal)).some(item => item.agent === agent))
+        throw Error('本地 CLI 未检测到');
       return bridge.turn({ adapter: { getBasePath: () => vaultPath } }, agent, question, signal,
         { cursor, model: '', history: [] });
     }
   };
 }
 const build = packaged && await mkdtemp(join(tmpdir(), 'OBSB Core-'));
+let core;
 try {
-  const core = packaged ? await packagedCore(join(build, 'core')) : createCore();
+  core = packaged ? await packagedCore(join(build, 'core')) : createCore();
   for (const agent of new Set(selected)) {
     const vaultPath = await mkdtemp(join(tmpdir(), 'OBSB 样例库-'));
     try {
@@ -70,9 +75,10 @@ try {
       console.error(agent, error.message);
       process.exitCode = 1;
     } finally {
-      await rm(vaultPath, { recursive: true, force: true });
+      core.close?.();
+      await rm(vaultPath, { recursive: true, force: true, maxRetries: 10 });
     }
   }
 } finally {
-  if (build) await rm(build, { recursive: true, force: true });
+  if (build) await rm(build, { recursive: true, force: true, maxRetries: 10 });
 }

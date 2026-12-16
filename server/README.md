@@ -1,6 +1,6 @@
 # OBSB Server 多用户预览版
 
-单个 Node.js 服务管理账号、设备和对话。联网模式下每轮使用两个临时 Linux 容器，分别处理模型请求和工具执行，结束后清理。当前只监听本机，适合在独立测试目录验收。配套管家开发版已接入该接口。新版独立测试环境与原有 LiveSync 数据分开。
+单个 Node.js 服务管理账号、设备和对话。联网模式下两个 Linux 容器分别处理模型请求和工具执行。NAS 共享 CodeBuddy 的普通对话按用户复用这对容器。当前只监听本机，适合在独立测试目录验收。配套管家开发版已接入该接口。新版独立测试环境与原有 LiveSync 数据分开。
 
 ## 首次同步来源
 
@@ -114,9 +114,11 @@ export OBSB_AGENT_IMAGE=obsb-agent:fixture
 | GET `/v1/me` | 返回本人 id、name、developer 和当前 device。 |
 | GET `/v1/devices` | 仅列出本账号有效设备。 |
 | DELETE `/v1/devices/<设备ID>` | 撤销本人的指定设备，清除该设备的服务端对话状态，终止运行中任务。已写入的内容不会回滚。 |
-| GET `/v1/agents` | 当前镜像可启动的工具、版本及管理员配置的模型列表。ready 为 false 时管家禁止发送。就绪要求NAS 公共 CLI 登录检查通过且配置了专用网络，不保证订阅额度、授权有效期或实际网络连通。 |
+| GET `/v1/agents` | 当前镜像可启动的工具、版本和模型列表。共享 CodeBuddy 在公共登录环境中查询支持的模型，手工配置优先。ready 为 false 时管家禁止发送。就绪要求 NAS 公共 CLI 登录检查通过且配置了专用网络，不保证订阅额度、授权有效期或实际网络连通。 |
 | POST `/v1/turn` | 首次发送 `{"agent":"codex","model":"","question":"问题"}`，返回 chatId、text、resumed 和 cached。新管家每轮另带唯一 UUID 字段 requestId，后续带上同一 chatId。model 留空沿用默认模型，cached 为 null 表示未知。 |
-| POST `/v1/stop` | 发送 `{"requestId":"当前请求的 UUID"}`。只停止本设备对应的任务，接受时返回 202。原请求终止后返回 409，code 为 `stopped`。若停止请求先到，短暂记住该设备最后一个取消编号，避免迟到的发送启动任务。 |
+| POST `/v1/turn` 读取增量 | 原设备在请求尚未结束时另发 `{"watch":"当前请求的 UUID","offset":0}`，返回 requestId、offset、delta 和 events。下次偏移加上 delta 的 JS 字符串长度。有新步骤时可立即返回空正文，否则最多等待 2.5 秒。同一任务只允许一个挂起的读取。撤权、停止或结束后不再提供增量，完整答案和会话以原请求为准。 |
+| 执行记录 `events` | 增量和最终回答均可附带本轮累计的记录，最多 96 条。客户端按 seq 去重，kind 为允许展示的操作类别，ms 为相对服务端本轮开始的毫秒数。记录不包含命令或工具输出。 |
+| POST `/v1/stop` | 发送 `{"requestId":"当前请求的 UUID"}`。只停止本设备对应的任务，接受时返回 202。原请求终止后返回 409，code 为 `stopped`。若停止请求先到，短暂记住该设备的取消编号，避免迟到的发送启动任务。 |
 
 不接受用户 ID、文件路径、原生游标、命令行参数或调用方提供的历史。请求体最多 128 KiB，问题最多 32000 个 UTF-16 码元。对话属于当前用户的当前设备。切换工具或模型用最近六轮可见问答节选交接。SQLite 保存游标和节选，撤权删除相应记录，原生 CLI 可能在个人运行目录另存历史。控制库包含明文问答节选，按个人数据保护。
 
@@ -127,9 +129,9 @@ export OBSB_AGENT_IMAGE=obsb-agent:fixture
 | 数据根目录下的路径 | 容器内位置 |
 | --- | --- |
 | `server/accounts.sqlite` | 不挂载，保存用户、设备和会话 |
-| `vaults/<用户ID>/` | `/vault`，可读写，作为命令工作目录 |
-| `users/<用户ID>/skills/` | `/skills`，可读写，自动加载和同步待开发 |
-| `users/<用户ID>/runtime/agent/` | `/agent`，独立 HOME，持久化 CLI 会话 |
+| `vaults/<用户ID>/` | NAS 共享 CodeBuddy 使用 Markdown 副本作为 /vault，其他镜像直挂 |
+| `users/<用户ID>/skills/` | NAS 共享 CodeBuddy 使用个人 Skill 副本作为 /skills，其他镜像直挂 |
+| `users/<用户ID>/runtime/agent/` | 其他镜像的 /agent |
 | `server/<CLI>/<用户ID>/` | 登录和控制容器的 `/controller`，保存个人 CLI 登录与原生会话。不要同步、提交或打包。离线测试使用独立的 `offline-<CLI>` 目录。 |
 | 打包进镜像的 Core | `/opt/obsb/core`，只读 |
 
@@ -137,7 +139,7 @@ export OBSB_AGENT_IMAGE=obsb-agent:fixture
 
 ### 手动整理和历史
 
-管理镜像包含 Git、Python 3.11 和 PyYAML。每个账号的 Git 对象、基准和运行锁位于 `users/<ID>/runtime/nightly/`。日常执行容器只可见笔记目录中的 Git 指针。整理执行容器仅挂载 `users/<ID>/worktrees/nightly/`，不挂载正式笔记、个人 Skills、控制器凭据或 Git 对象。整理前和应用前检查 CouchDB 冲突，检测不到同步状态或发现未解决冲突时停止。发现任意冲突即暂停该用户整轮整理。仅比较已同步到服务端的版本，离线未上传的修改无法提前获知。
+管理镜像包含 Git、Python 3.11 和 PyYAML。每个账号的 Git 对象、基准和运行锁位于 `users/<ID>/runtime/nightly/`。NAS 共享 CodeBuddy 的日常执行副本不带 Git 元数据。整理执行容器仅挂载 `users/<ID>/worktrees/nightly/`，不挂载正式笔记、个人 Skills、控制器凭据或 Git 对象。整理前和应用前检查 CouchDB 冲突，检测不到同步状态或发现未解决冲突时停止。发现任意冲突即暂停该用户整轮整理。仅比较已同步到服务端的版本，离线未上传的修改无法提前获知。
 
 发送带 `requestId` 的 `/run-nightly` 后，接口返回 HTTP 202。由发起设备查询 `GET /v1/nightly`，完成后结果保留一小时，服务重启后查看库中整理日志。停止、撤权和同账号互斥沿用普通对话机制。无定时任务。结构操作和历史恢复由管理进程在独立工作树中调用原有工具，预览与应用核验请求、设备、对话、Git 版本、笔记内容及补丁。详见[命令表](../plugins/obsb-chat/README.md#服务器命令)。
 
@@ -161,12 +163,32 @@ export OBSB_AGENT_IMAGE=obsb-agent:fixture
 
 1. 按[公共 CLI 安装说明](../deploy/nas-cli/README.md)执行 install。使用受信终端完成一次国内站登录。已有登录时只需检查 status。
 2. 按[部署说明](../deploy/nas-preview/README.md)安装 OBSB 服务。管理进程将任务代码以只读方式挂入 CLI 镜像，使用独立的出站网络。需要限制与宿主机和内网之间的流量，见 [Docker bridge 选项](https://docs.docker.com/engine/network/drivers/bridge/)。
-3. 在后台查看已发现的工具和状态。管家打开聊天或刷新时重新检测。过期时在 NAS 上续登并刷新。OBSB 不保存 API Key。登录状态不代表剩余额度。可用 `OBSB_AGENT_MODELS` 指向模型列表 JSON 文件，如 `{"codebuddy":["模型ID"]}`，未指定时使用 CLI 默认模型。
+3. 在后台查看已发现的工具和状态。管家打开聊天或刷新时重新检测。过期时在 NAS 上续登并刷新。OBSB 不保存 API Key。登录状态不代表剩余额度。共享 CodeBuddy 自动提供模型列表，仍可选 CLI 默认模型。可用 `OBSB_AGENT_MODELS` 指向模型列表 JSON 文件覆盖自动发现，如 `{"codebuddy":["模型ID"]}`。
+
+### 并行对话与写回
+
+NAS 共享 CodeBuddy 的普通对话使用用户运行目录下独立的 `chat-*` 临时目录。每轮开始时复制可见 Markdown 和个人 Skill，排除隐藏目录与 Assets，本轮结束时清理副本。回答成功、进程检查和设备授权通过后，管理进程只对变化文件核对原始摘要并写回。若其他对话或同步已修改同一目标，放弃本轮待写内容并返回 `write_conflict`。移动和删除笔记仍走结构命令。各文件单独写入，无法保证磁盘故障或外部进程同时写入时跨文件原子性。
+
+对话请求返回 409 时，`chat_busy` 表示同一对话正在回答，`maintenance` 表示需要独占，`capacity` 表示并行数达到上限，`sync_starting` 与 `sync_pending` 分别表示同步正在切换与尚未开通。客户端显示相应原因，不重发写操作。
+
+### 检索与工具响应
+
+管家「查找相关笔记」的单行主题请求会先在本轮快照的 InBox 和 Raw 做标题与正文的字面匹配，排除隐藏目录、附件和规则中列出的任务归档路径。最多发送 16 个候选路径，完整正文合计上限 10000 个字符。较长笔记及思维导图只给出路径，模型需要继续读取相关正文。没有足够依据时仍按规则补搜。其他对话保留原来的工具检索方式。
+
+NAS 终端将模型输出分为两类。OBSB_COMMAND 与 OBSB_END 独占首尾两行，中间是原始脚本。OBSB_ANSWER 单独占第一行，后面是 Markdown 正文。旧会话的单字段 JSON 仍可解析。无法解析的指令不执行，普通对话在尚未输出正文时最多请求一次格式修正，不重新发送用户请求或重放已执行的命令。HTTP 错误只传固定错误码、公开阶段和服务器耗时，避免携带工具参数、正文和订阅信息。
+
+### 工作区复用
+
+首次普通对话按账号启动一个控制容器和一个执行容器。两者共享该账号的最多 4 个并发任务。控制容器按需创建 CodeBuddy ACP 进程，执行容器按任务槽位使用独立的非特权 UID、私有 tmpfs 和工作目录。管理服务通过 Docker 标准输入输出转交命令和结果。只有发生工具调用时才传入本轮 Markdown 与个人 Skills 快照，结束时取回差异并校验，用户内容和公共授权不会挂载到同一容器。单槽位临时目录上限 256 MiB，返回差异 JSON 上限 10 MiB，超过限制时本轮不发布。结构命令与整理仍独占知识库。
+
+每个 ACP 进程同时只接一个普通任务，空闲 10 分钟后退出。同一账号、设备、模型、工作目录、登录文件状态吻合时可以使用同一个进程轮流加载不同的对话。上下文仍按对话、原生会话和规则摘要校验。执行记录中的 reuseCli 表示实际借用了进程，resume 表示续接原生会话。取消、超时或撤权不重发提示和命令。
+
+容器按需常驻，全局最多保留 4 对空闲容器。可用内存低于 2 GiB 时回收空闲组。每 3 分钟通过 SIGUSR2 续期，管理服务失联 12 分钟后容器自行退出。正常停服、挂载目录变更、撤权或健康检查异常会回收对应组。运行中的其他对话完成后再回收。测试可传入 dockerRunner 选项 idleMs 为 0 关闭复用。
 
 ### 任务隔离与验收范围
 
-1. 登录和状态检查使用无知识库挂载的临时容器。控制容器挂载当前用户的独立会话目录和机器级 CodeBuddy 授权卷。工作进程的输入只包含任务、模型选项和当前会话。信任边界包含管理员、Docker 守护进程、任务镜像和 CLI。
-2. 执行容器仅挂载本人笔记、个人 Skills 和运行目录。两个容器共享本轮网络和回环地址，文件与进程相互隔离，不发布端口。Codex 使用[原生实验性执行服务](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/exec-server/README.md)。
+1. 登录和状态检查使用无知识库挂载的临时容器。共享 CodeBuddy 登录检查或调用成功后，120 秒内可省去重复探测，调用失败后重新检查。每次调用仍使用真实订阅，设备鉴权保持逐请求执行。控制容器挂载当前用户的独立会话目录和机器级 CodeBuddy 授权卷。工作进程的输入只包含任务、模型选项和当前会话。信任边界包含管理员、Docker 守护进程、任务镜像和 CLI。
+2. 执行容器仅挂载本人笔记、个人 Skills 和运行目录。两个容器共享该工作区的网络和回环地址，文件与进程相互隔离，不发布端口。Codex 使用[原生实验性执行服务](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/exec-server/README.md)。
 3. [CodeBuddy](https://www.codebuddy.ai/docs/cli/cli-reference) 控制端禁用内置工具和外部 MCP。[Antigravity](https://antigravity.google/docs/subagents/?app=cli) 选择无默认工具的专用 Agent。模型可请求在执行容器里运行完整的 Shell 命令，命令结果经原生会话返回。每次请求须输出一条 JSON 命令或最终回答。一轮最多 16 次模型调用，格式异常、超时或会话不匹配会终止任务。工具可访问执行容器网络，需单独配置网络限制。
 4. 三个真实 Linux CLI 已验证未登录状态。CodeBuddy 国内站已在 NAS 通过真实订阅测试，覆盖重启后复用、正文检索、引用、会话续接、缓存统计和编辑。Codex 用真实 CLI 和离线模型完成双用户读写，Antigravity 的命令转交使用模拟 CLI 验证。另已验证两个临时用户同时共用 CodeBuddy 授权读取各自的随机编号。授权过期后的续期和其余两种服务器订阅尚待验证。升级工具后需重新验收，停止不回滚已写入的文件。
 

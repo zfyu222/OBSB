@@ -1,8 +1,10 @@
 import { type App, Component, ItemView, MarkdownRenderer, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, requireApiVersion } from 'obsidian';
+import { TurnActivity } from './activity';
+import { ChatMenus, commands, icon } from './chat-ui';
 import { copyMessage } from './clipboard';
 import { CaptureModal, captureUri, type CaptureState } from './capture';
-import { avoidMobileOverlays } from './mobile-layout';
-import { desktopCore, names, onCoreChange, restoreCore, type LocalAgent, type ChatState } from './local';
+import { avoidChatOverlays } from './mobile-layout';
+import { closeLocalWorkers, desktopCore, names, onCoreChange, restoreCore, type LocalAgent, type ChatState } from './local';
 import { AccountModal, ServerAccount, ServerError, type Agent } from './server';
 import { provisionSync } from './livesync';
 import { Preferences, shortcuts, type Shortcut } from './preferences';
@@ -59,7 +61,7 @@ export default class ObsbChatPlugin extends Plugin {
     this.retrySync = () => sync(false);
     if ('plugins' in this.app && this.app.workspace.onLayoutReady) this.app.workspace.onLayoutReady(() => {
       if (this.unloaded) return;
-      this.register(this.account.subscribe(() => { this.account.syncStatus = ''; }));
+      this.register(this.account.subscribe(() => { closeLocalWorkers(); this.account.syncStatus = ''; }));
       this.register(this.preferences.start());
       this.register(this.personal.start());
       if (reloading) void sync();
@@ -154,7 +156,7 @@ export default class ObsbChatPlugin extends Plugin {
     try { await copyMessage(chatUri(this.app.vault.getName()), document); new Notice('已复制桌面链接；快捷方式名称设为“OBSB AI 管家”'); }
     catch (error) { new Notice(error instanceof Error ? error.message : '复制失败'); }
   }
-  onunload(): void { this.unloaded = true; this.developer?.stop(); this.captureModal?.close(); }
+  onunload(): void { this.unloaded = true; closeLocalWorkers(); this.developer?.stop(); this.captureModal?.close(); }
   currentNote(): { file: TFile; selection?: string } | null {
     // A sidebar may become the active leaf; activeEditor retains the last note.
     const editor = this.app.workspace.activeEditor;
@@ -177,9 +179,31 @@ export default class ObsbChatPlugin extends Plugin {
   }
 }
 
+type Session = {
+  title: string; rows: Component[]; messages: HTMLElement; scroll: number;
+  request?: AbortController; runningId?: string; progress?: TurnActivity; stopping?: boolean;
+  unread?: boolean; agent: string; model: string;
+  chatId?: string; chat: ChatState; lastSelection: string; draft: string; context?: Context;
+  lastPrompt?: { text: string; context?: Context };
+};
+
 class ChatView extends ItemView {
   private get nas(): boolean { return !this.localAgent; }
   private rows: Component[] = [];
+  private sessions: Session[] = [];
+  private lastPrompt?: Session['lastPrompt'];
+  private menus!: ChatMenus;
+  private title!: HTMLElement;
+  private recent!: HTMLButtonElement;
+  private jump!: HTMLButtonElement;
+  private slash!: HTMLElement;
+  private welcome!: HTMLElement;
+  private login!: HTMLButtonElement;
+  private suggestions!: HTMLElement;
+  private modelPicker!: HTMLButtonElement;
+  private modeLabel!: HTMLElement;
+  private modelLabel!: HTMLElement;
+  private route!: HTMLElement;
   private remoteAgent!: HTMLSelectElement;
   private agents: Agent[] = [];
   private chatId?: string;
@@ -201,12 +225,18 @@ class ChatView extends ItemView {
   private input!: HTMLTextAreaElement;
   private sendButton!: HTMLButtonElement;
   private stopButton!: HTMLButtonElement;
+  private newButton!: HTMLButtonElement;
+  private refreshButton!: HTMLButtonElement;
+  private hint!: HTMLElement;
+  private progress?: TurnActivity;
   private commands!: HTMLSelectElement;
   private submitting = false;
+  private stopping = false;
+  private get anyBusy(): boolean { return this.submitting || this.sessions.some(s => !!s.request); }
   private closed = false;
   private epoch = 0;
   private error = '';
-  private mobileLayoutCleanup?: () => void;
+  private layoutCleanup?: () => void;
   constructor(leaf: WorkspaceLeaf, private plugin: ObsbChatPlugin) { super(leaf); }
   getViewType(): string { return VIEW; }
   getDisplayText(): string { return 'AI 管家'; }
@@ -218,26 +248,72 @@ class ChatView extends ItemView {
   }
   private fail(error: unknown): void {
     if (this.closed) return;
+    if (error instanceof ServerError && error.stopped) return;
     this.error = error instanceof Error ? error.message : '连接失败，请检查网络';
     this.status.setText(this.error); new Notice(this.error);
   }
   async onOpen(): Promise<void> {
     this.closed = false;
     const root = this.contentEl; root.empty(); root.addClass('obsb-chat');
+    this.menus = new ChatMenus(root);
     const toolbar = root.createDiv('obsb-toolbar');
-    toolbar.createEl('strong', { text: 'AI 管家' });
-    this.button(toolbar, '新对话', () => {
-      if (!this.submitting) { this.resetAgentChat(); this.clearMessages(); this.input.focus(); }
-    });
-    this.button(toolbar, '刷新', () => this.connect());
-    this.button(toolbar, '账号与设备', () => this.plugin.openAccount());
-    this.button(toolbar, '设置', () => this.plugin.openSettings());
-    const close = this.button(toolbar, '×', () => { close.disabled = true; this.leaf.detach(); });
+    this.title = toolbar.createEl('strong', { text: 'AI 管家' });
+    this.newButton = icon(this.button(toolbar, '新对话', () => this.newChat()), 'square-pen');
+    this.recent = icon(this.button(toolbar, '最近对话', () => {}), 'history');
+    this.menus.add(this.recent, 'obsb-top-menu obsb-recent', panel => this.showRecent(panel));
+    const more = icon(this.button(toolbar, '更多操作', () => {}), 'ellipsis');
+    const options = this.menus.add(more, 'obsb-top-menu');
+    this.refreshButton = icon(this.button(options, '刷新', () => this.connect()), 'refresh-cw', false);
+    icon(this.button(options, '账号与设备', () => this.plugin.openAccount()), 'user-round', false);
+    icon(this.button(options, '设置', () => this.plugin.openSettings()), 'settings', false);
+    const close = icon(this.button(toolbar, '关闭 AI 管家', () => { close.disabled = true; this.leaf.detach(); }), 'x');
     close.addClass('obsb-close');
-    close.setAttribute('aria-label', '关闭 AI 管家');
-    close.setAttribute('title', '关闭 AI 管家');
+    const timeline = root.createDiv('obsb-timeline');
+    this.welcome = timeline.createDiv('obsb-welcome');
+    const intro = this.welcome.createDiv('obsb-intro');
+    intro.createEl('h3', { text: '想从笔记里了解什么？' });
+    this.suggestions = intro.createDiv('obsb-suggestions');
+    for (const [glyph, name, prompt] of [
+      ['search', '查找相关笔记', '帮我查找与以下主题相关的笔记，列出要点和出处：'],
+      ['file-text', '总结当前笔记', '请总结这篇笔记，提炼要点和待办事项。'],
+      ['list-checks', '回顾最近的待办', '帮我回顾最近一周笔记中尚未完成的待办，按优先级排列并附上出处。']
+    ]) {
+      icon(this.button(this.suggestions, name, () => {
+        if (this.input.value || this.context) { new Notice('请先处理输入框中的草稿或引用'); return; }
+        if (glyph === 'file-text') {
+          const note = this.plugin.currentNote();
+          if (!note) { new Notice('请先打开一篇笔记'); return; }
+          this.attach({ path: note.file.path });
+        }
+        this.fill(prompt);
+      }), glyph, false);
+    }
+    this.login = icon(this.button(intro, '登录 OBSB', () => this.plugin.openAccount()), 'log-in', false);
+    this.log = timeline.createDiv('obsb-messages');
+    this.log.setAttribute('aria-label', '聊天记录');
+    this.log.setAttribute('role', 'log');
+    this.jump = icon(this.button(timeline, '回到最新消息', () => {
+      this.log.scrollTop = this.log.scrollHeight; this.updateJump();
+    }), 'arrow-down');
+    this.jump.addClass('obsb-jump'); this.jump.hidden = true;
+    this.log.addEventListener('scroll', () => this.updateJump());
+    const dock = root.createDiv('obsb-dock');
+    const composer = dock.createDiv('obsb-composer');
+    this.contextEl = composer.createDiv('obsb-context');
+    this.input = composer.createEl('textarea', { attr: { 'aria-label': '发送给 AI 的消息', rows: '1' } });
+    const actions = composer.createDiv('obsb-actions obsb-send-actions');
+    const plus = icon(this.button(actions, '附加笔记或命令', () => {}), 'plus');
+    const attachments = this.menus.add(plus, 'obsb-bottom-menu obsb-attachments');
+    this.slash = dock.createDiv('obsb-flyout obsb-bottom-menu obsb-slash');
+    this.slash.hidden = true;
+    this.modelPicker = icon(this.button(actions, '选择 Agent 和模型', () => {}), 'chevron-down');
+    this.modelPicker.addClass('obsb-picker');
+    this.modelLabel = this.modelPicker.createSpan({ cls: 'obsb-model-label' });
+    const picker = this.menus.add(this.modelPicker, 'obsb-bottom-menu obsb-model-menu');
+    this.route = dock.createDiv('obsb-route');
+    this.modeLabel = this.route.createDiv('obsb-location');
     if (!Platform.isMobile) {
-      const mode = this.mode = root.createEl('select', { cls: 'obsb-agent', attr: { 'aria-label': '运行位置与 Agent' } });
+      const mode = this.mode = picker.createEl('select', { cls: 'obsb-agent', attr: { 'aria-label': '运行位置与 Agent' } });
       mode.createEl('option', { value: 'server', text: '服务器' });
       this.register(onCoreChange(() => {
         if (this.closed) return;
@@ -247,67 +323,80 @@ class ChatView extends ItemView {
       }));
       mode.addEventListener('change', () => { void this.switchMode(mode.value).catch(error => this.fail(error)); });
     }
-    const choices = root.createDiv('obsb-session-bar');
+    const choices = picker.createDiv('obsb-session-bar');
     choices.hidden = true;
     this.remoteAgent = choices.createEl('select', { attr: { 'aria-label': '服务器 Agent' } });
     this.remoteAgent.addEventListener('change', () => this.populateModels(this.selectedModels()));
     this.model = choices.createEl('select', { attr: { 'aria-label': '模型' } });
-    this.model.addEventListener('change', () => this.selectionStatus());
-    this.status = root.createDiv('obsb-status');
-    this.log = root.createDiv('obsb-messages'); this.log.setAttribute('aria-label', '聊天记录');
-    const composer = root.createDiv('obsb-composer');
-    this.contextEl = composer.createDiv('obsb-context');
-    const extras = composer.createEl('details', { cls: 'obsb-extras' });
-    extras.open = !Platform.isMobile;
-    extras.createEl('summary', { text: '附加笔记 / 命令' });
-    const attachments = extras.createDiv('obsb-actions');
-    this.button(attachments, '当前笔记', () => {
+    this.model.addEventListener('change', () => {
+      this.selectionStatus();
+      this.menus.close(true);
+    });
+    this.status = this.route.createDiv('obsb-status');
+    this.status.setAttribute('role', 'status');
+    icon(this.button(attachments, '当前笔记', () => {
       const note = this.plugin.currentNote();
       if (note) this.attach({ path: note.file.path }); else new Notice('请先打开一篇笔记');
-    });
-    this.button(attachments, '选中文字', () => {
+    }), 'file-text', false);
+    icon(this.button(attachments, '选中文字', () => {
       const note = this.plugin.currentNote();
       if (note?.selection) this.attach({ path: note.file.path, selection: note.selection });
       else new Notice('请在笔记中选中文字，或使用命令“将选中文字附给 AI”');
-    });
+    }), 'text-select', false);
     this.commands = attachments.createEl('select', { attr: { 'aria-label': '服务器命令' } });
     this.commands.createEl('option', { text: '选择命令…', value: '' });
-    for (const name of ['run-nightly', 'history', 'references', 'restore-note', 'revert-task', 'move', 'delete', 'merge-remove', 'apply']) {
-      this.commands.createEl('option', { text: '/' + name, value: name });
+    for (const [name, label] of commands) {
+      this.commands.createEl('option', { text: label + '  /' + name, value: name });
     }
     this.commands.addEventListener('change', () => {
       const command = this.commands.value;
       this.commands.value = '';
       if (!command) return;
+      this.menus.close();
       if (this.input.value.trim()) { new Notice('请先处理输入框中的草稿'); return; }
-      this.input.value = '/' + command + (command === 'run-nightly' ? '' : ' ');
-      this.input.focus();
+      this.chooseCommand(command);
     });
-    this.input = composer.createEl('textarea', { attr: { placeholder: '问笔记、修改内容，或输入 /run-nightly', 'aria-label': '发送给 AI 的消息', rows: '3' } });
-    const resizeInput = () => {
-      if (!Platform.isMobile) return;
-      this.input.style.height = '44px';
-      this.input.style.height = Math.min(104, Math.max(44, this.input.scrollHeight)) + 'px';
-    };
-    this.input.addEventListener('input', resizeInput);
+    this.input.addEventListener('input', () => { this.resizeInput(); this.showCommands(); });
+    this.input.addEventListener('focus', () => this.menus.close());
+    this.registerDomEvent(root.ownerDocument, 'pointerdown', e => {
+      this.menus.outside(e.target);
+      if (e.target !== this.input && !this.slash.contains(e.target as Node)) this.slash.hidden = true;
+    });
+    this.registerDomEvent(root, 'keydown', e => {
+      if (e.key === 'Escape' && !e.isComposing && (!this.slash.hidden || root.querySelector('[aria-expanded="true"]'))) {
+        e.preventDefault(); e.stopPropagation(); this.slash.hidden = true; this.menus.close(true);
+      }
+    });
     let composing = false;
     this.input.addEventListener('compositionstart', () => { composing = true; });
     this.input.addEventListener('compositionend', () => { composing = false; });
     this.input.addEventListener('keydown', event => {
       // Some mobile IMEs report keyCode 229 instead of isComposing.
-      if (event.key !== 'Enter' || event.shiftKey || event.altKey || composing || event.isComposing || event.keyCode === 229) return;
+      if (composing || event.isComposing || event.keyCode === 229 || event.shiftKey || event.altKey) return;
+      if (!event.ctrlKey && !event.metaKey) {
+        if (!this.slash.hidden && this.commandKey(event)) return;
+        if (event.key === 'ArrowUp' && !this.input.value && !this.context && this.lastPrompt && !this.submitting) {
+          event.preventDefault(); this.editPrompt(this.lastPrompt.text, this.lastPrompt.context); return;
+        }
+      }
+      if (event.key !== 'Enter') return;
       const key = this.plugin.preferences.sendKey;
       if (key === 'button' || (key === 'modifier' && !event.ctrlKey && !event.metaKey)) return;
       event.preventDefault();
+      if (this.submitting) {
+        if (this.input.value.trim()) new Notice('上一条仍在处理中，草稿已保留，请稍后发送');
+        return;
+      }
       void this.send().catch(error => this.fail(error));
     });
-    const actions = composer.createDiv('obsb-actions obsb-send-actions');
-    this.sendButton = this.button(actions, '发送', () => this.send()); this.sendButton.addClass('mod-cta');
-    this.stopButton = this.button(actions, '停止', () => this.stop()); this.stopButton.addClass('obsb-stop'); this.stopButton.disabled = true;
-    const hint = actions.createEl('span', { text: shortcuts[this.plugin.preferences.sendKey], cls: 'obsb-shortcut' });
-    this.register(this.plugin.preferences.subscribe(() => hint.setText(shortcuts[this.plugin.preferences.sendKey])));
-    this.mobileLayoutCleanup?.();
-    if (Platform.isMobile) this.mobileLayoutCleanup = avoidMobileOverlays(root);
+    this.sendButton = icon(this.button(actions, '发送', () => this.send()), 'arrow-up');
+    this.sendButton.addClass('obsb-submit');
+    this.stopButton = icon(this.button(actions, '停止', () => this.stop()), 'square');
+    this.stopButton.addClass('obsb-stop'); this.stopButton.disabled = true;
+    this.hint = this.route.createSpan({ cls: 'obsb-shortcut' });
+    this.register(this.plugin.preferences.subscribe(() => this.updateHint()));
+    this.layoutCleanup?.();
+    this.layoutCleanup = avoidChatOverlays(root);
     this.registerDomEvent(document, 'visibilitychange', () => { if (!this.localAgent && !document.hidden) void this.connect().catch(error => this.fail(error)); });
     this.registerDomEvent(window, 'online', () => { if (!this.localAgent) void this.connect().catch(error => this.fail(error)); });
     this.unsubscribe = this.plugin.account.subscribe(() => {
@@ -316,7 +405,7 @@ class ChatView extends ItemView {
       this.epoch++;
       this.agentRequest?.abort();
       this.clearMessages();
-      this.input.value = ''; this.context = undefined; this.contextEl.empty();
+      this.input.value = ''; this.resizeInput(); this.context = undefined; this.contextEl.empty();
       this.agents = []; this.chatId = undefined; this.lastSelection = '';
       this.runningId = undefined;
       this.agentReady = false;
@@ -328,27 +417,192 @@ class ChatView extends ItemView {
     this.unsubscribe?.();
     this.discovery?.abort();
     if (this.runningId) void this.plugin.account.stop(this.runningId).catch(() => {});
-    this.mobileLayoutCleanup?.(); this.mobileLayoutCleanup = undefined; this.closed = true; this.epoch++;
+    this.layoutCleanup?.(); this.layoutCleanup = undefined; this.closed = true; this.epoch++;
+    this.chatId = undefined; this.lastSelection = ''; this.chat = { cursor: null, history: [] };
+    this.drafts.clear(); this.input.value = ''; this.context = undefined; this.contextEl.empty();
     this.agentRequest?.abort();
     this.clearMessages();
   }
+  private resizeInput(): void {
+    this.input.style.height = 'auto';
+    const height = this.input.value ? this.input.scrollHeight : 0;
+    this.input.style.height = (Platform.isMobile ? Math.max(44, Math.min(104, height)) : Math.max(40, height)) + 'px';
+  }
+  private fill(text: string): void {
+    this.input.value = text;
+    this.slash.hidden = true;
+    this.resizeInput();
+    this.input.focus();
+  }
+  private editPrompt(text: string, context?: Context): void {
+    if (this.input.value || this.context) {
+      new Notice('请先处理输入框中的草稿或引用'); return;
+    }
+    this.fill(text);
+    if (context) this.attach(context);
+  }
+  private chooseCommand(name: string): void {
+    this.fill('/' + name + (name === 'run-nightly' ? '' : ' '));
+  }
+  private showCommands(): void {
+    const prefix = this.input.value;
+    this.slash.hidden = true;
+    if (!this.nas || !this.agentReady || this.submitting || !/^\/[a-z-]*$/.test(prefix)) return;
+    this.slash.empty();
+    for (const [name, label] of commands) {
+      if (!('/' + name).startsWith(prefix) || prefix === '/' + name) continue;
+      const entry = this.button(this.slash, '/' + name, () => this.chooseCommand(name));
+      entry.createSpan({ text: label });
+    }
+    if (!this.slash.firstElementChild) return;
+    this.slash.firstElementChild.classList.add('is-selected');
+    this.slash.hidden = false;
+    this.slash.scrollTop = 0;
+  }
+  private commandKey(event: KeyboardEvent): boolean {
+    const items = [...this.slash.querySelectorAll('button')];
+    const index = items.findIndex(el => el.classList.contains('is-selected'));
+    if (index < 0 || !['ArrowDown', 'ArrowUp', 'Tab', 'Enter'].includes(event.key)) return false;
+    event.preventDefault();
+    if (event.key === 'Tab' || event.key === 'Enter') items[index].click();
+    else {
+      items[index].classList.remove('is-selected');
+      const next = items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length];
+      next.classList.add('is-selected');
+      next.scrollIntoView?.({ block: 'nearest' });
+    }
+    return true;
+  }
+  private updateJump(): void {
+    this.jump.hidden = this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 80;
+  }
+  private updateIntro(): void {
+    this.welcome.hidden = !!this.log.childElementCount;
+    this.login.hidden = this.agentReady || !this.nas || this.plugin.account.loggedIn;
+    this.suggestions.hidden = !this.login.hidden;
+    this.updateJump();
+  }
   private clearMessages(): void {
+    this.endProgress();
+    this.menus.close();
+    this.slash.hidden = true;
+    for (const session of this.sessions) {
+      session.request?.abort();
+      if (session.runningId) void this.plugin.account.stop(session.runningId).catch(() => {});
+      session.progress?.end();
+      for (const row of session.rows) this.removeChild(row);
+    }
+    this.sessions = [];
     for (const row of this.rows) this.removeChild(row);
     this.rows = [];
-    this.log?.empty();
+    this.log.empty();
+    this.lastPrompt = undefined;
+    this.title.setText('AI 管家');
+    this.updateIntro();
+  }
+  // Keep live Obsidian render components with their own thread. No chat data goes
+  // to plugin settings, preferences, the vault or a different execution location.
+  private newChat(target?: Session): void {
+    if ((this.submitting && !this.nas) || (target && !this.sessions.includes(target))) return;
+    if (target) this.sessions.splice(this.sessions.indexOf(target), 1);
+    if (this.log.childElementCount || this.input.value || this.context) {
+      const scroll = this.log.scrollTop;
+      this.sessions.unshift({
+        title: this.lastPrompt ? this.title.textContent! : '草稿 · ' + (this.input.value || this.context?.path || '新对话'),
+        messages: this.log, scroll, rows: this.rows, lastPrompt: this.lastPrompt,
+        request: this.submitting ? this.agentRequest : undefined, runningId: this.runningId,
+        progress: this.progress, stopping: this.stopping, agent: this.remoteAgent.value, model: this.model.value,
+        chat: this.chat, chatId: this.chatId, lastSelection: this.lastSelection,
+        draft: this.input.value, context: this.context
+      });
+      if (this.sessions.length > 12) {
+        const old = [...this.sessions].reverse().find(s => !s.request);
+        if (old) {
+          this.sessions.splice(this.sessions.indexOf(old),1);
+          for (const row of old.rows) this.removeChild(row);
+        }
+      }
+    }
+    const next = target?.messages ?? this.log.cloneNode(false) as HTMLElement;
+    if (!target) next.addEventListener('scroll', () => this.updateJump());
+    this.log.replaceWith(next);
+    this.log = next;
+    this.progress = target?.progress;
+    this.agentRequest = target?.request;
+    this.runningId = target?.runningId;
+    this.submitting = !!target?.request;
+    this.stopping = !!target?.stopping;
+    this.input.placeholder = this.submitting ? '可以先写下一条消息…' :
+      this.nas ? '提问或描述任务，输入 / 查看命令' : '提问或描述任务…';
+    this.menus.close();
+    this.rows = target?.rows ?? [];
+    this.lastPrompt = target?.lastPrompt;
+    this.resetAgentChat();
+    this.context = undefined; this.contextEl.empty();
+    this.fill(target?.draft ?? '');
+    if (target?.context) this.attach(target.context);
+    this.title.setText(target?.lastPrompt ? target.title : 'AI 管家');
+    if (target) {
+      this.chat = target.chat; this.chatId = target.chatId; this.lastSelection = target.lastSelection;
+      if (this.nas && this.agents.some(a => a.agent === target.agent)) {
+        this.remoteAgent.value = target.agent;
+        this.populateModels(this.selectedModels(),target.model);
+      }
+      this.selectionStatus();
+    }
+    this.controls();
+    if (target) { this.log.scrollTop = target.scroll; this.updateJump(); }
+  }
+  private showRecent(panel: HTMLElement): void {
+    panel.empty();
+    panel.createDiv({ cls: 'obsb-menu-note', text: this.sessions.length ? '本次打开的其他对话' : '暂无其他对话' });
+    const search = this.sessions.length > 3 ? panel.createEl('input', {
+      type: 'search', attr: { placeholder: '搜索对话标题', 'aria-label': '搜索对话标题' }
+    }) : undefined;
+    for (const session of this.sessions) {
+      const label = (session.request ? '回答中 · ' : session.unread ? '有新消息 · ' : '') + session.title;
+      const entry = icon(this.button(panel, label, () => this.newChat(session)), 'message-square', false);
+      entry.title = session.title;
+    }
+    if (search) {
+      const empty = panel.createDiv({ cls: 'obsb-menu-note', text: '没有匹配的对话' });
+      empty.hidden = true;
+      search.addEventListener('input', () => {
+        const query = search.value.trim().toLowerCase();
+        for (const entry of panel.querySelectorAll('button')) entry.hidden = !entry.title.toLowerCase().includes(query);
+        empty.hidden = !!panel.querySelector('button:not([hidden])');
+      });
+      search.addEventListener('keydown', e => {
+        if (!e.isComposing && e.key === 'Enter') panel.querySelector<HTMLButtonElement>('button:not([hidden])')?.click();
+      });
+    }
+    panel.createDiv({ cls: 'obsb-menu-note', text: '最多保留 12 条，关闭面板或切换本地与服务器后清空。' });
   }
   attach(context: Context): void {
     this.context = context; this.contextEl.empty();
     this.contextEl.createSpan({ text: context.selection ? `选段 · ${context.path}` : `笔记 · ${context.path}` });
-    this.button(this.contextEl, '移除', () => { this.context = undefined; this.contextEl.empty(); });
+    icon(this.button(this.contextEl, '移除', () => { this.context = undefined; this.contextEl.empty(); }), 'x');
     this.input.focus();
   }
+  private updateHint(): void {
+    this.sendButton.title = '发送 · ' + shortcuts[this.plugin.preferences.sendKey];
+    this.hint.setText(this.submitting ? (this.nas ? '可新建或切换对话' : '可先写下一条，回复后再发送') : shortcuts[this.plugin.preferences.sendKey]);
+  }
   private controls(): void {
-    if (this.mode) this.mode.disabled = this.submitting;
+    this.updateHint();
+    this.updateIntro();
+    this.updatePicker();
+    this.recent.disabled = this.newButton.disabled = this.submitting && !this.nas;
+    this.refreshButton.disabled = this.anyBusy;
+    this.recent.classList.toggle('obsb-unread', this.sessions.some(s => !!s.request || !!s.unread));
+    this.modelPicker.disabled = this.submitting || (Platform.isMobile && !this.agentReady);
+    this.sendButton.hidden = this.submitting;
+    if (this.mode) this.mode.disabled = this.anyBusy;
     this.remoteAgent.disabled = !this.agentReady || this.submitting;
     this.model.disabled = !this.agentReady || this.submitting;
     this.sendButton.disabled = !this.agentReady || this.submitting;
-    this.stopButton.disabled = !this.submitting;
+    this.stopButton.disabled = !this.submitting || this.stopping;
+    this.stopButton.hidden = !this.submitting;
     this.commands.disabled = !this.agentReady || this.submitting;
   }
   private selectedModels(): string[] {
@@ -363,12 +617,20 @@ class ChatView extends ItemView {
   private selectionKey(): string {
     return JSON.stringify([this.localAgent ?? this.remoteAgent.value, this.model.value]);
   }
+  private updatePicker(): void {
+    const label = this.localAgent ? names[this.localAgent] : this.remoteAgent.selectedOptions[0]?.text;
+    const model = this.model.value || '默认模型';
+    this.modelLabel.setText(label ? label + ' · ' + model : '选择 Agent');
+    this.modelPicker.title = '选择运行位置、Agent 和模型';
+    this.modeLabel.setText(this.localAgent ? '本地' : '服务器');
+    this.route.classList.toggle('is-ready', this.agentReady);
+  }
   private selectionStatus(): void {
+    this.updatePicker();
     if (!this.agentReady) return;
     this.status.setText(this.lastSelection && this.lastSelection !== this.selectionKey()
       ? '下一条会将近期问答（含选段）发给新选择，缓存可能失效。可点「新对话」清空上下文。'
-      : this.nas ? '服务器 · ' + this.plugin.account.binding?.name + ' · 使用服务器上的笔记'
-      : '完全访问 · 能以本机用户权限运行命令和修改文件，可能调用云模型');
+      : this.nas ? this.plugin.account.binding?.name ?? '' : '完全访问 · 可运行命令和修改文件，可能调用云模型');
   }
   private populateModels(models: string[], previous = ''): void {
     this.model.empty();
@@ -378,7 +640,7 @@ class ChatView extends ItemView {
     this.selectionStatus();
   }
   private async switchMode(value: string): Promise<void> {
-    if (this.submitting || !this.mode || Platform.isMobile) return;
+    if (this.anyBusy || !this.mode || Platform.isMobile) return;
     if (value !== 'server' && !this.plugin.account.binding) {
       this.mode.value = 'server';
       this.status.setText('首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent');
@@ -395,7 +657,7 @@ class ChatView extends ItemView {
       this.resetAgentChat();
       this.clearMessages();
       this.context = undefined; this.contextEl.empty();
-      this.input.value = this.drafts.get(local ? 'local' : 'server') ?? '';
+      this.fill(this.drafts.get(local ? 'local' : 'server') ?? '');
     }
     await this.connect();
   }
@@ -461,10 +723,11 @@ class ChatView extends ItemView {
     return list;
   }
   async connect(): Promise<void> {
-    if (this.submitting || this.closed) return;
+    if (this.anyBusy || this.closed) return;
     this.commands.hidden = this.remoteAgent.hidden = !this.nas;
     this.model.parentElement!.hidden = false;
-    this.input.placeholder = this.nas ? '问笔记、修改内容，或输入 /run-nightly' : '问笔记或修改正文，可连续追问';
+    this.slash.hidden = true;
+    this.input.placeholder = this.nas ? '提问或描述任务，输入 / 查看命令' : '提问或描述任务…';
     const epoch = ++this.epoch;
     const local = this.discoverLocal();
     if (this.localAgent) {
@@ -488,26 +751,62 @@ class ChatView extends ItemView {
     }
     await Promise.all([local, this.connectNas(epoch)]);
   }
-  private async renderMessage(role: 'user' | 'assistant', text: string): Promise<void> {
-    const epoch = this.epoch;
-    const pinned = this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 80;
-    const el = this.log.createDiv('obsb-message');
+  private messageBody(role: 'user' | 'assistant', text: string, byline = 'AI 管家', log = this.log): HTMLElement {
+    const el = log.createDiv('obsb-message');
+    if (log === this.log) this.updateIntro();
     el.addClass(role === 'user' ? 'obsb-user' : 'obsb-assistant');
     const header = el.createDiv('obsb-message-header');
-    header.createDiv({ text: role === 'user' ? '你' : 'AI 管家', cls: 'obsb-role' });
+    header.createDiv({ text: role === 'user' ? '你' : byline, cls: 'obsb-role' });
     const copy = this.button(header, '复制', async () => {
       try { await copyMessage(text, el.ownerDocument); new Notice('消息已复制'); }
       catch (error) { new Notice(error instanceof Error ? error.message : '复制失败'); }
     });
-    copy.addClass('obsb-copy'); copy.setAttribute('aria-label', role === 'user' ? '复制消息' : '复制回答');
+    icon(copy, 'copy'); copy.addClass('obsb-copy'); copy.setAttribute('aria-label', role === 'user' ? '复制消息' : '复制回答');
+    return el.createDiv('obsb-body');
+  }
+  private showQuestion(text: string, question: string, context?: Context): void {
+    if (!this.lastPrompt) this.title.setText(text.replace(/\s+/g, ' ').slice(0, 70));
+    this.lastPrompt = { text, context };
+    const body = this.messageBody('user', question);
+    icon(this.button(body.previousElementSibling as HTMLElement, '重新编辑提问', () => this.editPrompt(text, context)), 'pencil');
+    body.createDiv({ cls: 'obsb-prompt', text });
+    if (context?.selection) {
+      const details = body.createEl('details', { cls: 'obsb-reference' });
+      details.createEl('summary', { text: '选段 · ' + context.path });
+      details.createDiv({ cls: 'obsb-prompt', text: context.selection });
+    } else if (context) body.createDiv({ cls: 'obsb-reference', text: '笔记 · ' + context.path });
+  }
+  private startProgress(message: string, label: string): void {
+    this.progress = new TurnActivity(this.log, message, label);
+    this.log.scrollTop = this.log.scrollHeight;
+    this.updateJump();
+  }
+  private endProgress(outcome?: string): void {
+    this.progress?.end(outcome);
+    this.progress = undefined;
+  }
+  private async renderMessage(role: 'assistant', text: string, source = '', byline?: string, preview?: HTMLElement,
+      log = this.log, rows = this.rows): Promise<void> {
+    const epoch = this.epoch;
     const component = new Component(); this.addChild(component);
-    this.rows.push(component);
-    const body = el.createDiv('obsb-body');
-    const source = this.context?.path ?? '';
-    await MarkdownRenderer.render(this.app, text, body, source, component);
+    rows.push(component);
+    const rendered = document.createElement('div');
+    try { await MarkdownRenderer.render(this.app, text, rendered, source, component); }
+    catch { rendered.setText(text); rendered.addClass('obsb-prompt'); }
     if (epoch !== this.epoch || this.closed) return;
+    const follow = this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 80;
+    preview?.remove();
+    const body = this.messageBody(role, text, byline, log);
+    body.append(rendered);
     this.wireLinks(body, source, component);
-    if (pinned) this.log.scrollTop = this.log.scrollHeight;
+    if (log !== this.log) return;
+    if (follow && preview) this.log.scrollTop = this.log.scrollHeight;
+    else if (follow) {
+      // Keep the beginning of long replies on screen.
+      const top = body.parentElement!.getBoundingClientRect().top - this.log.getBoundingClientRect().top;
+      this.log.scrollTop += Math.max(0, top);
+    }
+    this.updateJump();
   }
   private wireLinks(body: HTMLElement, source: string, component: Component): void {
     for (const code of body.querySelectorAll('code')) {
@@ -536,6 +835,24 @@ class ChatView extends ItemView {
     const text = this.input.value.trim();
     if (text && !this.submitting && this.agentReady) await this.askAgent(text);
   }
+  private interrupted(draft: string, context: Context | undefined, stopped: boolean, error: unknown, other?: Session): void {
+    const outcome = stopped ? '已停止' : error instanceof ServerError && error.status === 504
+      ? '等待超时' : error instanceof ServerError && error.progress ? '回答未完成' : '请求中断';
+    if (other) other.progress?.end(outcome);
+    else this.endProgress(outcome);
+    const follow = this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 80;
+    const row = (other?.messages ?? this.log).createDiv('obsb-interrupted');
+    const reason = stopped ? '已停止' : error instanceof ServerError && error.status === 409
+      ? error.message : '未收到回复' + (error instanceof Error ? ' · ' + error.message : '');
+    row.createSpan({ text: reason, cls: stopped ? '' : 'obsb-error' });
+    if (!other) this.status.setText(stopped ? '已停止，已执行的修改不会撤销' : '请核对执行结果后再重试');
+    const restore = () => this.editPrompt(draft, context);
+    if (other) {
+      if (!other.draft && !other.context) { other.draft = draft; other.context = context; }
+    } else if (!this.input.value && !this.context) restore();
+    this.button(row, '重新编辑', restore);
+    if (follow && !other) this.log.scrollTop = this.log.scrollHeight;
+  }
   private async askAgent(text: string): Promise<void> {
     const agent = this.localAgent;
     if (!this.agentReady) return;
@@ -548,6 +865,9 @@ class ChatView extends ItemView {
     }
     const label = agent ? names[agent] : this.remoteAgent.selectedOptions[0].text;
     const epoch = this.epoch;
+    const started = Date.now();
+    const byline = text.startsWith('/') && !nightly ? 'OBSB' : label + (this.model.value ? ' · ' + this.model.value : '');
+    const draft = this.input.value;
     const context = this.context;
     const question = text + (context ? '\n\n当前库笔记：' + context.path +
       (context.selection ? '\n选中文字：\n' + context.selection : '') : '');
@@ -555,60 +875,143 @@ class ChatView extends ItemView {
     const requestId = agent ? '' : crypto.randomUUID();
     if (!agent) this.runningId = requestId;
     this.submitting = true; this.controls();
-    this.status.setText(label + (nightly ? ' 正在服务器隔离副本中整理…' : agent ? ' 正在处理本地笔记…' : ' 正在处理服务器笔记…'));
+    this.selectionStatus();
+    const placeholder = this.input.placeholder;
+    this.input.placeholder = '可以先写下一条消息…';
+    this.input.value = '';
+    this.resizeInput(); this.slash.hidden = true; this.menus.close();
+    this.context = undefined; this.contextEl.empty();
+    this.showQuestion(text, question, context);
+    this.startProgress(text.startsWith('/') && !nightly ? '正在执行服务器命令…' : label + (nightly ? ' 正在整理服务器副本…' : agent ? ' 正在本地处理…' : ' 正在服务器处理…'), label);
+    if (!Platform.isMobile) this.input.focus();
+    const active = this.progress;
+    // A thread keeps its own live DOM, even while detached from the panel.
+    const log = this.log, rows = this.rows, selection = this.selectionKey();
+    const background = () => this.sessions.find(s => s.messages === log);
+    const listening = () => log === this.log ? active === this.progress && !this.stopping :
+      background()?.progress === active && !background()?.stopping;
+    let preview: HTMLElement | undefined;
+    let buffered = '', frame = 0;
+    const flush = () => {
+      frame = 0;
+      if (!buffered || this.closed || this.epoch !== epoch || !active || !listening()) return;
+      const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+      if (!preview) {
+        active.firstText();
+        preview = log.createDiv('obsb-body obsb-prompt obsb-stream');
+      }
+      preview.append(buffered);
+      buffered = '';
+      if (follow) log.scrollTop = log.scrollHeight;
+      if (log === this.log) this.updateJump();
+    };
+    const onDelta = (chunk: string) => {
+      if (!chunk || request.signal.aborted || this.closed || this.epoch !== epoch ||
+          !listening()) return;
+      buffered += chunk;
+      if (!frame) frame = window.requestAnimationFrame(flush);
+    };
+    const activity = (kind: string, ms?: number) => {
+      if (this.closed || this.epoch !== epoch || !listening() || request.signal.aborted) return;
+      const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+      active?.record(kind, ms);
+      if (follow) log.scrollTop = log.scrollHeight;
+    };
     let localStarted = false;
     try {
       const personal = agent ? this.plugin.personal.beginLocal() : {};
       localStarted = !!personal.personal;
       const reply = agent
-        ? await this.plugin.local.turn(this.app.vault, agent, question, request.signal, { ...this.chat, ...personal, model: this.model.value })
+        ? await this.plugin.local.turn(this.app.vault, agent, question, request.signal, { ...this.chat, ...personal, model: this.model.value }, onDelta, activity)
         : await this.plugin.account.turn({ agent: this.remoteAgent.value, model: this.model.value, question,
-          requestId, chatId: this.chatId });
-      if (request.signal.aborted || this.closed || epoch !== this.epoch) return;
+          requestId, chatId: this.chatId }, onDelta, activity);
+      if (this.closed || epoch !== this.epoch) return;
+      if (request.signal.aborted) throw new Error('已停止');
+      const other = background();
+      if (other) {
+        other.progress?.end('已收到完整回答');
+        other.progress = undefined;
+        other.runningId = undefined;
+        other.lastSelection = selection;
+      } else {
+        this.endProgress('已收到完整回答');
+        this.stopButton.disabled = true;
+        this.runningId = undefined;
+        this.lastSelection = selection;
+      }
       const result = reply.text;
-      this.lastSelection = this.selectionKey();
-      if ('chatId' in reply) this.chatId = reply.chatId;
+      if ('chatId' in reply) {
+        if (other) other.chatId = reply.chatId;
+        else this.chatId = reply.chatId;
+      }
       else {
         this.chat.cursor = reply.cursor;
         this.chat.history = [...this.chat.history.slice(-5), { question, answer: result }];
       }
-      await this.renderMessage('user', question);
-      if (this.closed || epoch !== this.epoch) return;
-      await this.renderMessage('assistant', result);
-      if (this.closed || epoch !== this.epoch) return;
-      if (this.input.value.trim() === text) {
-        this.input.value = ''; if (Platform.isMobile) this.input.style.height = '44px';
-      }
-      if (this.context === context) { this.context = undefined; this.contextEl.empty(); }
+      const elapsed = Math.floor((Date.now() - started) / 1000);
+      await this.renderMessage('assistant', result, context?.path, byline + (elapsed > 0 ? ' · ' + elapsed + ' 秒' : ''), preview, log, rows);
+      if (this.closed || epoch !== this.epoch || log !== this.log) return;
       const cache = reply.cached === null ? '缓存用量未知' : '缓存读取 ' + reply.cached + ' token';
-      this.status.setText(label + (reply.resumed ? ' · 已续接会话' : agent ? ' · 完全访问' : ' · 服务器') + ' · ' + cache);
+      this.status.setText((agent ? '完全访问 · ' : '') + (reply.resumed ? '已续接会话 · ' : '') + cache);
     } catch (error) {
       // A failed or interrupted native session may already contain this input.
       if (agent) this.chat.cursor = null;
-      if (!request.signal.aborted && epoch === this.epoch) throw error;
+      if (this.closed || epoch !== this.epoch) return;
+      if (frame) { window.cancelAnimationFrame(frame); flush(); }
+      if (preview) {
+        preview.classList.remove('obsb-stream');
+        preview.addClass('obsb-incomplete');
+        preview.createDiv({ cls: 'obsb-status', text: '回答未完成' });
+      }
+      this.interrupted(draft, context, request.signal.aborted || (error instanceof ServerError && error.stopped), error, background());
+      if (!request.signal.aborted && log === this.log) throw error;
     } finally {
+      if (frame) window.cancelAnimationFrame(frame);
+      const other = background();
+      if (other) {
+        other.request = undefined;
+        other.runningId = undefined;
+        other.progress = undefined;
+        other.stopping = false;
+        other.unread = true;
+      } else if (this.agentRequest === request) {
+        this.endProgress();
+        this.input.placeholder = placeholder;
+        this.runningId = undefined;
+        this.submitting = this.stopping = false;
+      }
       if (localStarted) this.plugin.personal.finishLocal();
-      else if (!agent) void this.plugin.personal.sync();
-      this.runningId = undefined;
-      this.submitting = false;
+      else if (!agent && !this.anyBusy && !this.closed) void this.plugin.personal.sync();
       if (!this.closed && this.nas && epoch !== this.epoch) await this.connect();
       if (!this.closed) this.controls();
     }
   }
   private async stop(): Promise<void> {
+    const progress = this.progress;
+    if (!progress || this.stopButton.disabled) return;
+    this.stopping = true;
+    this.stopButton.disabled = true;
+    progress.label.setText('正在停止…');
     if (this.nas) {
       const id = this.runningId;
       if (!id) return;
-      this.status.setText('正在停止服务器任务…');
       try { await this.plugin.account.stop(id); }
       catch (error) {
-        if (this.runningId === id && error instanceof ServerError && error.status === 404) {
+        if (this.runningId !== id || this.progress !== progress) {
+          const other = this.sessions.find(s => s.runningId === id);
+          if (other) { other.stopping = false; progress.label.setText('等待服务器回复…'); }
+          return;
+        }
+        this.stopping = false;
+        this.stopButton.disabled = false;
+        progress.label.setText('等待服务器回复…');
+        if (error instanceof ServerError && error.status === 404) {
           this.status.setText('服务器未找到运行中的任务，请稍后重试');
         } else if (this.runningId === id) throw error;
       }
       return;
     }
-    if (this.localAgent) { this.agentRequest?.abort(); this.status.setText('已停止，问题已保留'); return; }
+    if (this.localAgent) this.agentRequest?.abort();
   }
 }
 

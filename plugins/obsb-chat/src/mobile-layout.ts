@@ -1,6 +1,5 @@
-// Obsidian's floating navbar overlays custom views. Reserve only the part of
-// this view actually covered by it or by the reduced visual viewport.
-export function avoidMobileOverlays(root: HTMLElement): () => void {
+// Reserve only the overlap with the desktop status bar, mobile navbar or keyboard.
+export function avoidChatOverlays(root: HTMLElement): () => void {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
   if (!win) return () => {};
@@ -14,9 +13,9 @@ export function avoidMobileOverlays(root: HTMLElement): () => void {
     const viewport = win.visualViewport;
     const bottom = Math.min(rect.bottom, viewport ? viewport.offsetTop + viewport.height : win.innerHeight);
     let boundary = bottom;
-    for (const bar of doc.querySelectorAll<HTMLElement>('.mobile-navbar')) {
+    for (const bar of doc.querySelectorAll<HTMLElement>('.mobile-navbar, .status-bar')) {
       const style = win.getComputedStyle(bar);
-      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
       const box = bar.getBoundingClientRect();
       if (box.width > 0 && box.height > 0 && box.right > rect.left && box.left < rect.right && box.bottom > rect.top && box.top < bottom) {
         boundary = Math.min(boundary, Math.max(rect.top, box.top));

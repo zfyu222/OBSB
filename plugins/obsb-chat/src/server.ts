@@ -1,3 +1,4 @@
+import type { Activity } from './activity';
 import { Modal, Platform, requestUrl, type App } from 'obsidian';
 import { firstSource, type SyncGrant } from './livesync';
 import type { DeveloperMode } from './developer';
@@ -24,8 +25,9 @@ function endpoint(raw: string): string {
   return url.href.replace(/\/+$/, '');
 }
 
+type Events = { events?: { seq: number; kind: string; ms: number }[] };
 export class ServerError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly stopped = false, readonly progress?: Events) { super(message); }
 }
 
 async function api<T>(base: string, path: string, token: string, body?: unknown, method = body ? 'POST' : 'GET'): Promise<T> {
@@ -40,15 +42,43 @@ async function api<T>(base: string, path: string, token: string, body?: unknown,
   if (status < 200 || status >= 300) {
     const messages: Record<number, string> = {
       400: '请检查问题长度、Agent 和模型设置', 401: token ? '设备授权已失效，请重新登录' : '账号或密码错误',
-      404: '未找到接口或当前会话，请检查地址或新建对话', 409: '当前知识库已有任务运行，请稍后重试',
+      404: '未找到接口或当前会话，请检查地址或新建对话', 409: '操作与当前状态冲突，请刷新后重试',
       413: '请求太长，请缩短问题或选段', 429: '登录过于频繁，请稍后再试', 502: '服务器 Agent 调用失败，请检查运行环境',
       503: '请管理员检查服务器 CLI 的订阅登录和网络'
     };
+    if (path === 'turn' && (status === 502 || status === 504)) {
+      let detail: Events & { code?: string; elapsed?: number } = {};
+      try { detail = JSON.parse(response.text) ?? {}; } catch { /* Gateway errors may be HTML. */ }
+      const reason = new Map([
+        ['agent_format','模型未按约定格式返回指令，格式修正未成功'],
+        ['agent_steps','本轮操作次数已达上限，请缩小检索范围'],
+        ['agent_timeout','等待 Agent 超时，请稍后重试或切换模型'],
+        ['agent_incomplete','模型没有返回完整内容，请稍后重试或切换模型']
+      ]).get(detail.code ?? '');
+      if (reason) {
+        const elapsed = Number.isSafeInteger(detail.elapsed) && detail.elapsed! >= 0
+          ? '（服务器用时 ' + (detail.elapsed! / 1000).toFixed(1) + ' 秒）' : '';
+        throw new ServerError(status, reason + elapsed, false, { events: detail.events });
+      }
+      if (status === 504) throw new ServerError(status, '服务器连接超时，请核对执行结果后再重试');
+    }
     if (status === 409) {
       if (path === 'livesync') throw new ServerError(409, '同步库未确认空白或已有其他来源，无法自动合并，原笔记已保留');
       let code: string | undefined;
       try { code = JSON.parse(response.text)?.code; } catch { /* never display proxy HTML */ }
-      if (code === 'stopped') throw new ServerError(409, '任务已停止，问题已保留');
+      if (code === 'stopped') throw new ServerError(409, '任务已停止，问题已保留', true);
+      if (path === 'turn') {
+        const reason = new Map([
+          ['sync_starting','同步服务正在启动或切换，请稍后再发送'],
+          ['sync_pending','账号同步尚未开通，请管理员在后台检查同步设置'],
+          ['chat_busy','这段对话正在回答，请等它结束或新建对话'],
+          ['maintenance','整理和结构操作需要独占知识库，请等当前任务完成'],
+          ['capacity','服务器的并行对话已满，请等一条回答完成后再发送'],
+          ['write_conflict','笔记或个人 Skill 已被其他操作修改。为避免覆盖，本轮修改未写入，请基于最新内容重试'],
+          ['unsupported_change','本轮修改未写入。普通对话支持编辑 Markdown 和个人 Skill，移动或删除笔记请使用服务器命令']
+        ]);
+        throw new ServerError(409, reason.get(code ?? '') ?? '服务器未能接收本轮请求，请稍后重试');
+      }
     }
     throw new ServerError(status, messages[status] ?? 'OBSB 请求失败（' + status + '）');
   }
@@ -170,10 +200,48 @@ export class ServerAccount {
     await this.call('devices/' + id, undefined, 'DELETE');
     if (id === this.binding?.device) this.forget();
   }
-  async turn(data: Turn) {
-    type Progress = Reply & { running?: boolean; requestId?: string };
+  async turn(data: Turn, onDelta?: (text: string) => void, activity?: Activity) {
+    type Progress = Reply & Events & { running?: boolean; requestId?: string };
+    let seq = 0;
+    const update = (part: Events) => {
+      if (!Array.isArray(part?.events)) return;
+      for (const event of part.events.slice(0, 96)) {
+        if (event?.seq !== seq + 1 || typeof event.kind !== 'string' || !Number.isSafeInteger(event.ms)) continue;
+        seq++;
+        activity?.(event.kind, event.ms);
+      }
+    };
     const device = this.binding?.device;
-    let reply = await this.call<Progress>('turn', data);
+    let finished = false;
+    let timer: number | undefined;
+    let offset = 0, watchFailures = 0;
+    const watch = async () => {
+      if (finished || this.binding?.device !== device) return;
+      try {
+        const part = await this.call<Events & { requestId: string; offset: number; delta: string }>('turn', { watch: data.requestId, offset });
+        if (finished || part.requestId !== data.requestId || part.offset !== offset || typeof part.delta !== 'string') return;
+        update(part);
+        if (part.delta) {
+          offset += part.delta.length;
+          onDelta?.(part.delta);
+        }
+        watchFailures = 0;
+        timer = window.setTimeout(watch, 100);
+      } catch (error) {
+        // Resume only the read-only progress watch, never submit the turn twice.
+        if (!finished && this.binding?.device === device && ++watchFailures <= 3 &&
+            !(error instanceof ServerError && error.status === 401))
+          timer = window.setTimeout(watch, 350 * watchFailures);
+      }
+    };
+    if (onDelta && !data.question.trimStart().startsWith('/')) timer = window.setTimeout(watch, 150);
+    let reply: Progress;
+    try { reply = await this.call<Progress>('turn', data); }
+    catch (error) {
+      if (error instanceof ServerError && error.progress && this.binding?.device === device) update(error.progress);
+      throw error;
+    } finally { finished = true; window.clearTimeout(timer); }
+    update(reply);
     if (data.question === '/run-nightly') {
       while (reply?.running === true && reply.requestId === data.requestId && this.binding?.device === device) {
         await new Promise(resolve => setTimeout(resolve, 2000));

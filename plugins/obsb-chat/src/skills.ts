@@ -64,7 +64,7 @@ export class PersonalSkills {
   beginLocal() {
     const data = this.storage();
     if (!data) return {};
-    const entries = data.files.list().filter(row => !this.conflicts.some(c => c.name === row.name));
+    const entries = data.files.list(true).filter(row => !this.conflicts.some(c => c.name === row.name));
     this.localTurns++;
     return { personal: { root: data.files.root, entries }, owner: data.state.owner };
   }

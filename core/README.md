@@ -1,10 +1,42 @@
 # OBSB Core 桌面原型
 
+普通对话统一调用 ACP v1 的初始化、新建、加载及提问接口。CodeBuddy 使用 `codebuddy --acp`，Antigravity 使用 `agy acp`，Codex 由 Core 内置适配层把 ACP 消息转换成 App Server 线程和轮次请求。无需安装独立 ACP 服务。继续使用 CLI 本机订阅登录。工具发现、登录检查、一次性命令行问答与离线专用测试保留各自入口。
+
+桌面管家通过 Node IPC 请求流式正文，执行阶段只转交工具类别。加载会话时过滤历史回放，忽略其他会话和思考内容。仅累计 CLI 报告的实际用量。NAS 每个 CodeBuddy 进程同时只接一个任务，空闲后可用 session/new 或 session/load 切换会话。每轮重新检查规则和个人 Skills，重新绑定回调、超时和输出上限。桌面管家按库、用户、Agent、模型与运行配置复用 Node 工作进程和 CLI，优先使用上次处理当前会话的空闲进程。新对话独立创建会话，切回时用原生 ID 续接。每个进程同时只接一轮，并发时另开进程。最多保留 3 个空闲进程，空闲 60 秒后退出。停止、失败、账号变更或卸载会释放对应进程。更新 Core 时允许在途任务完成。命令行直接调用 turn 仍为单次执行。
+
 桌面与 NAS 共用的 CLI 调用模块，已接入管家及 NAS 独立预览服务。当前验证环境为 Windows、Node.js 25.8.0。普通设备使用 NAS 下发的独立包，无需安装 npm 依赖。源码开发、运行测试或构建前，在工程根目录执行 `npm --prefix plugins/obsb-chat ci`。构建会将 YAML 解析器一同打入 CLI。
 
 公共规则涵盖检索、导图阅读、笔记编辑、Obsidian Markdown、读书笔记、标签和递归摘要。将终端工作目录设为测试库后，执行 `node <Core绝对路径>/cli.mjs tags` 查询 Raw 标签频次，执行 `node <Core绝对路径>/cli.mjs validate "Raw/示例.md"` 检查单篇笔记。两个命令均只读。完整整理、结构操作及历史恢复见[管家服务器命令](../plugins/obsb-chat/README.md#服务器命令)。
 
-管家及服务器在本地调用时提供绑定的用户、个人 Skills 路径与文件摘要清单。公共规则附入首轮上下文，个人 Skills 按需读取。个人 Skill 增删或内容改变会改变会话键，下一轮交接近期对话并加载新规则。服务器只接受登录身份派生的清单，客户端无法通过对话接口指定服务器目录。
+普通对话通过原生指令提供基础规则和公共 Skill 索引。个人 Skill 的描述以普通数据在首轮提供，不提升为开发者指令。正常续聊只追加新问题。Agent 按需读取对应的 `<名称>/SKILL.md`。公共范围由 Core 的发行名单指定，个人范围由管家或服务器根据绑定身份和本轮快照生成。服务器不接受对话客户端指定的目录。两类规则的正文摘要值均参与会话键计算，规则变化时重建会话和 CLI 并交接近期对话。
+
+目录名作为调用名。建议在 Markdown 顶部的 YAML 中写明 `name` 和单行 `description`，描述说明使用场景。索引也支持常见的折叠与多行块描述，合并空白后最多取 512 个 UTF-16 代码单元。旧文件缺少描述时保留名称。安装包的读书和导图示例仍附在对应正文中，个人同步仍只传 SKILL.md。
+
+Core 在当前请求中收到压缩完成事件后，会在下次用户提问时补发一次个人描述。没有事件或单轮任务中途丢失描述时，原生指令要求按清单重读 YAML 文件头。CodeBuddy 桌面版通过进程环境变量 `OBSB_PERSONAL_SKILLS` 找回目录和可用名称，NAS 使用本轮隔离目录。个人目录、名称、描述和用户问题均不写入 CodeBuddy 启动参数。公共规则通过进程参数传入，不生成项目规则文件。NAS 控制进程继续禁用内置工具。
+
+一次性问答和无原生能力的适配器使用每轮索引。Antigravity 未声明追加能力、原生会话参数被拒绝、CodeBuddy 指令过长或桌面自定义 Agent 在初始化前退出时也使用兼容方式。可在启动 Core 前设置 `OBSB_NATIVE_INSTRUCTIONS=0` 强制每轮索引。已提交的用户请求不会自动重放。
+
+执行 `node core/tests/live-skills.mjs --packaged codex codebuddy antigravity` 用本机登录和临时构建的独立 Core 做真实模型验证。去掉 `--packaged` 可直接测试源码。临时目录中第一轮读取合成公共规则的随机编号，续接后读取个人规则的另一个编号。Codex 还会在两轮间主动压缩临时线程并检查完成事件。执行 `node core/tests/live-skills.mjs --controller codebuddy` 在本机验证真实 CodeBuddy 与 NAS 控制协议，模拟执行器只返回合成文件内容，不执行模型生成的命令。
+
+## 原生指令实验（2026-12-16，Windows）
+
+以下为独立探针的实测结果。每次用本机 CLI 登录和临时目录，按三个不同样张分别查询随机编号。只在原生配置中写入答案，用户消息不带编号或 Skill 索引。第二问前关闭 CLI，再启动新进程加载同一会话。第三问前请求压缩。命中说明模型能够拿到对应信息，不能据此断定厂商内部始终保留原始指令或免收输入费用。
+
+| CLI | 入口 | 观察 |
+| --- | --- | --- |
+| Codex 0.177.4 | App Server 的 `developerInstructions` | 仅在建线程时传入，续接不传也能命中。收到原生压缩完成事件后第三问命中。续接时改值曾取到旧编号，压缩后才取到新版。 |
+| CodeBuddy 2.191.1 | `--agent obsb --agents` 自定义主 Agent | 重启续接命中。用 ACP 的 `_meta["codebuddy.ai"].isCompactSession` 请求压缩并收到结构化摘要，第三问命中。改值续接曾取到旧版。单独使用 `--append-system-prompt` 或通用 `_meta.systemPrompt.append` 的 ACP 测试未命中。 |
+| Antigravity 1.5.31 | ACP 的 `_meta.antigravity.systemPrompt.append` | 初始化能力声明支持 append。只在新建时传入，跨进程续接及 `/compact` 后均命中。另测续接时改值也命中新版。只看到用量更新，未收到独立压缩完成事件。临时项目的 `AGENTS.md` 同样可用。 |
+
+复测会消耗对应 CLI 订阅额度，并可能留下原生测试会话。以下命令仅在显式运行时调用模型。
+
+```powershell
+node core/tests/live-instructions.mjs --meta --omit-on-load codex antigravity
+node core/tests/live-instructions.mjs codebuddy
+node core/tests/live-instructions.mjs --meta --revise antigravity
+```
+
+对照组可用 `--revise codex codebuddy` 检查规则更新，或单独用 `--append codebuddy` 测试追加参数。探针遇到旧值或未命中会返回非零。研发时应保留规则变化重建会话，避免把个人描述、用户问题或笔记提升为开发者指令。项目文件仅在隔离目录测试，不向用户库写入规则文件。NAS 控制进程与执行器分离，需要单独验证。
 
 ## 本机验证
 
@@ -30,7 +62,7 @@ node core/build.mjs
 }
 ```
 
-`probe` 只检测版本并展示宿主配置的模型。未列出的工具也可使用其默认模型。切换外部登录或 CLI 默认模型后请新建对话。
+没有手动配置时，桌面 `probe` 从 `codex debug models` 读取可见条目，从 CodeBuddy 的 `--help` 读取当前支持的模型 ID，从 `agy models` 读取首列。NAS 通过共享登录环境检测 CodeBuddy。查询失败时保留 CLI 默认模型。显式配置按工具覆盖自动列表，空数组表示仅使用默认模型。显示的模型不保证当前订阅有可用额度。切换外部登录或 CLI 默认模型后请新建对话。
 
 ## 终端与文件权限
 

@@ -21,6 +21,24 @@ export type SyncGrant = { owner: string; database: string; device: string; passw
 
 function unavailable(): never { throw new Error('同步库来源不一致或已有配置。请使用独立空库，原配置已保留。'); }
 
+// LiveSync 1.0.30 treats a pre-written data.json as an upgrade. Mirror its
+// new-vault marker only for an unused, freshly allocated database namespace.
+function freshMarker(app: App, suffix: string, local: Storage) {
+  const name = app.vault.getName();
+  const db = name + '-' + suffix;
+  const marker = db + '-database-compatibility-version';
+  if (!name || local.getItem(marker) !== null ||
+      local.getItem('obsidian-live-sync-ver' + db) !== null ||
+      local.getItem('obsidian-live-sync-ver' + name) !== null) return;
+  return marker;
+}
+
+function syncStatus(settings: Record<string, unknown>) {
+  if (settings.versionUpFlash) return 'LiveSync 已暂停同步，请点击「Review why」查看兼容性原因，确认兼容后再恢复同步';
+  if (!settings.liveSync) return 'LiveSync 已配置，实时同步开关已关闭';
+  return 'LiveSync 已配置 · 已开启笔记加密';
+}
+
 // Empty directories do not replicate. Create them only after the first-source
 // guard and successful provisioning. Never repeat this on a user's later edits.
 export async function setupFolders(app: App, account: ServerAccount) {
@@ -162,17 +180,21 @@ export async function provisionSync(app: App, account: ServerAccount): Promise<s
         app.saveLocalStorage(pendingKey, null);
       }
       await setupFolders(app, account);
-      return settings.versionUpFlash || !settings.liveSync ? 'LiveSync 已配置，请检查同步开关或兼容性提示'
-        : 'LiveSync 已配置 · 已开启笔记加密';
+      return syncStatus(settings);
     }
   }
   const connection = { couchDB_URI: uri, couchDB_DBNAME: database, couchDB_USER: device, couchDB_PASSWORD: grant.password };
   const encryptedURI = await encryptWithEphemeralSalt(profile(uri, database, device, grant.password), key + salt);
-  const data = JSON.stringify({ ...settings, remoteType: '', isConfigured: true, settingVersion: 10,
+  const marker = !old && !seed && !exists ? freshMarker(app, suffix, local) : undefined;
+  // Doctor 1.0.0 recommends per-file customization sync and 6 MB chunks.
+  // Keep both aligned with the NAS profile. Manual scans and new rules still run.
+  const data = JSON.stringify({ ...settings, ...(marker ? {
+    doctorProcessedVersion: '1.0.0', customChunkSize: 0, handleFilenameCaseSensitive: false
+  } : {}), remoteType: '', isConfigured: true, settingVersion: 10,
     activeConfigurationId: 'legacy-couchdb', remoteConfigurations: {
       'legacy-couchdb': { id: 'legacy-couchdb', name: 'OBSB', isEncrypted: true, uri: encryptedURI }
     },
-    additionalSuffixOfDatabaseName: suffix, liveSync: true, syncOnStart: false, syncOnSave: false,
+    additionalSuffixOfDatabaseName: suffix, liveSync: settings.liveSync !== false, syncOnStart: false, syncOnSave: false,
     periodicReplication: false, syncInternalFiles: false, usePluginSync: false, usePluginSyncV2: false,
     useRequestAPI: true, useIndexedDBAdapter: false, encrypt: true, E2EEAlgorithm: 'v2',
     usePathObfuscation: false, notifyThresholdOfRemoteStorageSize: 0, configPassphraseStore: 'LOCALSTORAGE',
@@ -188,6 +210,7 @@ export async function provisionSync(app: App, account: ServerAccount): Promise<s
   if (!account.loggedIn || account.binding !== binding) unavailable();
   const source: Source = { owner, url, database, device, suffix };
   app.saveLocalStorage(pendingKey, source);
+  if (marker) local.setItem(marker, '12'); // LiveSync 1.0.30 database VER, not the settings schema.
   await adapter.write(path, data);
   app.saveLocalStorage(bindingKey, source);
   app.saveLocalStorage(pendingKey, null);
@@ -195,5 +218,5 @@ export async function provisionSync(app: App, account: ServerAccount): Promise<s
   if (!host.plugins[id]) await host.enablePluginAndSave(id);
   if (!host.plugins[id]) throw new Error('LiveSync 未启动，请检查插件状态');
   await setupFolders(app, account);
-  return 'LiveSync 已配置 · 已开启笔记加密';
+  return syncStatus(JSON.parse(await adapter.read(path)));
 }

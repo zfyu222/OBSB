@@ -116,7 +116,7 @@ test('无权限和手机不启动 Git，缺少 Git、只读仓库和网络异常
 test('新克隆的开发版可以离线读取标签和校验 YAML，重新初始化不覆盖开发依赖', async t => {
   const { dev, run, repo, base } = fixture(t);
   const work = path.join(base, 'starting');
-  for (const p of ['core/cli.mjs', 'core/index.mjs', 'core/adapters/cli.mjs',
+  for (const p of ['core/cli.mjs', 'core/index.mjs', 'core/adapters/cli.mjs', 'core/adapters/acp.mjs', 'server/skills.mjs',
     'plugins/obsb-chat/package.json', 'plugins/obsb-chat/package-lock.json', 'plugins/obsb-chat/scripts/metadata.mjs']) {
     const file = path.join(work, p);
     fs.mkdirSync(path.dirname(file), { recursive: true });

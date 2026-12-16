@@ -189,13 +189,14 @@ test('个人 Skills 真实接口双端合并、同名冲突、过期选择、删
   };
   const a = await create(), b = await create();
   const name = '我的规则';
-  const first = a.files.write(name, null, '初稿');
+  const original = '---\ndescription: 用于样张校对\n---\n初稿';
+  const first = a.files.write(name, null, original);
   await a.sync.sync();
   assert.equal(remote.read(name).hash, first);
   await b.sync.sync();
-  assert.equal(b.files.read(name).content, '初稿');
+  assert.equal(b.files.read(name).content, original);
   const ctx = b.sync.beginLocal();
-  assert.deepEqual(ctx.personal.entries, [{ name, hash: first }]);
+  assert.deepEqual(ctx.personal.entries, [{ name, hash: first, description: '用于样张校对' }]);
   assert.equal(ctx.owner, alice.id);
   const local = b.files.write(name, first, '本地');
   const online = remote.write(name, first, '在线');
@@ -351,6 +352,100 @@ test('桌面和手机连接同一服务端，令牌独立，模型切换、上�
   assert.equal(a.view.log.textContent, '');
 });
 
+test('管家在 HTTP 最终响应前增量显示，完成后只保留权威回答，保留新草稿', async t => {
+  const { device, runner, requests } = await environment(t);
+  const d = await device(true); await d.login();
+  let finish, emit;
+  runner.turn = data => new Promise(resolve => {
+    emit = data.onDelta;
+    data.activity('reuse');
+    data.activity('reuseCli');
+    data.activity('search');
+    data.activity('private tool result');
+    finish = resolve;
+  });
+  const pending = d.send('开始');
+  const preview = () => d.view.log.querySelector('.obsb-stream')?.textContent;
+  await until(() => d.view.log.querySelector('.obsb-progress')?.textContent.includes('检索内容'));
+  const details = d.view.log.querySelector('.obsb-activity');
+  assert.equal(details.open,false);
+  details.open = true;
+  assert.equal(preview(), undefined);
+  emit('第一段');
+  await until(() => preview() === '第一段');
+  d.view.input.value = '别覆盖';
+  emit('🍀第二段');
+  await until(() => preview() === '第一段🍀第二段');
+  finish({text:'最终正文',cached:15,cursor:null,resumed:false});
+  await pending;
+  assert.equal(preview(), undefined);
+  assert.doesNotMatch(d.view.log.textContent, /第一段/);
+  assert.equal(details.open,true);
+  assert.match(details.textContent, /复用个人工作区/);
+  assert.match(details.textContent, /复用 CLI 进程/);
+  assert.match(details.querySelector('summary').textContent,/调用工具 1 次.*首字/);
+  assert.doesNotMatch(details.textContent,/private tool/);
+  assert.equal(details.querySelector('.obsb-steps').textContent.match(/检索内容/g).length,1);
+  assert.equal(d.view.log.querySelectorAll('.obsb-assistant').length, 1);
+  assert.equal(d.view.log.querySelector('.obsb-assistant .obsb-body').textContent, '最终正文');
+  assert.equal(d.view.input.value, '别覆盖');
+  assert.equal(requests.filter(r => r.body?.question === '开始').length, 1);
+});
+
+test('手机同时提问，后台流式回答和草稿保留在各自对话，只停止选中的请求', async t => {
+  const { device, runner } = await environment(t);
+  const d = await device(true); await d.login();
+  const jobs = new Map();
+  runner.turn = data => new Promise((resolve,reject)=>{
+    jobs.set(data.question,{ ...data, resolve });
+    data.signal.addEventListener('abort',()=>reject(Error('stopped')));
+  });
+  const { view } = d;
+  const p1 = d.send('第一轮');
+  await until(()=>jobs.has('第一轮'));
+  assert.equal(view.newButton.disabled,false);
+  view.input.value='甲草稿';
+  view.newButton.click();
+  await until(()=>!view.submitting);
+  const p2 = assert.rejects(d.send('第二轮'), /任务已停止/);
+  await until(()=>jobs.has('第二轮'));
+  view.input.value='乙草稿';
+  const a=jobs.get('第一轮'), b=jobs.get('第二轮');
+  a.onDelta('甲流式'); b.onDelta('乙流式');
+  await until(()=>view.log.textContent.includes('乙流式') && view.sessions[0].messages.textContent.includes('甲流式'));
+  assert.doesNotMatch(view.log.textContent,/甲流式/);
+  view.newChat(view.sessions[0]);
+  assert.equal(view.input.value,'甲草稿');
+  assert.equal(view.submitting,true);
+  view.newChat(view.sessions[0]);
+  a.resolve({text:'甲完成',cursor:null,cached:0,resumed:false});
+  await p1;
+  assert.equal(view.input.value,'乙草稿');
+  assert.equal(view.submitting,true);
+  assert.doesNotMatch(view.log.textContent,/甲完成/);
+  await view.stop(); await p2;
+  assert.equal(a.signal.aborted,false);
+  assert.equal(b.signal.aborted,true);
+  view.newChat(view.sessions[0]);
+  assert.match(view.log.textContent,/甲完成/);
+  assert.doesNotMatch(view.log.textContent,/第二轮|乙流式/);
+  assert.equal(view.chatId,a.chatKey);
+  assert.equal(view.input.value,'甲草稿');
+});
+
+test('手机区分笔记写入冲突和同步未开通，保留草稿且不自动重发', async t => {
+  const { device, runner, store, requests } = await environment(t);
+  const d = await device(true); await d.login();
+  runner.turn = async () => { throw Object.assign(Error('private'),{code:'write_conflict'}); };
+  await assert.rejects(d.send('保存修改'),/避免覆盖/);
+  assert.match(d.view.log.textContent,/修改未写入/);
+  assert.equal(d.view.input.value,'保存修改');
+  store.pendingSync = () => true;
+  await assert.rejects(d.send('检查同步'),/同步尚未开通/);
+  assert.doesNotMatch(d.view.log.textContent,/已有任务运行|private/);
+  assert.equal(requests.filter(r=>r.body?.question==='保存修改').length,1);
+});
+
 test('只允许自己的当前请求停止，取消保留输入，可重试与切换到本机', async t => {
   const { device, calls, requests } = await environment(t);
   const desktop = await device();
@@ -358,10 +453,15 @@ test('只允许自己的当前请求停止，取消保留输入，可重试与�
   await desktop.login(); await mobile.login();
   const pending = assert.rejects(desktop.send('等待'), /任务已停止/);
   await until(() => calls.length === 1);
+  calls[0].onDelta('尚未完成的内容');
+  await until(() => desktop.view.log.querySelector('.obsb-stream'));
   await assert.rejects(mobile.plugin.account.stop(desktop.view.runningId), /未找到/);
   await assert.rejects(desktop.plugin.account.stop(crypto.randomUUID()), /未找到/);
   assert.equal(calls[0].signal.aborted, false);
   await desktop.view.stop(); await pending;
+  assert.match(desktop.view.log.querySelector('.obsb-steps').textContent,/已停止/);
+  assert.match(desktop.view.log.querySelector('.obsb-incomplete').textContent, /尚未完成的内容.*回答未完成/);
+  assert.equal(desktop.view.log.querySelector('.obsb-stream'), null);
   assert.equal(calls[0].signal.aborted, true);
   assert.equal(desktop.view.input.value, '等待');
   await desktop.send('重试');
@@ -588,4 +688,22 @@ test('独立后台网页通过 HTTP 登录、建号、开通同步、查看公�
   el('logout').click();
   assert.ok(el('dashboard').hidden);
   assert.equal(el('accounts').childElementCount, 0);
+});
+
+test('手机在出错时补齐服务端阶段，区分指令格式、等待超时和未完整回答，不重复提问', async t=>{
+  const {device,runner,requests}=await environment(t);
+  const d=await device(true);await d.login();
+  for(const [code,expected] of [['agent_format',/格式修正/],['agent_timeout',/等待 Agent 超时/],
+    ['agent_incomplete',/没有返回完整内容/],['agent_steps',/操作次数/]]) {
+    runner.turn=async data=>{
+      data.activity('correctFormat');
+      throw Object.assign(Error('private error'),{code});
+    };
+    await assert.rejects(d.send(code),expected);
+    assert.match(d.view.log.textContent,/服务器用时/);
+    assert.match(d.view.log.textContent,/正在请模型修正/);
+    assert.doesNotMatch(d.view.log.textContent,/private error|请检查运行环境/);
+    assert.equal(requests.filter(r=>r.body?.question===code).length,1);
+    assert.equal(d.view.input.value,code);
+  }
 });

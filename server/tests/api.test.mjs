@@ -272,7 +272,9 @@ test('登录状态按账号查询，订阅失效后拒绝发送，不回传原�
 });
 
 test('登录、角色、设备独立会话、重启和撤权', async t => {
-  const { store, alice, bob, request, login, turn } = await setup(t);
+  const { store, alice, bob, request, login, turn, runner } = await setup(t);
+  const released = [];
+  runner.release = id => released.push(id);
   await assert.rejects(store.add('../vault'), /账号名/);
   await assert.rejects(store.add('alice'), /已存在/);
   assert.equal((await request('login', '', { name: 'alice', password: 'wrong', label: 'A' })).status, 401);
@@ -300,6 +302,7 @@ test('登录、角色、设备独立会话、重启和撤权', async t => {
   reopened.close();
   assert.equal((await request('devices/' + a.device, b.token, null, 'DELETE')).status, 404);
   assert.equal((await request('devices/' + a.device, desktop.token, null, 'DELETE')).status, 200);
+  assert.deepEqual(released, [alice.id]);
   assert.equal((await turn(a.token, 'A')).status, 401);
   assert.equal(store.chat(a.device, chatId), undefined);
   assert.equal((await turn(desktop.token, 'C')).status, 200);
@@ -324,18 +327,89 @@ test('仅接受已配置选项，拒绝路径、游标和身份注入，失败�
   assert.deepEqual(calls.at(-1).history.map(x => x.question), ['first']);
 });
 
-test('同一用户串行，断开连接取消任务并释放占用', async t => {
+test('流式终端只解析回答字符串，命令、分裂的转义和 Unicode 不泄漏', async () => {
+  const { answerString } = await import('../terminal.mjs');
+  for (const name of ['command', 'answer']) {
+    const value = '第一行\n"quoted" \\ end 🌙';
+    const frame = JSON.stringify({ [name]: value }).replace('🌙','\\ud83c\\udf19');
+    const chunks = [], append = answerString(text => chunks.push(text));
+    for (const ch of frame) append(ch);
+    assert.equal(chunks.join(''), name === 'answer' ? value : '');
+  }
+});
+
+test('增量只对原设备和原任务可见，等待期间撤权立即终止，轮询不会创建任务', async t => {
+  const { alice, login, request, turn, runner } = await setup(t);
+  const a = await login(alice), b = await login(alice);
+  const requestId = randomUUID();
+  let emit;
+  runner.turn = async data => {
+    emit = data.onDelta;
+    data.activity('read');
+    data.activity('private command');
+    await pause(10000, null, {signal:data.signal});
+  };
+  const pending = turn(a.token, 'stream', {requestId});
+  for (let i=0; !emit && i<100; i++) await pause(10);
+  const read = (token, offset=0) => request('turn', token, {watch:requestId, offset});
+  const initial = await Promise.race([read(a.token), pause(1500, null, {ref:false})]);
+  assert.equal(initial?.data.delta, '');
+  assert.deepEqual(initial.data.events.map(e=>e.kind), ['accepted','read']);
+  emit('片段');
+  assert.equal((await read(b.token)).status, 404);
+  assert.equal((await request('turn', a.token, {watch:randomUUID(), offset:0})).status, 404);
+  const progress = (await read(a.token)).data;
+  assert.equal(progress.delta, '片段');
+  assert.deepEqual(progress.events.map(e=>e.kind),['accepted','read','writing']);
+  assert.deepEqual(progress.events.map(e=>e.seq),[1,2,3]);
+  assert.equal((await read(a.token, 3)).status, 400);
+  const more = read(a.token, 2);
+  await pause(30); emit('🌙');
+  assert.equal((await more).data.delta, '🌙');
+  const revoked = read(a.token, 4);
+  await pause(30);
+  assert.equal((await request('devices/'+a.device,b.token,undefined,'DELETE')).status, 200);
+  assert.equal((await revoked).status, 401);
+  assert.equal((await pending).status, 401);
+  assert.equal((await read(b.token)).status, 404);
+});
+
+test('同一用户跨对话并行，同一对话串行，断开连接释放各自的占用', async t => {
   const { alice, login, turn, calls } = await setup(t);
   const { token } = await login(alice);
+  const chatId = (await turn(token, 'first')).data.chatId;
+  calls.length = 0;
   const ctrl = new AbortController();
-  const pending = turn(token, 'wait', {}, ctrl.signal);
+  const pending = turn(token, 'wait', {chatId}, ctrl.signal);
   for (let n = 0; n < 100 && !calls.length; n++) await pause(10);
-  assert.equal((await turn(token, 'repeat')).status, 409);
+  assert.equal((await turn(token, 'repeat', {chatId})).data.code, 'chat_busy');
+  assert.equal((await turn(token, '/history')).data.code, 'maintenance');
+  assert.equal((await turn(token, 'parallel')).status, 200);
+  assert.notEqual(calls[0].slot,calls[1].slot);
   ctrl.abort();
   await assert.rejects(pending, { name: 'AbortError' });
   for (let n = 0; n < 100 && !calls[0].signal.aborted; n++) await pause(10);
   assert.ok(calls[0].signal.aborted);
-  assert.equal((await turn(token, 'retry')).status, 200);
+  assert.equal((await turn(token, 'retry', {chatId})).status, 200);
+});
+
+test('同一账号按设备和请求分流，停止和撤权只影响目标任务', async t => {
+  const { alice, login, request, turn, calls } = await setup(t);
+  const a = await login(alice), b = await login(alice,'desktop');
+  const ids = Array.from({length:4},()=>randomUUID());
+  const jobs = ids.map((requestId,i)=>turn(i<2?a.token:b.token,'wait',{requestId}));
+  for (let i=0; i<100 && calls.length<4;i++) await pause(10);
+  assert.equal(new Set(calls.map(c=>c.slot)).size,4);
+  assert.equal((await turn(b.token,'overflow')).data.code,'capacity');
+  assert.equal((await request('stop',a.token,{requestId:ids[2]})).status,404);
+  await request('stop',a.token,{requestId:ids[0]});
+  assert.equal((await jobs[0]).data.code,'stopped');
+  assert.equal((await turn(b.token,'new slot')).status,200);
+  await request('devices/'+b.device,a.token,undefined,'DELETE');
+  assert.equal((await jobs[2]).status,401);
+  assert.equal((await jobs[3]).status,401);
+  await request('stop',a.token,{requestId:ids[1]});
+  assert.equal((await jobs[1]).data.code,'stopped');
 });
 
 test('停止先到时只取消本设备对应的请求，不运行 CLI', async t => {
@@ -704,4 +778,45 @@ test('管理员建号后后台开通同步，失败可重试，公共 CLI 只读
   assert.equal((await request('admin/agents', b.token)).status, 401);
   store.setAdmin('alice', false);
   assert.equal((await request('admin/agents', a.token)).status, 401);
+});
+
+test('命令中的正则反斜杠按原文执行，旧版非法转义只请求一次修正，用户只收到 Markdown',async()=>{
+  const {withTerminal}=await import('../terminal.mjs');
+  const command=String.raw`rg '\s+\w+\.md' Raw`;
+  const outputs=[
+    'OBSB_COMMAND\nrg -l 游戏开发 Raw\nOBSB_END',
+    '{"command":"rg \'\\s+\\w+\\.md\' Raw"}',
+    'OBSB_COMMAND\r\n'+command+'\r\nOBSB_END',
+    'OBSB_ANSWER\n两篇笔记\n[[Raw/测试]]'
+  ];
+  const calls=[],inputs=[],delta=[],events=[];
+  const cli=withTerminal({ask:async (agent,input,opts)=>{
+    inputs.push(input);
+    const text=outputs.shift();
+    for (const c of text) opts.onDelta(c);
+    return {text,session:'example',cached:null};
+  }},async cmd=>{ calls.push(cmd);return {status:0,stdout:'private result'}; });
+  const result=await cli.ask('codebuddy','test',{onDelta:t=>delta.push(t),activity:k=>events.push(k)});
+  assert.deepEqual(calls,['rg -l 游戏开发 Raw',command]);
+  assert.equal(delta.join(''),'两篇笔记\n[[Raw/测试]]');
+  assert.equal(result.text,delta.join(''));
+  assert.equal(events.filter(k=>k==='correctFormat').length,1);
+  assert.match(inputs[2],/未执行/);
+  assert.doesNotMatch(inputs[2],/private result/);
+});
+
+test('缺少结束行、多个命令帧和持续错误不执行，工具失败时不重试',async()=>{
+  const {withTerminal}=await import('../terminal.mjs');
+  for(const invalid of ['OBSB_COMMAND\nls','OBSB_COMMAND\nls\nOBSB_END\nOBSB_COMMAND\nls\nOBSB_END',
+    '{"command":"invalid\\."}', '{"answer":"test","command":"ls"}']) {
+    let calls=0;
+    const cli=withTerminal({ask:async()=>{calls++;return {session:'a',text:invalid};}},async()=>assert.fail());
+    await assert.rejects(cli.ask('codebuddy','test',{}),{code:'agent_format'});
+    assert.equal(calls,2);
+  }
+  let calls=0;
+  const once=withTerminal({ask:async()=>({session:'s',text:'OBSB_COMMAND\nls\nOBSB_END'})},
+    async()=>{calls++;throw Error('tool failed')});
+  await assert.rejects(once.ask('codebuddy','test',{}),/tool failed/);
+  assert.equal(calls,1);
 });
