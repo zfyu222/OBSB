@@ -612,6 +612,58 @@ test('对话独立保留输入、引用、聊天编号和渲染节点，切换�
     assert.equal(view.context, undefined);
   } finally { await view.onClose(); view.unload(); }
 });
+test('本地 Agent 历史仅写当前库的本机存储，切换模式后能离线续问', async () => {
+  const { view, plugin } = await setup();
+  const data = new Map(), turns = [];
+  plugin.app.loadLocalStorage = k => data.get(k);
+  plugin.app.saveLocalStorage = (k,v) => data.set(k,structuredClone(v));
+  let reads = 0;
+  plugin.account.chatTitles = async () => { reads++; return []; };
+  plugin.local.turn = async (_v,_a,q,_signal,state) => { turns.push(structuredClone(state.history)); return localReply('本机回答'); };
+  try {
+    await switchAgent(view,'codex');
+    view.input.value = '本地问题'; await view.send();
+    assert.equal(data.get('obsb-local-chats-v1')[0].history[0].answer, '本机回答');
+    await switchAgent(view,'server');
+    assert.equal(view.chatId, undefined);
+    assert.deepEqual(view.chat.history, []);
+    await switchAgent(view,'codex');
+    view.recent.click(); await tick();
+    view.contentEl.querySelector('.obsb-recent button[title="本地问题"]').click(); await tick();
+    assert.match(view.log.textContent,/本机回答/);
+    view.input.value = '继续'; await view.send();
+    assert.deepEqual(turns[1], [{ question:'本地问题', answer:'本机回答' }]);
+    assert.equal(reads,0);
+  } finally { await view.onClose(); view.unload(); }
+});
+test('手机从服务器恢复旧对话、保留草稿并沿用原编号追问', async () => {
+  Platform.isMobile = true;
+  const { view, plugin } = await setup();
+  try {
+    const id = crypto.randomUUID();
+    plugin.account.chatTitles = async () => [{ id, title: '旧话题' }];
+    plugin.account.chatHistory = async key => {
+      assert.equal(key, id);
+      return [{ question: '旧话题', answer: '旧答案' }, { question: '后来呢', answer: '后续回答' }];
+    };
+    view.input.value = '暂存草稿';
+    view.recent.click(); await tick();
+    view.contentEl.querySelector('.obsb-recent button[title="旧话题"]').click(); await tick();
+    assert.equal(view.chatId, id);
+    assert.match(view.log.textContent, /旧话题.*旧答案.*后来呢.*后续回答/s);
+    assert.equal(view.sessions[0].draft, '暂存草稿');
+    let sent;
+    plugin.account.turn = async data => { sent = data; return { chatId: id, text: '继续回答' }; };
+    view.input.value = '追问'; await view.send();
+    assert.equal(sent.chatId, id);
+    const latest = [...view.chat.history, {question:'电脑上的追问',answer:'跨端回答'}];
+    plugin.account.chatHistory = async () => latest;
+    view.recent.click(); await tick();
+    assert.match(view.log.textContent,/跨端回答/);
+    assert.equal(view.log.textContent.split('旧答案').length,2);
+    assert.equal(view.contentEl.querySelector('.obsb-recent button[title="旧话题"]'), null);
+  } finally { await view.onClose(); view.unload(); Platform.isMobile = false; }
+});
 test('最近对话最多保留 12 条，按标题筛选并回到原对话', async () => {
   const { view } = await setup();
   try {

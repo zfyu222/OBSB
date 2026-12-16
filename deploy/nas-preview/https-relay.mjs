@@ -13,7 +13,8 @@ const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, (r
   if (req.headers.host !== host) return reject(421);
   const sync = req.url.startsWith('/v1/couch/');
   const download = req.method === 'GET' && /^\/(admin(\/|\/app\.js|\/style\.css)?|install(\/(OBSB|obsb-chat|previous)\.zip)?|v1\/releases(\/[a-f0-9]{64})?)$/.test(req.url);
-  if (!sync && !download && !routes.test(req.method + ' ' + req.url)) return reject(404);
+  const chats = req.method === 'GET' && /^\/v1\/chats(\/[0-9a-f-]{36})?$/.test(req.url);
+  if (!sync && !download && !chats && !routes.test(req.method + ' ' + req.url)) return reject(404);
   const headers = {};
   // Never forward a client-supplied origin. The TLS host is pinned above.
   if (download && req.url === '/install/OBSB.zip') headers['x-obsb-install-origin'] = 'https://' + host;

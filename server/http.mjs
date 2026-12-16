@@ -359,6 +359,13 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
       check(empty && !active.has(id) && store.claimOrigin(id, source), 409, '不能自动合并此库');
       return send(res, 200, sync.settings(user));
     }
+    if (route === 'GET /v1/chats') return send(res, 200, store.chatTitles(id));
+    if (route.startsWith('GET /v1/chats/')) {
+      const key = req.url.slice('/v1/chats/'.length);
+      const chat = validId(key) && store.chat(id, key);
+      check(chat && chat.history.length, 404, '对话不存在');
+      return send(res, 200, chat.history.map(({ question, answer }) => ({ question, answer })));
+    }
     if (route === 'GET /v1/me') return send(res, 200, { ...user, developer: !!user.developer });
     if (route === 'GET /v1/agents') return send(res, 200, runner.agentsFor ? await runner.agentsFor(id) : runner.agents);
     if (route === 'GET /v1/devices') return send(res, 200, store.devices(id));
@@ -431,15 +438,15 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
     check(selected && (model === '' || selected.models.includes(model)), 400, 'Agent 或模型不可用');
     check(runner.agentsFor || selected.ready !== false, 503, '服务器 Agent 尚未配置');
     check(chatId === undefined || validId(chatId));
-    const chat = chatId ? store.chat(device, chatId) : { cursor: null, history: [] };
+    const chat = chatId ? store.chat(id, chatId) : { cursor: null, history: [] };
     check(chat, 404, '会话不存在');
     const conflict = code => send(res, 409, { code });
     if (onboarding.busy(id)) return conflict('sync_starting');
     if (store.pendingSync(id)) return conflict('sync_pending');
     const group = tasks(id);
     const exclusive = question.trimStart().startsWith('/');
-    if (group.some(t => t.device === device && ((chatId && t.key === chatId) ||
-        (requestId && t.requestId === requestId)))) return conflict('chat_busy');
+    if (group.some(t => (chatId && t.key === chatId) ||
+        (t.device === device && requestId && t.requestId === requestId))) return conflict('chat_busy');
     if (group.length && (exclusive || group.some(t => t.exclusive))) return conflict('maintenance');
     const slots = Array.from({length: runner.parallelism ?? 4}, (_, i) => i)
       .filter(i => !group.some(t => t.slot === i));
@@ -468,7 +475,7 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
               return conflicts;
             } });
           text = nightlyText(result);
-          if (store.auth(token) && !chatId) store.save(device, key, chat);
+          if (store.auth(token) && !chatId) store.save(id, key, chat);
         } catch { /* Never return process output or local paths. */ }
         finally {
           job.until = Date.now() + 3600000;
@@ -516,11 +523,11 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
           previews.set(device, { code, key, command: input, fingerprint: result.fingerprint, until: Date.now() + 600000 });
           text += '\n\n确认后在本对话中发送 `/apply ' + code + '`，10 分钟内有效。';
         }
-        if (!chatId) store.save(device, key, chat);
+        if (!chatId) store.save(id, key, chat);
         return send(res, 200, { chatId: key, text, cached: null, resumed: false });
       }
       // A crash or cancellation may leave an uncommitted CLI turn on disk.
-      if (chatId) store.save(device, key, { cursor: null, history: chat.history });
+      if (chatId) store.save(id, key, { cursor: null, history: chat.history });
       const onDelta = requestId ? text => {
         if (signal.aborted || typeof text !== 'string' || !text || task.partial.length + text.length > 512000) return;
         if (!task.partial) activity('writing');
@@ -537,7 +544,7 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
       const { text, cached, resumed, cursor } = result;
       check(typeof text === 'string' && text.trim(), 502, 'Agent 未返回回答');
       const pair = { question: question.slice(0, 6000), answer: text.slice(0, 6000) };
-      store.save(device, key, { cursor: cursor ? { ...cursor, slot } : null, history: [...chat.history.slice(-5), pair] });
+      store.save(id, key, { cursor: cursor ? { ...cursor, slot } : null, history: [...chat.history.slice(-5), pair] });
       send(res, 200, { chatId: key, text, resumed, cached, events: onDelta ? task.events : undefined });
     } catch (error) {
       if (error instanceof HttpError) throw error;

@@ -45,7 +45,22 @@ export function openStore(directory) {
     'CREATE TABLE IF NOT EXISTS sync_origins(owner TEXT PRIMARY KEY REFERENCES users(id),source TEXT NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS usage_totals(owner TEXT REFERENCES users(id),agent TEXT,model TEXT,metric TEXT,total INTEGER NOT NULL,PRIMARY KEY(owner,agent,model,metric));' +
     'CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id),label TEXT NOT NULL,digest TEXT UNIQUE NOT NULL,expires INTEGER NOT NULL);' +
-    'CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,device TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,state TEXT NOT NULL);');
+    'CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,state TEXT NOT NULL,updated INTEGER NOT NULL);');
+  // Preserve legacy IDs and cursors before retiring device-scoped storage.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (db.prepare('PRAGMA table_info(chats)').all().some(c => c.name === 'device')) {
+      db.exec(`ALTER TABLE chats RENAME TO device_chats;
+        CREATE TABLE chats(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,state TEXT NOT NULL,updated INTEGER NOT NULL);
+        INSERT INTO chats SELECT c.id,(SELECT owner FROM devices WHERE id=c.device),c.state,c.rowid FROM device_chats c;
+        DROP TABLE device_chats;`);
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS chats_by_owner ON chats(owner,updated DESC); COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    db.close();
+    throw error;
+  }
   // Keep existing account data. Admin membership takes precedence over the legacy developer flag.
   const lookup = db.prepare('SELECT u.id,u.name,(u.developer OR a.owner IS NOT NULL) AS developer,d.id AS device ' +
     'FROM devices d JOIN users u ON u.id=d.owner LEFT JOIN administrators a ON a.owner=u.id WHERE d.digest=? AND d.expires>? AND NOT EXISTS(SELECT 1 FROM account_holds WHERE owner=u.id)');
@@ -84,7 +99,7 @@ export function openStore(directory) {
         if (!Object.hasOwn(next, action) || this.owner(name) !== id) throw Error('账号状态已变化');
         authorize(id);
         const state = next[action];
-        // Revocation also drops the device-bound chats. Recovery never reactivates old tokens.
+        // Account chats survive device revocation. Recovery never reactivates old tokens.
         db.prepare('DELETE FROM devices WHERE owner=?').run(id);
         if (state === 'purged') {
           // Only the OBSB identity and application state. Vaults and backups are keyed by
@@ -240,13 +255,18 @@ export function openStore(directory) {
     deviceOwner: device => db.prepare('SELECT owner FROM devices WHERE id=? AND expires>?').get(device, Date.now())?.owner,
     devices: id => db.prepare('SELECT id,label,expires FROM devices WHERE owner=? AND expires>?').all(id, Date.now()),
     revoke: (id, device) => db.prepare('DELETE FROM devices WHERE owner=? AND id=?').run(id, device).changes === 1,
-    chat(device, id) {
-      const row = db.prepare('SELECT state FROM chats WHERE device=? AND id=?').get(device, id);
+    chatTitles(owner) {
+      return db.prepare(`SELECT id, substr(json_extract(state,'$.history[0].question'),1,100) AS title
+        FROM chats WHERE owner=? AND json_array_length(state,'$.history')>0
+        ORDER BY updated DESC,rowid DESC`).all(owner);
+    },
+    chat(owner, id) {
+      const row = db.prepare('SELECT state FROM chats WHERE owner=? AND id=?').get(owner, id);
       return row && JSON.parse(row.state);
     },
-    save(device, id, state) {
-      db.prepare('INSERT INTO chats VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state WHERE device=excluded.device')
-        .run(id, device, JSON.stringify(state));
+    save(owner, id, state) {
+      db.prepare('INSERT INTO chats VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,updated=excluded.updated WHERE owner=excluded.owner')
+        .run(id, owner, JSON.stringify(state), Date.now());
     }
   };
 }

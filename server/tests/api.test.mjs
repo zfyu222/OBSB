@@ -94,7 +94,7 @@ test('真实 Codex CLI 与离线模型端点：双用户、隔离执行、原生
   assert.equal(await readFile(marker, 'utf8'), '');
   assert.equal((await request('stop', a.token, { requestId })).status, 202);
   assert.equal((await pending).data.code, 'stopped');
-  assert.equal(store.chat(a.device, chatId).cursor, null);
+  assert.equal(store.chat(alice.id, chatId).cursor, null);
   assert.equal((await turn(b.token, 'read', { model, chatId: second.data.chatId })).data.text, 'BETA');
 });
 
@@ -271,7 +271,7 @@ test('登录状态按账号查询，订阅失效后拒绝发送，不回传原�
   assert.equal((await request('login-cli', a.token, { agent: 'codex' })).status, 404);
 });
 
-test('登录、角色、设备独立会话、重启和撤权', async t => {
+test('登录、角色、同账号跨设备会话、重启和撤权', async t => {
   const { store, alice, bob, request, login, turn, runner } = await setup(t);
   const released = [];
   runner.release = id => released.push(id);
@@ -295,16 +295,22 @@ test('登录、角色、设备独立会话、重启和撤权', async t => {
   assert.equal(data.cursor, undefined);
   const { chatId } = data;
   assert.equal((await turn(b.token, 'B', { chatId })).status, 404);
-  assert.equal((await turn(desktop.token, 'C', { chatId })).status, 404);
+  assert.deepEqual((await request('chats/' + chatId, desktop.token)).data, [{ question: 'A', answer: alice.id }]);
   const reopened = openStore(store.root);
   assert.equal(reopened.auth(a.token).id, alice.id);
-  assert.equal(reopened.chat(a.device, chatId).history[0].question, 'A');
+  assert.equal(reopened.chat(alice.id, chatId).history[0].question, 'A');
+  assert.deepEqual((await request('chats', a.token)).data, [{ id: chatId, title: 'A' }]);
+  assert.deepEqual((await request('chats/' + chatId, a.token)).data, [{ question: 'A', answer: alice.id }]);
+  assert.deepEqual((await request('chats', b.token)).data, []);
+  assert.equal((await request('chats/' + chatId, b.token)).status, 404);
   reopened.close();
   assert.equal((await request('devices/' + a.device, b.token, null, 'DELETE')).status, 404);
   assert.equal((await request('devices/' + a.device, desktop.token, null, 'DELETE')).status, 200);
   assert.deepEqual(released, [alice.id]);
   assert.equal((await turn(a.token, 'A')).status, 401);
-  assert.equal(store.chat(a.device, chatId), undefined);
+  assert.equal((await request('chats', a.token)).status, 401);
+  assert.equal((await turn(desktop.token, 'C', { chatId })).status, 200);
+  assert.deepEqual((await request('chats/' + chatId, desktop.token)).data.map(p => p.question), ['A','C']);
   assert.equal((await turn(desktop.token, 'C')).status, 200);
 });
 
@@ -382,6 +388,8 @@ test('同一用户跨对话并行，同一对话串行，断开连接释放各�
   const ctrl = new AbortController();
   const pending = turn(token, 'wait', {chatId}, ctrl.signal);
   for (let n = 0; n < 100 && !calls.length; n++) await pause(10);
+  const desktop = await login(alice, 'desktop');
+  assert.equal((await turn(desktop.token, 'concurrent', {chatId})).data.code, 'chat_busy');
   assert.equal((await turn(token, 'repeat', {chatId})).data.code, 'chat_busy');
   assert.equal((await turn(token, '/history')).data.code, 'maintenance');
   assert.equal((await turn(token, 'parallel')).status, 200);
@@ -819,4 +827,25 @@ test('缺少结束行、多个命令帧和持续错误不执行，工具失败�
     async()=>{calls++;throw Error('tool failed')});
   await assert.rejects(once.ask('codebuddy','test',{}),/tool failed/);
   assert.equal(calls,1);
+});
+
+test('旧设备会话迁移到所属账号，保留原编号与上下文，重复启动不重复迁移', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { store, login, alice, bob } = await setup(t);
+  const phone = await login(alice);
+  const db = new DatabaseSync(join(store.root, 'server', 'accounts.sqlite'));
+  const id = randomUUID();
+  const state = { history: [{question:'Q',answer:'A'}], cursor: { session: 'legacy' } };
+  db.exec('DROP TABLE chats; CREATE TABLE chats(id TEXT PRIMARY KEY,device TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,state TEXT NOT NULL)');
+  db.prepare('INSERT INTO chats VALUES(?,?,?)').run(id, phone.device, JSON.stringify(state));
+  db.close();
+  for (let i = 0; i < 2; i++) {
+    const next = openStore(store.root);
+    try {
+      assert.deepEqual(next.chat(alice.id,id), state);
+      assert.equal(next.chat(bob.id,id), undefined);
+      assert.equal(next.chatTitles(alice.id).length, 1);
+      if (!i) next.revoke(alice.id,phone.device);
+    } finally { next.close(); }
+  }
 });

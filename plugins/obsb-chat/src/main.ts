@@ -609,15 +609,63 @@ class ChatView extends ItemView {
     this.controls();
     if (target) { this.log.scrollTop = target.scroll; this.updateJump(); }
   }
+  // App local storage is scoped to the vault on this device and excluded from sync.
+  private localRecords(): { id: string; title: string; history: ChatState['history'] }[] {
+    const data = this.app.loadLocalStorage?.('obsb-local-chats-v1');
+    return Array.isArray(data) ? data.filter(r => typeof r?.id === 'string' && typeof r.title === 'string' &&
+      Array.isArray(r.history) && r.history.length && r.history.every((p: ChatState['history'][number]) =>
+        typeof p?.question === 'string' && typeof p.answer === 'string')) : [];
+  }
+  private saveLocalRecord(): void {
+    const id = this.chatId ??= crypto.randomUUID();
+    try {
+      const history = this.chat.history.map(p => ({ question: p.question.slice(0,6000), answer: p.answer.slice(0,6000) }));
+      const records = [{ id, title: this.title.textContent ?? '', history }, ...this.localRecords().filter(r => r.id !== id)];
+      this.app.saveLocalStorage?.('obsb-local-chats-v1', records.slice(0, 24));
+    } catch { new Notice('本机历史保存失败，请检查设备存储空间'); }
+  }
+  private async displayHistory(pairs: ChatState['history']): Promise<void> {
+    const log = this.log, epoch = this.epoch;
+    const renders = pairs.map(({ question, answer }) => {
+      this.showQuestion(question, question);
+      const body = this.messageBody('assistant', answer);
+      return this.renderMessage('assistant', answer, '', undefined, undefined, log, this.rows, body);
+    });
+    await Promise.all(renders);
+    if (this.closed || epoch !== this.epoch || log !== this.log) return;
+    log.scrollTop = log.scrollHeight;
+    this.updateJump();
+  }
+  private async syncOpenChat(): Promise<void> {
+    const id = this.chatId, epoch = this.epoch, chat = this.chat;
+    if (!this.nas || !id || this.submitting || !chat.history.length) return;
+    const previous = chat.history;
+    const pairs = await this.plugin.account.chatHistory(id);
+    if (this.closed || epoch !== this.epoch || chat !== this.chat || previous !== chat.history || this.submitting) return;
+    // Retain complete messages already rendered here when the server window slides.
+    let overlap = Math.min(previous.length, pairs.length);
+    while (overlap && !previous.slice(-overlap).every((p,i) =>
+      p.question === pairs[i].question && p.answer === pairs[i].answer)) overlap--;
+    if (overlap === pairs.length) return;
+    if (!overlap) this.log.createDiv({ cls: 'obsb-menu-note', text: '以下为服务器最近的问答，较早消息可能缺失' });
+    chat.history = pairs;
+    await this.displayHistory(pairs.slice(overlap));
+  }
+  private recentGeneration = 0;
   private showRecent(panel: HTMLElement): void {
+    const generation = ++this.recentGeneration;
     panel.empty();
     panel.createDiv({ cls: 'obsb-menu-note', text: this.sessions.length ? '本次打开的其他对话' : '暂无其他对话' });
-    const search = this.sessions.length > 3 ? panel.createEl('input', {
+    const remote = this.nas && this.plugin.account.loggedIn;
+    const search = this.sessions.length > 3 || remote || !this.nas ? panel.createEl('input', {
       type: 'search', attr: { placeholder: '搜索对话标题', 'aria-label': '搜索对话标题' }
     }) : undefined;
     for (const session of this.sessions) {
       const label = (session.request ? '回答中 · ' : session.unread ? '有新消息 · ' : '') + session.title;
-      const entry = icon(this.button(panel, label, () => this.newChat(session)), 'message-square', false);
+      const entry = icon(this.button(panel, label, async () => {
+        this.newChat(session);
+        if (remote) await this.syncOpenChat();
+      }), 'message-square', false);
       entry.title = session.title;
     }
     if (search) {
@@ -632,7 +680,40 @@ class ChatView extends ItemView {
         if (!e.isComposing && e.key === 'Enter') panel.querySelector<HTMLButtonElement>('button:not([hidden])')?.click();
       });
     }
-    panel.createDiv({ cls: 'obsb-menu-note', text: '最多保留 12 条，关闭面板或切换本地与服务器后清空。' });
+    if (!remote && this.nas) return;
+    const local = remote ? [] : this.localRecords();
+    const scope = remote ? '账号服务器' : '本机';
+    const note = panel.createDiv({ cls: 'obsb-menu-note', text: '正在读取' + scope + '历史…' });
+    const epoch = this.epoch;
+    const active = () => !this.closed && this.nas === remote && epoch === this.epoch && generation === this.recentGeneration;
+    if (remote) void this.syncOpenChat().catch(() => {
+      if (active()) this.status.setText('当前对话同步失败，请重新打开最近对话重试');
+    });
+    const titles = remote ? this.plugin.account.chatTitles() : Promise.resolve(local);
+    void titles.then(list => {
+      if (!active() || panel.hidden) return;
+      const open = new Set([this.chatId, ...this.sessions.map(s => s.chatId)]);
+      const saved = list.filter(c => !open.has(c.id));
+      note.setText(saved.length ? scope + '历史 · 每条最多显示最近 6 轮，长消息可能截断' : scope + '暂无更多对话');
+      for (const { id, title } of saved) {
+        const label = title.replace(/\s+/g, ' ').trim() || '未命名对话';
+        const entry = icon(this.button(panel, label, async () => {
+          if (!active()) return;
+          const previous = this.log;
+          const pairs = remote ? await this.plugin.account.chatHistory(id) : local.find(r => r.id === id)?.history;
+          if (!pairs?.length) return;
+          if (!active() || previous !== this.log || this.chatId === id) return;
+          this.newChat();
+          this.chatId = id;
+          this.chat = { cursor: null, history: pairs };
+          await this.displayHistory(pairs);
+        }), 'message-square', false);
+        entry.title = label;
+      }
+      if (search?.value) search.dispatchEvent(new window.Event('input'));
+    }).catch(() => {
+      if (active()) note.setText('未能读取历史对话，请检查网络及服务端版本后重试。');
+    });
   }
   attach(context: Context): void {
     this.context = context; this.contextEl.empty();
@@ -872,7 +953,7 @@ class ChatView extends ItemView {
     this.progress = undefined;
   }
   private async renderMessage(role: 'assistant', text: string, source = '', byline?: string, preview?: HTMLElement,
-      log = this.log, rows = this.rows): Promise<void> {
+      log = this.log, rows = this.rows, existingBody?: HTMLElement): Promise<void> {
     const epoch = this.epoch;
     const component = new Component(); this.addChild(component);
     rows.push(component);
@@ -882,10 +963,10 @@ class ChatView extends ItemView {
     if (epoch !== this.epoch || this.closed) return;
     const follow = this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 80;
     preview?.remove();
-    const body = this.messageBody(role, text, byline, log);
+    const body = existingBody ?? this.messageBody(role, text, byline, log);
     body.append(rendered);
     this.wireLinks(body, source, component);
-    if (log !== this.log) return;
+    if (log !== this.log || existingBody) return;
     if (follow && preview) this.log.scrollTop = this.log.scrollHeight;
     else if (follow) {
       // Keep the beginning of long replies on screen.
@@ -1029,10 +1110,15 @@ class ChatView extends ItemView {
       if ('chatId' in reply) {
         if (other) other.chatId = reply.chatId;
         else this.chatId = reply.chatId;
+        if (!text.startsWith('/')) {
+          const target = other?.chat ?? this.chat;
+          target.history = [...target.history.slice(-5), { question: question.slice(0,6000), answer: result.slice(0,6000) }];
+        }
       }
       else {
         this.chat.cursor = reply.cursor;
         this.chat.history = [...this.chat.history.slice(-5), { question, answer: result }];
+        this.saveLocalRecord();
       }
       const elapsed = Math.floor((Date.now() - started) / 1000);
       await this.renderMessage('assistant', result, context?.path, byline + (elapsed > 0 ? ' · ' + elapsed + ' 秒' : ''), preview, log, rows);

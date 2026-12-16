@@ -184,6 +184,19 @@ export class ServerAccount {
     }
     return me;
   }
+  async chatTitles() {
+    const list = await this.call<{ id: string; title: string }[]>('chats');
+    if (!Array.isArray(list) || !list.every(c => validId(c?.id) && typeof c.title === 'string'))
+      throw new Error('服务器对话列表格式异常');
+    return list;
+  }
+  async chatHistory(id: string) {
+    if (!validId(id)) throw new Error('对话编号无效');
+    const pairs = await this.call<{ question: string; answer: string }[]>('chats/' + id);
+    if (!Array.isArray(pairs) || !pairs.length || !pairs.every(p => typeof p?.question === 'string' && typeof p.answer === 'string'))
+      throw new Error('服务器对话内容不可用');
+    return pairs;
+  }
   async agents() {
     const list = await this.call<Agent[]>('agents');
     if (!Array.isArray(list) || !list.length || !list.every(item => typeof item?.agent === 'string' &&
