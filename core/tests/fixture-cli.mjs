@@ -23,7 +23,11 @@ if (['acp','--acp'].includes(args[0])) {
   let instructions=custom?.prompt;
   if (custom && server) assert.deepEqual(custom.tools,[]);
   if (custom && !server) assert.equal(custom.tools,undefined);
-  assert.ok(!args.join(' ').includes('private-marker'));
+  if (custom && custom.prompt.includes('private-marker')) {
+    assert(!process.connected);
+    assert(!process.execArgv.join(' ').includes('private-marker'));
+    if (process.platform === 'linux') assert(!(await readFile('/proc/self/cmdline','utf8')).includes('private-marker'));
+  }
   if (server) {
     assert.equal(args[args.indexOf('--tools')+1],'');
     assert.ok(!args.includes('--dangerously-skip-permissions'));
@@ -60,7 +64,7 @@ if (['acp','--acp'].includes(args[0])) {
       chunk(JSON.stringify(n++===0?{command:'cat Raw/private.md'}:{answer:n===2?'完整正文':'续接正文'}));
     } else {
       if (question==='inspect') {
-        chunk(JSON.stringify({instructions,input,directory:process.env.OBSB_PERSONAL_SKILLS}));
+        chunk(JSON.stringify({instructions,input}));
         emit({id,result:{stopReason:'end_turn'}});
         continue;
       }

@@ -2,14 +2,30 @@
 // A switch uses session/load, whose replay must never enter the next reply.
 import { spawn } from 'node:child_process';
 
+// CodeBuddy parses --agents from process.argv. Supply its JSON over a one-shot
+// Node IPC channel before the npm entry runs. The preload contains no user data.
+const buddyPreload = 'data:text/javascript,' + encodeURIComponent(`
+  const slot = process.argv.indexOf('--agents') + 1;
+  if (!slot || process.argv[slot] !== 'obsb-ipc' || !process.connected) throw Error('Missing OBSB channel');
+  process.argv[slot] = await new Promise((resolve, reject) => {
+    process.once('message', resolve);
+    process.once('disconnect', () => reject(Error('OBSB channel closed')));
+  });
+  process.disconnect();
+  process.execArgv.splice(0, 2);
+`);
+
 export function openAcp(command, agent, options, { controller, env, stop, activityKind }) {
   const codex = agent === 'codex';
   const buddy = agent === 'codebuddy';
   const {instructionKey, instructions} = options;
-  if (buddy && !controller && options.personalDirectory)
-    env.OBSB_PERSONAL_SKILLS = options.personalDirectory;
+  const privateChannel = !!(buddy && instructions && command.file === process.execPath && command.prefix.length);
   const buddyPrompt = [controller && 'Follow the supplied OBSB text protocol exactly. No built-in tools.',
-    buddy && options.instructions].filter(Boolean).join('\n\n');
+    privateChannel && instructions].filter(Boolean).join('\n\n');
+  const agents = buddy && buddyPrompt && JSON.stringify({
+    obsb: { description: 'OBSB knowledge base assistant', prompt: buddyPrompt,
+      ...(controller ? { tools: [] } : {}) }
+  });
   const args = codex
     ? [
         'app-server',
@@ -33,22 +49,20 @@ export function openAcp(command, agent, options, { controller, env, stop, activi
           '--strict-mcp-config',
           '--setting-sources',
           'user',
-          ...(buddyPrompt ? ['--agent', 'obsb', '--agents', JSON.stringify({
-            obsb: { description: 'OBSB knowledge base assistant', prompt: buddyPrompt,
-              ...(controller ? { tools: [] } : {}) }
-          })] : []),
+          ...(agents ? ['--agent', 'obsb', '--agents', privateChannel ? 'obsb-ipc' : agents] : []),
           ...(controller
             ? ['--tools', '', '--permission-mode', 'dontAsk']
             : ['--dangerously-skip-permissions']),
           ...(options.model ? ['--model', options.model] : [])
         ];
   options.signal?.throwIfAborted();
-  const child = spawn(command.file, [...command.prefix, ...args], {
+  const preload = privateChannel ? ['--import', buddyPreload] : [];
+  const child = spawn(command.file, [...preload, ...command.prefix, ...args], {
     cwd: options.cwd,
     env,
     windowsHide: true,
     detached: process.platform !== 'win32',
-    stdio: ['pipe', 'pipe', 'ignore']
+    stdio: ['pipe', 'pipe', 'ignore', ...(privateChannel ? ['ipc'] : [])]
   });
   const closed = new Promise((resolve) => child.once('close', resolve));
   let current,
@@ -59,7 +73,7 @@ export function openAcp(command, agent, options, { controller, env, stop, activi
     seq = 0,
     waiting,
     running;
-  let supportsInstructions = codex || buddy, rejectedInstructions = false;
+  let supportsInstructions = codex || privateChannel, rejectedInstructions = false;
   let initialized = false,
     session,
     loaded = false,
@@ -212,6 +226,9 @@ export function openAcp(command, agent, options, { controller, env, stop, activi
     }
   }
   child.once('error', () => fail('无法启动 ACP'));
+  if (privateChannel) child.send(agents, error => {
+    if (error) fail('CodeBuddy 原生指令传输失败');
+  });
   child.once('close', () => {
     fail('ACP 进程已退出');
     if (buddy && !controller && instructions && !initialized && failure.message === 'ACP 进程已退出')
@@ -284,7 +301,7 @@ export function openAcp(command, agent, options, { controller, env, stop, activi
       if (!loaded) {
         await select();
         if (current.instructions && (!supportsInstructions || rejectedInstructions))
-          text = [current.instructions, current.resumeCatalog, text].filter(Boolean).join('\n\n');
+          text = current.instructions + '\n\n' + text;
       }
       running = { delta, text: '', usage: new Map() };
       try {

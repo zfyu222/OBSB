@@ -8,13 +8,15 @@
 
 公共规则涵盖检索、导图阅读、笔记编辑、Obsidian Markdown、读书笔记、标签和递归摘要。将终端工作目录设为测试库后，执行 `node <Core绝对路径>/cli.mjs tags` 查询 Raw 标签频次，执行 `node <Core绝对路径>/cli.mjs validate "Raw/示例.md"` 检查单篇笔记。两个命令均只读。完整整理、结构操作及历史恢复见[管家服务器命令](../plugins/obsb-chat/README.md#服务器命令)。
 
-普通对话通过原生指令提供基础规则和公共 Skill 索引。个人 Skill 的描述以普通数据在首轮提供，不提升为开发者指令。正常续聊只追加新问题。Agent 按需读取对应的 `<名称>/SKILL.md`。公共范围由 Core 的发行名单指定，个人范围由管家或服务器根据绑定身份和本轮快照生成。服务器不接受对话客户端指定的目录。两类规则的正文摘要值均参与会话键计算，规则变化时重建会话和 CLI 并交接近期对话。
+普通对话把基础规则、公共和个人 Skill 的目录、名称及描述一起放入原生指令。首轮、正常续聊和压缩后的消息都无需重复附带索引。Agent 按需读取对应的 `<名称>/SKILL.md`。公共范围由 Core 的发行名单指定，个人范围由管家或服务器根据绑定身份和本轮快照生成。服务器不接受对话客户端指定的目录。两类规则的正文摘要值均参与会话键计算，规则变化时重建会话和 CLI 并交接近期对话。
 
 目录名作为调用名。建议在 Markdown 顶部的 YAML 中写明 `name` 和单行 `description`，描述说明使用场景。索引也支持常见的折叠与多行块描述，合并空白后最多取 512 个 UTF-16 代码单元。旧文件缺少描述时保留名称。安装包的读书和导图示例仍附在对应正文中，个人同步仍只传 SKILL.md。
 
-Core 在当前请求中收到压缩完成事件后，会在下次用户提问时补发一次个人描述。没有事件或单轮任务中途丢失描述时，原生指令要求按清单重读 YAML 文件头。CodeBuddy 桌面版通过进程环境变量 `OBSB_PERSONAL_SKILLS` 找回目录和可用名称，NAS 使用本轮隔离目录。个人目录、名称、描述和用户问题均不写入 CodeBuddy 启动参数。公共规则通过进程参数传入，不生成项目规则文件。NAS 控制进程继续禁用内置工具。
+个人索引以 JSON 放在 `<personal_skills>` 区域中。模型只应据此匹配任务，个人规则服从公共规则。描述随原生指令发送给模型，请勿写入凭据。正文、用户提问、历史和笔记不会被拼入这层指令。
 
-一次性问答和无原生能力的适配器使用每轮索引。Antigravity 未声明追加能力、原生会话参数被拒绝、CodeBuddy 指令过长或桌面自定义 Agent 在初始化前退出时也使用兼容方式。可在启动 Core 前设置 `OBSB_NATIVE_INSTRUCTIONS=0` 强制每轮索引。已提交的用户请求不会自动重放。
+CodeBuddy 的 npm 入口在启动时通过一次性 Node IPC 接收自定义 Agent 配置，进程内填入 `--agents` 后关闭通道。系统命令行只有占位符，索引不经环境变量传递，不生成项目规则文件。NAS 控制进程继续禁用内置工具。
+
+一次性问答和无原生能力的适配器使用每轮索引。Antigravity 未声明追加能力、原生会话参数被拒绝、CodeBuddy 入口不支持 Node IPC 或桌面自定义 Agent 在初始化前退出时也使用兼容方式。可在启动 Core 前设置 `OBSB_NATIVE_INSTRUCTIONS=0` 强制每轮索引。已提交的用户请求不会自动重放。
 
 执行 `node core/tests/live-skills.mjs --packaged codex codebuddy antigravity` 用本机登录和临时构建的独立 Core 做真实模型验证。去掉 `--packaged` 可直接测试源码。临时目录中第一轮读取合成公共规则的随机编号，续接后读取个人规则的另一个编号。Codex 还会在两轮间主动压缩临时线程并检查完成事件。执行 `node core/tests/live-skills.mjs --controller codebuddy` 在本机验证真实 CodeBuddy 与 NAS 控制协议，模拟执行器只返回合成文件内容，不执行模型生成的命令。
 
@@ -36,7 +38,7 @@ node core/tests/live-instructions.mjs codebuddy
 node core/tests/live-instructions.mjs --meta --revise antigravity
 ```
 
-对照组可用 `--revise codex codebuddy` 检查规则更新，或单独用 `--append codebuddy` 测试追加参数。探针遇到旧值或未命中会返回非零。研发时应保留规则变化重建会话，避免把个人描述、用户问题或笔记提升为开发者指令。项目文件仅在隔离目录测试，不向用户库写入规则文件。NAS 控制进程与执行器分离，需要单独验证。
+对照组可用 `--revise codex codebuddy` 检查规则更新，或单独用 `--append codebuddy` 测试追加参数。探针遇到旧值或未命中会返回非零。项目文件仅在隔离目录测试，不向用户库写入规则文件。NAS 控制进程与执行器分离，需要单独验证。
 
 ## 本机验证
 

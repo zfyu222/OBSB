@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { openAcp } from './acp.mjs';
-import { access, stat } from 'node:fs/promises';
+import { access, stat, realpath } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
@@ -133,7 +133,14 @@ export async function locate(name, searchPath = process.env.PATH ?? '') {
     const dir = entry.replace(/^"|"$/g, '');
     if (!path.isAbsolute(dir)) continue;
     const file = path.join(dir, (adapters[name].command ?? name) + (process.platform === 'win32' ? '.exe' : ''));
-    if (await executable(file)) return { file, prefix: [] };
+    if (await executable(file)) {
+      if (name === 'codebuddy' && process.platform !== 'win32') {
+        const entry = await realpath(file);
+        if (entry.endsWith('/' + adapters.codebuddy.npmEntry) || entry.endsWith('.mjs'))
+          return {file:process.execPath, prefix:[entry]};
+      }
+      return { file, prefix: [] };
+    }
     if (process.platform === 'win32' && adapters[name].npmEntry) {
       const js = path.join(dir, 'node_modules', adapters[name].npmEntry);
       if (await executable(js, constants.R_OK)) return { file: process.execPath, prefix: [js] };
@@ -251,9 +258,8 @@ export function createCli(resolve = locate, { controller, offlineFixture = false
   });
   return {
     close,
-    nativeInstructions: (agent, text) => process.env.OBSB_NATIVE_INSTRUCTIONS !== '0' &&
-      !offlineFixture && !(controller === 'codex-test' && agent === 'codex') &&
-      (agent !== 'codebuddy' || JSON.stringify(text).length < 12000),
+    nativeInstructions: agent => process.env.OBSB_NATIVE_INSTRUCTIONS !== '0' &&
+      !offlineFixture && !(controller === 'codex-test' && agent === 'codex'),
     openBuddy: controller ? async options => open(await resolve('codebuddy'), 'codebuddy', options) : undefined,
     async models(name, signal) {
       if (!agentNames.includes(name)) throw new Error('未知 Agent');
@@ -316,7 +322,7 @@ export function createCli(resolve = locate, { controller, offlineFixture = false
             await pipe.close();
             key = false;
             pipe = open(command, name, { ...options, instructions: undefined });
-            result = await pipe.ask([options.instructions, options.resumeCatalog, prompt].filter(Boolean).join('\n\n'),
+            result = await pipe.ask([options.instructions, prompt].join('\n\n'),
               options.onDelta);
           }
           // CodeBuddy refreshes its login file during the first prompt.

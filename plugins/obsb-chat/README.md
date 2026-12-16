@@ -1,6 +1,6 @@
-# OBSB AI 管家 · 0.3.0-beta.28 预览版
+# OBSB AI 管家 · 0.3.0-beta.29 预览版
 
-普通对话使用 [Core 的原生指令适配](../../core/README.md)，公共和个人 Skill 按需读取。个人规则建议在 YAML 文件头写入 `description` 说明适用场景。CodeBuddy 使用进程级自定义 Agent，无需在笔记库创建规则文件。修改规则后，下轮会交接近期对话并建立新会话。
+普通对话通过 [Core 的原生指令适配](../../core/README.md) 提供公共和个人 Skill 的名称、描述和目录，按需读取正文。建议在 YAML 文件头用 `description` 说明适用场景，避免包含凭据。CodeBuddy 通过进程间通信接收自定义 Agent 配置，无需在笔记库创建规则文件。修改规则后，下轮会交接近期对话并建立新会话。
 
 开发者资格由管理员分配。获得资格的 Windows 用户可在首次登录或「账号与设备 → 开发者模式」中启用。工作副本位于 `%LOCALAPPDATA%\OBSB\developer\<账号 ID>\OBSB`。通过 Git 的读取检查及推送预检后，管家使用工作副本的 Core 和公共 Skills。进入、提交或推送失败时保留本机修改，退出模式也不会删除工作副本。正式插件仍从 NAS 自动更新。首次绑定和迁移范围见[初始化配置](../../docs/Obsidian初始化配置.md)。
 
