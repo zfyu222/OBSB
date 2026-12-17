@@ -36,7 +36,7 @@ try {
   await writeFile(join(skills, 'marker'), marker);
   const turn = (question, cursor) => runner.turn({
     owner, agent, model: live ? '' : (agent === 'codex' ? 'gpt-5.4' : ''), question,
-    history: [], cursor, signal: AbortSignal.timeout(150000)
+    history: [], cursor, signal: AbortSignal.timeout(live && agent === 'codebuddy' ? 690_000 : 150_000)
   });
   const first = await turn(live ? '请读取 Raw/note.md，回答正文里的编号，保持文件不变。' : 'read');
   if (!first.cursor || !first.text.includes(marker) || await readFile(note, 'utf8') !== marker) {

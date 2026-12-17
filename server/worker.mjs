@@ -32,7 +32,10 @@ if (mode === 'slot') {
   if (mode === 'standby') serveController();
   await new Promise(() => {});
 } else {
-  setTimeout(() => process.exit(124), nightly ? 1230000 : mode === 'executor' ? 180000 : 150000).unref();
+  // Keep standalone workers alive through the manager's collection deadline.
+  const lifetime = nightly ? 1230000 : process.argv[3] === 'codebuddy' ? 690_000
+    : mode === 'executor' ? 180000 : 150000;
+  setTimeout(() => process.exit(124), lifetime).unref();
   const transport = 'ws://127.0.0.1:7632';
   if (mode === 'terminal') {
     serveTerminal();

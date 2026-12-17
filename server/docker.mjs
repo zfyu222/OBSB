@@ -62,7 +62,8 @@ async function runSlot(name, slot, data, space, signal, onDelta, activity) {
     child.once('error',()=>resolve(-1));
     child.once('close',resolve);
   });
-  const deadline=AbortSignal.timeout(145000);
+  // 10 minutes for CodeBuddy plus time to collect and validate the draft.
+  const deadline=AbortSignal.timeout(660_000);
   const halt=AbortSignal.any([signal,deadline]);
   const abort=()=>child.kill();
   halt.addEventListener('abort',abort,{once:true});
@@ -314,14 +315,14 @@ export async function dockerRunner(root, { image, models = {}, network = 'none',
       signal.throwIfAborted();
       const base = ['--init', ...common];
       const home = nightly ? 'HOME=/tmp' : 'HOME=/agent';
-      const role = nightly ? ['nightly'] : [];
+      const role = nightly ? ['nightly'] : agent === 'codebuddy' ? ['codebuddy'] : [];
       const stream = !nightly && !!onDelta;
       const invoke = async (args, entries) => {
         const personal = nightly ? undefined : { root: '/skills', entries: entries ?? personalSkills(workspaceRoot, owner).list(true) };
         activity?.('launch');
         const input = JSON.stringify({ owner, device, chatKey, agent, model, question, cursor, history, stream,
           models: { [agent]: selected.models }, personal });
-        const out = await docker(args, input, signal, nightly ? 1200000 : 145000,
+        const out = await docker(args, input, signal, nightly ? 1200000 : agent === 'codebuddy' ? 660_000 : 145000,
           stream ? onDelta : undefined, activity);
         const result = JSON.parse(out);
         if (shared && result.text && !signal.aborted) readyUntil = Date.now() + 120000;

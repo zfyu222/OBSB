@@ -190,7 +190,9 @@ NAS 终端将模型输出分为两类。OBSB_COMMAND 与 OBSB_END 独占首尾�
 
 1. 登录和状态检查使用无知识库挂载的临时容器。共享 CodeBuddy 登录检查或调用成功后，120 秒内可省去重复探测，调用失败后重新检查。每次调用仍使用真实订阅，设备鉴权保持逐请求执行。控制容器挂载当前用户的独立会话目录和机器级 CodeBuddy 授权卷。工作进程的输入只包含任务、模型选项和当前会话。信任边界包含管理员、Docker 守护进程、任务镜像和 CLI。
 2. 执行容器仅挂载本人笔记、个人 Skills 和运行目录。两个容器共享该工作区的网络和回环地址，文件与进程相互隔离，不发布端口。Codex 使用[原生实验性执行服务](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/exec-server/README.md)。
-3. [CodeBuddy](https://www.codebuddy.ai/docs/cli/cli-reference) 控制端禁用内置工具和外部 MCP。[Antigravity](https://antigravity.google/docs/subagents/?app=cli) 选择无默认工具的专用 Agent。模型可请求在执行容器里运行完整的 Shell 命令，命令结果经原生会话返回。每次请求须输出一条 JSON 命令或最终回答。一轮最多 16 次模型调用，格式异常、超时或会话不匹配会终止任务。工具可访问执行容器网络，需单独配置网络限制。
+3. [CodeBuddy](https://www.codebuddy.ai/docs/cli/cli-reference) 控制端禁用内置工具和外部 MCP。[Antigravity](https://antigravity.google/docs/subagents/?app=cli) 选择无默认工具的专用 Agent。模型可请求在执行容器里运行完整的 Shell 命令，命令结果经原生会话返回。每次响应只能包含一条完整命令或最终回答。工具可访问执行容器网络，需单独配置网络限制。
+   - 服务器 CodeBuddy 普通对话每轮最多调用模型 32 次。连续 3 分钟没有模型输出或工具进展时终止，ACP 整轮最多 10 分钟。管理进程另留 1 分钟收集和校验文件。客户端轮询和容器心跳不会延长时限。单条命令仍限 30 秒。其他终端协议对话保留 16 次模型调用上限，完整整理沿用独立时限。
+   - 共享 CodeBuddy 在副本内工作。超时、停止或失败时丢弃未提交的修改，不自动重发命令。若客户端只提示网络中断，重试前请先核对服务器会话和文件是否已写回。
 4. 三个真实 Linux CLI 已验证未登录状态。CodeBuddy 国内站已在 NAS 通过真实订阅测试，覆盖重启后复用、正文检索、引用、会话续接、缓存统计和编辑。Codex 用真实 CLI 和离线模型完成双用户读写，Antigravity 的命令转交使用模拟 CLI 验证。另已验证两个临时用户同时共用 CodeBuddy 授权读取各自的随机编号。授权过期后的续期和其余两种服务器订阅尚待验证。升级工具后需重新验收，停止不回滚已写入的文件。
 
 ## 回归测试

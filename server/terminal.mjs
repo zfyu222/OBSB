@@ -117,7 +117,10 @@ export function answerString(emit) {
   };
 }
 
-export function withTerminal(cli, execute = run, idleMs = 0) {
+// One CodeBuddy connection spans every model/tool exchange in the turn.
+// Keep a hard limit in ACP, independently of the no-progress watchdog.
+const chatLimits = { silenceMs: 180_000, totalMs: 600_000, steps: 32 };
+export function withTerminal(cli, execute = run, idleMs = 0, limits = chatLimits) {
   let held, closing, busy = false;
   async function close() {
     if (held) {
@@ -133,9 +136,16 @@ export function withTerminal(cli, execute = run, idleMs = 0) {
     async ask(agent, prompt, options) {
       if (busy) throw Error('控制端正在处理其他请求');
       busy = true;
-      let pipe;
+      let pipe, watchdog, stalled;
       try {
         const interactive = agent === 'codebuddy' && cli.openBuddy;
+        // Nightly and callers with an explicit timeout retain their own budget.
+        if (interactive && options.timeoutMs == null) {
+          stalled = new AbortController();
+          const signal = options.signal ? AbortSignal.any([options.signal, stalled.signal]) : stalled.signal;
+          watchdog = setTimeout(() => stalled.abort(), limits.silenceMs);
+          options = { ...options, signal, timeoutMs: limits.totalMs };
+        }
         const keep = interactive && idleMs > 0 && options.binding;
         if (keep && held && (held.pipe.multiSession || (options.session && held.session === options.session)) &&
             held.binding === options.binding && held.model === options.model && held.cwd === options.cwd &&
@@ -149,7 +159,9 @@ export function withTerminal(cli, execute = run, idleMs = 0) {
           await close();
           if (interactive) pipe = await cli.openBuddy(options);
         }
-        const result = await runSteps(agent, prompt, options, pipe);
+        const result = await runSteps(agent, prompt, options, pipe, watchdog);
+        clearTimeout(watchdog);
+        options.signal?.throwIfAborted();
         const binding = keep && options.authenticatedBinding
           ? await options.authenticatedBinding() : keep;
         if (binding && result.session && !options.signal?.aborted) {
@@ -160,27 +172,41 @@ export function withTerminal(cli, execute = run, idleMs = 0) {
           pipe = undefined;
         }
         return result;
+      } catch (error) {
+        if (stalled?.signal.aborted && options.signal.reason === stalled.signal.reason)
+          throw Object.assign(Error('CLI 长时间无进展'), { code: 'agent_timeout' });
+        throw error;
       } finally {
+        clearTimeout(watchdog);
         try { await pipe?.close(); }
         finally { busy = false; }
       }
     }
   };
-  async function runSteps(agent, prompt, options, pipe) {
+  async function runSteps(agent, prompt, options, pipe, watchdog) {
     let session = options.session;
     let input = protocol + '\n\n' + prompt;
     let compacted = false;
     let cached = null;
     let retries = 0;
     const usage = {};
-    for (let step = 0; step < (options.maxSteps ?? 16); step++) {
+    const maxSteps = options.maxSteps ?? (watchdog ? limits.steps : 16);
+    for (let step = 0; step < maxSteps; step++) {
+      options.signal?.throwIfAborted();
       let emitted = false;
       const onDelta = options.onDelta && answerString(text => {
         if (text) { emitted = true; options.onDelta(text); }
       });
       if (pipe) options.activity?.(step ? 'analyze' : session ? 'resume' : 'model');
-      const result = pipe ? await pipe.ask(input, onDelta)
+      // Count actual model output (including command frames), not polling,
+      // container heartbeats or idle ACP notifications. Never expose raw frames.
+      const result = pipe ? await pipe.ask(input, watchdog ? chunk => {
+        if (chunk) watchdog.refresh();
+        onDelta?.(chunk);
+      } : onDelta)
         : await cli.ask(agent, input, { ...options, session, onDelta });
+      options.signal?.throwIfAborted();
+      watchdog?.refresh();
       compacted ||= result.compacted === true;
       if (session && result.session !== session) throw new Error('CLI 会话不一致');
       session = result.session;
@@ -191,7 +217,7 @@ export function withTerminal(cli, execute = run, idleMs = 0) {
         // No part of this frame was dispatched. Only ask for formatting
         // again, never repeat a command or a user's entire turn.
         if (!emitted && session && ++retries <= (options.maxSteps ? 3 : 1) &&
-            step + 1 < (options.maxSteps ?? 16)) {
+            step + 1 < maxSteps) {
           options.signal?.throwIfAborted();
           options.activity?.('correctFormat');
           input = protocol + '\n你刚才的最后一条输出格式无效，未执行。只重新表达该条，禁止重复已完成的操作。';
@@ -212,6 +238,8 @@ export function withTerminal(cli, execute = run, idleMs = 0) {
         /^(?:apply_patch|patch|tee)$/.test(name) ? 'edit' : 'command';
       options.activity?.(kind);
       const output = await (options.execute ?? execute)(value.command);
+      options.signal?.throwIfAborted();
+      watchdog?.refresh();
       options.activity?.(output.status === 0 ? 'toolDone' : 'toolError');
       input = protocol + '\n\n终端返回数据\n' + JSON.stringify(output);
     }
