@@ -9,26 +9,27 @@ description: 提交、推送或发布本工程代码前，判断改动属于哪�
 
 ## 仓库职责
 
-| 仓库 | 内容 | 用户安装入口 |
+| 改动 | 源码和发布位置 | NAS 与客户端 |
 | --- | --- | --- |
-| `zfyu222/OBSB`（本工作区） | 框架（`docs/`、`deploy/`、`tools/`、`tests/`、`.opencode/`）、`plugins/obsb-chat/`、`plugins/obsb-tasks/` 开发源 | BRAT 填 `zfyu222/OBSB` 得到 AI 管家 |
-| `zfyu222/obsb-tasks` | 任务插件发行镜像，由主库白名单导出，独立构建和发布 | BRAT 填 `zfyu222/obsb-tasks` 得到任务插件 |
-| `zfyu222/obsidian-enhancing-mindmap` | 思维导图 fork 的源码、测试和 Release | BRAT 选择该仓库的 beta |
+| AI 管家、桌面 Core、公共 Skills | `zfyu222/OBSB`，用管家版本 tag 发布三个插件文件和 `obsb-core.json` | 刷新 NAS，核对管家、普通桌面 Core 及开发者实际加载的工作副本 |
+| 任务管理 | 主库 `plugins/obsb-tasks/` 开发，白名单导出到 `zfyu222/obsb-tasks`，在镜像打 tag | 核验三个插件附件、NAS 清单和实际运行版本 |
+| 思维导图 | `zfyu222/obsidian-enhancing-mindmap` 独立 fork，按[维护技能](../mindmap-plugin-maintenance/SKILL.md)发布 | 核验 fork 的三个附件、NAS 清单和实际运行版本 |
+| 服务、任务 Core、部署和工具 | `zfyu222/OBSB`，按改动检查 `server/`、`core/`、`deploy/`、`tools/` 和公共规则 | 独立核对 NAS 实际运行的服务、任务 Core 及功能。刷新客户端推荐清单不会替换服务代码 |
+| 纯文档 | 在所属仓库维护，核对内容、链接和入口 | 无运行改动时无需为文档单独升级插件版本 |
 
-## 先判断改动归属
+## 交付范围
 
-- `plugins/obsb-tasks/**`：开发源在主库；要交付给 BRAT，必须再导出到 `zfyu222/obsb-tasks` 并发布 tag。
-- `plugins/obsb-chat/**`、根 `manifest.json`、根 `versions.json`：只在主库；主库 tag 触发 `.github/workflows/plugin-release.yml` 发布 AI 管家。
-- `docs/`、`deploy/`、`tools/`、`tests/`、`.opencode/`、根 `README.md`：只在主库。
-- 思维导图插件源码不在本工作区，位于并列 checkout `J:\AIProject\obsidian-enhancing-mindmap`（其他环境按远端查找或克隆，不假设该路径存在）；主库只保存维护文档，按 `.opencode/skills/mindmap-plugin-maintenance/SKILL.md` 执行。
+用户说“提交”或“部署”时，默认按根 `AGENTS.md` 完成本次改动的全部交付。用户限缩范围时按最新指令执行。仅讨论或编辑文档不隐含对外发布请求。
 
-## 提交纪律
+1. 先看 `git status --short`、分支、远端和待提交差异，只暂存本次改动，含已有修改的文件按块检查。笔记、个人 Skills、运行数据、设备配置和凭据均不得进入公共仓库。
+2. 按实际依赖确定受影响的仓库、包和运行环境。测试后提交、推送并核对远端提交。共享 Core 或规则有变化时，同时检查桌面发行包、NAS 任务运行时和开发者源码。
+3. 按组件发布并检查 tag、工作流、Release 附件及 SHA-256。按[部署说明](../../../deploy/nas-preview/README.md)更新受影响的 NAS 服务和任务 Core，检查健康状态、运行版本与真实功能。
+4. 在部署目录执行 `sh preview.sh refresh` 和 `sh preview.sh releases`。核对推荐清单、下载内容及上一版回退包。更新可管理的客户端，确认实际加载版本，并用隔离测试库验证相关功能。开发者模式另核验实际源码目录、分支、提交和改动，不覆盖未提交文件。
+5. 分别报告各层核验结果。未能接触的手机、未完成的发布或未验证的运行环境明确列出。详见[交付清单](../../../docs/GitHub发布与迁移.md#交付清单)。
 
-- 提交前跑 `git status --short`，只 `git add` 本次相关文件；无关的已修改文件、`.codebuddy/`、`runtime/`、`vault/`、`secrets/` 不进入提交。
-- `vault/` 是内层 Git，由知识库整理流程维护，不混入框架或插件的提交。
-- 用户要求「提交并推送」时，按上面的归属推到对应仓库；涉及插件交付时明确说清还缺镜像、tag 或 Release 哪一步，不要说成已完成。
-- 主工程内 `git push` 在 `opencode.jsonc` 中被 deny：完成提交后把待推送分支或 tag 交回用户，或说明需要具备推送权限的环境；不修改权限配置绕过。
-- 发布 tag 和上传 Release 只在用户明确要求时执行；只需保存开发源时提交主库即可。2026-11-23 用户进一步明确：本项目任务插件功能完成后的“提交并推送”以能通过 BRAT 更新为交付目标，默认继续完成主库 main 集成、发行镜像 main、版本 tag、Release 和三附件哈希核验，不停在功能分支或主库推送；用户明确暂不发布或仅保存源码时除外。不自动安装客户端。
+## 文档核对
+
+变更架构、安装、更新、会话或同步行为时，同时核对根 README、框架开发入口、当前需求、架构说明、初始化指南、组件 README 和相关维护技能。旧版验收记录注明适用版本，现行入口只列可执行的当前步骤。对照实际代码、构建工作流和 manifest 验证说明，检查相对链接及章节锚点。
 
 ## 任务插件发行顺序
 
@@ -41,18 +42,18 @@ description: 提交、推送或发布本工程代码前，判断改动属于哪�
 
 ## AI 管家发行
 
-主库 tag 触发 `plugin-release.yml`，构建 `plugins/obsb-chat` 并上传三个附件。tag 与根 `manifest.json` 版本一致；不要把任务插件的版本号打在主库 tag 上。
+主库 tag 触发 `plugin-release.yml`，构建 `plugins/obsb-chat` 并上传 `main.js`、`manifest.json`、`styles.css` 和 `obsb-core.json`。tag 与根 `manifest.json` 版本一致；不要把任务插件的版本号打在主库 tag 上。
 
 ## 常见错误
 
-- 只推送 `zfyu222/OBSB` 就宣告插件已更新：BRAT 拿不到，必须推镜像仓库并发布 Release。
+- 只推送主库就宣告任务插件已交付。还需要发行镜像、Release、NAS 和客户端核验。
 - 把任务插件 tag 打在主库，或把主库 tag 当成任务插件版本。
 - 漏改四处版本号中的任意一处，导致构建或发布失败。
-- 混用 BRAT 入口：`zfyu222/OBSB` 只会安装 AI 管家。
+- 把 NAS 分发的 Core 版本当成服务器任务实际加载的版本。
 - 在 `runtime/` 镜像里直接改源码，主工程忽略该目录，改动会丢失。
 
 ## 细节文档
 
-- 任务插件测试与发布维护：`plugins/obsb-tasks/README.md` 的「Git 与 BRAT 发布维护」。
+- 任务插件测试与发布维护：`plugins/obsb-tasks/README.md` 的「Git 与 NAS 发布维护」。
 - 发行历史与 CI 记录：`docs/GitHub发布与迁移.md`。
 - 思维导图 fork：`docs/思维导图插件维护.md`。

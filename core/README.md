@@ -1,4 +1,4 @@
-# OBSB Core 桌面原型
+# OBSB Core · 桌面与 NAS 共享运行模块
 
 普通对话统一调用 ACP v1 的初始化、新建、加载及提问接口。CodeBuddy 使用 `codebuddy --acp`，Antigravity 使用 `agy acp`，Codex 由 Core 内置适配层把 ACP 消息转换成 App Server 线程和轮次请求。无需安装独立 ACP 服务。继续使用 CLI 本机订阅登录。工具发现、登录检查、一次性命令行问答与离线专用测试保留各自入口。
 
