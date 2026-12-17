@@ -1,7 +1,7 @@
-import { Component, ItemView, MarkdownRenderer, Notice, WorkspaceLeaf } from 'obsidian';
+import { Component, ItemView, Menu, MarkdownRenderer, Notice, WorkspaceLeaf } from 'obsidian';
 import TaskPlugin, { button, ConfirmModal, el, IMPORTANCE, report, STATUS } from './main';
 import { inspector, NodeDraft } from './inspector';
-import { archivePlan, Board, Kind, newNode, periodNodes, calendarRange, sleepPlan, TaskNode, Tree, upsert, moveTasks, deleteTasks, changeKinds } from './model';
+import { copyBranches, pasteBranches, archivePlan, Board, Kind, newNode, periodNodes, calendarRange, sleepPlan, TaskNode, Tree, upsert, moveTasks, deleteTasks, changeKinds } from './model';
 import { CURRENT, SavedBatch } from './store';
 import { GraphCanvas } from './graph-canvas';
 import { GRAPH_ROOT, GraphGeometry, GraphNode, layoutGraph } from './graph-layout';
@@ -361,6 +361,7 @@ export class TaskView extends ItemView {
     const body = el(this.contentEl, 'div', '', 'obsb-task-body');
     this.stage = el(body, 'div', '', 'obsb-task-stage'); this.panel = el(body, 'aside', '', 'obsb-task-detail');
     this.stage.tabIndex = 0; this.stage.setAttribute('aria-label', '任务思维导图');
+    this.stage.addEventListener('contextmenu', event => this.contextMenu(event));
     this.stage.addEventListener('keydown', event => this.diagramKey(event));
     this.draw(); void this.detail();
   }
@@ -406,7 +407,7 @@ export class TaskView extends ItemView {
         el(row, 'strong', `${n.status === 'done' ? '✓ ' : ''}${n.title}`);
         const parent = n.parent ? this.tree.byId.get(n.parent)?.title : 'root';
         el(row, 'span', `${STATUS[n.status]} · ${IMPORTANCE[n.importance]} · 截止 ${n.deadline || '未设置'} · ${n.estimate / 60}h · 上级 ${parent}`, 'obsb-task-hint');
-        row.dataset.nodeId = n.id;
+        row.dataset.nodeId = n.id; row.classList.toggle('is-selected', this.selectedIds.has(n.id));
         row.addEventListener('click', () => { void this.run(() => this.select(n.id)).catch(report); });
       }
     };
@@ -525,6 +526,71 @@ export class TaskView extends ItemView {
     }, this.source !== 'current');
     if (this.revealNext && this.selected) { this.graph.reveal(this.selected); this.revealNext = false; }
   }
+  private branches: TaskNode[] = [];
+
+  private async copyLink(n: TaskNode): Promise<void> {
+    const uri = `obsidian://obsb-task?vault=${encodeURIComponent(this.app.vault.getName())}&id=${encodeURIComponent(n.id)}`;
+    const title = this.draft?.value.id === n.id ? this.draft.value.title : n.title;
+    await navigator.clipboard.writeText(`[${title.replace(/[\[\]]/g, '')}](${uri})`); new Notice('链接已复制，归档后仍可显式访问');
+  }
+
+  private contextMenu(event: MouseEvent): void {
+    const target = event.target as HTMLElement;
+    if (event.defaultPrevented || target.closest('input,textarea,select,a,[contenteditable=true]')) return;
+    // Pointer capture may retarget the context event to the viewport.
+    const card = target.closest<HTMLElement>('[data-node-id]') ??
+      target.ownerDocument.elementFromPoint?.(event.clientX, event.clientY)?.closest<HTMLElement>('[data-node-id]');
+    if (!card || !this.stage.contains(card)) return;
+    const id = card.dataset.nodeId || null, source = this.source;
+    const node = id ? this.tree.byId.get(id) : undefined;
+    if (!node && (id || source !== 'current')) return;
+    event.preventDefault(); event.stopPropagation();
+    const ids = id ? this.selectedIds.has(id) ? [...this.selectedIds] : [id] : [];
+    const menu = new Menu();
+    const item = (label: string, icon: string, act: () => Promise<void>, disabled = false) => {
+      menu.addItem(entry => entry.setTitle(label).setIcon(icon).setDisabled(disabled).onClick(() => {
+        void this.run(async () => {
+          if (source !== this.source || ids.some(key => !this.tree.byId.has(key))) return;
+          await this.selectMany(ids, id ?? undefined);
+          await act();
+        }).catch(report);
+      }));
+    };
+    if (node) {
+      if (source === 'current') item('复制分支', 'copy', async () => {
+        this.branches = copyBranches(this.tree, new Set(ids));
+        new Notice(`已复制 ${this.branches.length} 个节点，可在此视图右键粘贴`);
+      });
+      item('复制标题', 'type', () => navigator.clipboard.writeText(this.tree.byId.get(node.id)!.title));
+      item('复制稳定链接', 'link', () => this.copyLink(this.tree.byId.get(node.id)!));
+    }
+    if (source === 'current') {
+      item(id ? '粘贴为子节点' : '粘贴到根节点', 'clipboard-paste', () => this.paste(id), !this.branches.length ||
+        node?.kind === 'task' && this.branches.some(n => n.kind === 'area'));
+      menu.addSeparator();
+      item(id ? '添加子任务' : '添加任务', 'plus', () => this.create('task', id));
+      if (!node || node.kind === 'area') item('添加领域', 'folder-plus', () => this.create('area', id));
+      if (node) {
+        item('添加同级节点', 'list-plus', () => this.createRelative(false));
+        if (node.kind === 'task') item(node.status === 'done' ? '重新打开任务' : '标记完成', 'check-square', () => this.toggleComplete(node.id));
+        if (this.mode === 'map') item('重命名', 'pencil', () => this.beginTitle());
+      }
+    }
+    menu.showAtMouseEvent(event);
+  }
+
+  private async paste(parent: string | null): Promise<void> {
+    const next = await this.commit(b => pasteBranches(b, this.branches, parent));
+    const copies = next.nodes.filter(n => !this.tree.byId.has(n.id));
+    this.selectedIds = new Set(copies.filter(n => n.parent === parent).map(n => n.id));
+    this.selected = copies[0].id;
+    this.prepare();
+    for (const ancestor of this.tree.ancestors(this.selected)) this.collapsed.delete(ancestor.id);
+    this.revealNext = true;
+    this.draw(); await this.detail();
+    new Notice(`已粘贴 ${copies.length} 个节点`);
+  }
+
   private async detail(): Promise<void> {
     const epoch = ++this.detailEpoch; this.markdown?.unload(); this.panel.replaceChildren(); this.draft = undefined;
     const n = this.selected ? this.tree.byId.get(this.selected) : undefined;
@@ -589,11 +655,7 @@ export class TaskView extends ItemView {
         }).open();
       });
     }
-    button(actions, '复制稳定链接', async () => {
-      const uri = `obsidian://obsb-task?vault=${encodeURIComponent(this.app.vault.getName())}&id=${encodeURIComponent(n.id)}`;
-      const title = this.draft?.value.id === n.id ? this.draft.value.title : n.title;
-      await navigator.clipboard.writeText(`[${title.replace(/[\[\]]/g, '')}](${uri})`); new Notice('链接已复制，归档后仍可显式访问');
-    });
+    button(actions, '复制稳定链接', () => this.copyLink(n));
     const source = this.paths.get(n.id) ?? CURRENT;
     button(actions, '打开源文件', () => this.app.workspace.openLinkText(`${source}#^${n.id}`, source));
     if (this.source === 'current') return;

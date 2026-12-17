@@ -1,4 +1,4 @@
-// Export only this plugin, never the framework/vault, to its dedicated BRAT repository.
+// Export only this plugin, never the framework/vault, to its dedicated release repository.
 import { cp, mkdir, readFile, readdir, lstat, writeFile, unlink } from 'node:fs/promises';
 import { resolve, relative, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';

@@ -1,12 +1,14 @@
-# OBSB 任务管理 0.3.14
+# OBSB 任务管理 0.3.15
+
+0.3.15 新增导图和列表右键菜单，可复制整个分支并一次撤销粘贴。工具栏、选中节点和属性面板跟随主题配色。
 
 独立 Obsidian 插件。复用 Enhancing Mindmap fork 的布局、曲线连线、选择计算和命令历史核心，不需要安装另一个导图插件。0.3.0 将数据改为可直接阅读和编辑的 Markdown 树：缩进代表父子关系，复选框代表任务状态，日期和工时采用可见属性，注释保留完整 Markdown。导图和列表读写同一份文件，旧格式可备份迁移。
 
 ## 安装与构建
 
-推荐通过 BRAT 安装：Add Beta Plugin → 填写 `https://github.com/zfyu222/obsb-tasks` → 选择最新版本 → 安装并启用“OBSB 任务管理”。后续通过 BRAT 更新。
+**使用 OBSB 2.0** 时，从 NAS 的 `/install` 下载空白库，在 Obsidian 启用 AI 管家并登录。管家会从 NAS 安装并启用「OBSB 任务管理」。已登录设备启动时及运行期间每小时检查推荐版本，在管家设置里核对实际加载的版本。
 
-任务插件拥有独立仓库和版本入口；`zfyu222/OBSB` 的 BRAT 安装仍是 AI 管家，不要用它更新任务插件。
+**独立使用** 时，可从 [任务插件发行页](https://github.com/zfyu222/obsb-tasks/releases) 下载同一版本的 `main.js`、`manifest.json`、`styles.css`，放入测试库的 `.obsidian/plugins/obsb-tasks/` 后启用。OBSB 托管库由管家统一更新。
 
 独立仓库根目录执行 `npm ci`、`npm run check`、`npm test`、`npm run build`。在 OBSB 主工程中的开发副本则先切到插件目录：
 
@@ -19,9 +21,9 @@ npm run build
 npm run test:bundle
 ```
 
-手动安装时，把 `dist/obsb-tasks/` 内的 `main.js`、`manifest.json`、`styles.css` 放入目标 vault 的 `.obsidian/plugins/obsb-tasks/`，在社区插件中启用“OBSB 任务管理”。本次发布不自动安装或修改正式 vault。
+手动安装时，把 `dist/obsb-tasks/` 内的 `main.js`、`manifest.json`、`styles.css` 放入目标 vault 的 `.obsidian/plugins/obsb-tasks/`，在社区插件中启用“OBSB 任务管理”。受管库由 AI 管家更新。
 
-Windows 和 Android 分别安装，沿用现有 LiveSync 同步普通 Markdown；不需要服务端进程、Node 或 Rust 运行时。移动端兼容性仍需实机验收，不能把 manifest 的 `isDesktopOnly: false` 当作验收结果。
+Windows 和 Android 上的受管库由 AI 管家分别安装任务插件，LiveSync 同步任务 Markdown。任务插件本身不需要额外的服务端进程、Node 或 Rust 运行时。移动端兼容性仍需实机验收，不能把 manifest 的 `isDesktopOnly: false` 当作验收结果。
 
 ## 使用
 
@@ -57,6 +59,7 @@ Windows 和 Android 分别安装，沿用现有 LiveSync 同步普通 Markdown�
 - 0.3.1 导图改用紧凑单行节点：高 24px、宽度随名称变化，最长 420px 后省略，悬停可看完整名称及状态／截止日期；移除第二行属性文字、领域卡片外框，缩短分支间距。高／中／低优先级分别以红／橙／蓝文字和底线表示，完成／取消显示灰色删除线；右侧属性修改会即时更新颜色，深色主题使用较亮配色。详细属性仍在右栏，列表保持原有信息。
 - 0.3.2 领域名称移除方框前缀，使用主题的柔和灰色和常规字重，宽度相应缩短；任务保留状态标记和优先级颜色。
 - 0.3.3 参考 Enhancing Mindmap 的分支圆点：移除方形加减按钮，改为沿连线的 12px 小圆点；展开为实心、收起为空心，悬停稍放大，可点击或键盘激活。叶子无圆点，聚焦子树同样可以折叠，双击圆点不会进入改名；折叠仅影响当前视图，不改任务文件。
+- 右击导图节点或列表行可以复制标题、稳定链接。当前任务还可复制分支（含后代及原有状态，在本视图内暂存）、粘贴为子节点、新增节点或切换完成状态。多选复制自动去掉重复后代，粘贴生成新 ID，可一次撤销。右击 root 可粘贴到顶层。
 - 右键拖动画布；也可点抓手按钮，用左键平移。普通滚轮／触控板平移，Ctrl/Cmd＋滚轮以鼠标所在位置缩放；工具栏可缩放、居中、适应画布。触摸提供单指平移和双指捏合，Android 手感仍待实机确认。
 - 左键空白处拖出框选，Ctrl/Cmd/Shift 点击可追加／切换多选。拖动节点到目标中部作为子节点，目标上／下部调整同级顺序；父子同时选中时只移动顶层根。领域不能拖到任务下，也不能拖进自己的子树。
 - 0.3.5 鼠标拖动有跟随指针的半透明节点影像，原节点淡化；目标中间显示“放入”轮廓，上下边缘显示同级插入线，并显示目标文字提示。非法目标显示原因，松手不会移动；Esc、失焦、丢失指针捕获或画布外松手可取消。预览不写数据，松手后一次提交、一次撤销；多选最多复制 5 个预览节点并显示分支数量，子树整体移动。触摸仍沿用画布平移／捏合，暂不新增触摸节点拖动。
@@ -170,13 +173,13 @@ AI 可直接在同一份 Markdown 中添加节点、改名、移动整个子树�
 
 复用基线为 fork 的 `0.2.6-beta.41`（`7c39cf6`），保留 MIT 许可与来源声明；详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。这是固定版本的内核提取，不是把整套插件包装进 Task，也不是会自动同步升级的共享 npm 包。
 
-## Git 与 BRAT 发布维护
+## Git 与 NAS 发布维护
 
 开发主源位于 OBSB 工作区的 `plugins/obsb-tasks/`，独立仓库 [zfyu222/obsb-tasks](https://github.com/zfyu222/obsb-tasks) 保存完整源码和可独立构建的发行镜像。框架文件、vault、运行数据和秘密不导出。
 
 1. 在主源修改插件，同时更新 `package.json`、lockfile、`manifest.json`、`versions.json` 和 `release-notes.md`；运行检查、测试、构建及 `test:bundle` 后提交。
 2. 运行 `node scripts/export-release.mjs <独立镜像目录绝对路径>`。首次目标目录必须为空，后续必须是带有镜像标记的干净 Git 工作区。脚本只复制白名单源码，并仅清理上次清单拥有的过时文件。
 3. 在发行镜像提交并推送，再推送与 manifest 相同的 tag，如 `0.1.0`，不加 `v`。独立仓库的 `.github/workflows/release.yml` 会构建并上传 `main.js`、`manifest.json`、`styles.css` 三个未压缩附件。
-4. 等待工作流完成，核验 Release 的版本和三个附件。只推送 Git 提交不会让 BRAT 自动获得新版，必须发布 Release。
+4. 等待工作流完成，核验 Release 的版本和三个附件。在 OBSB 部署目录执行 `sh preview.sh refresh` 和 `sh preview.sh releases`，检查 NAS 推荐版本，随后核对受管客户端实际加载的版本并打开任务面板。
 
 构建强制检查 manifest、package 和版本兼容表一致。发行工作流位于独立仓库根部；主工程嵌套的同一文件不会替代现有 AI 管家工作流。尚未选择项目开源许可证或申请官方社区目录，公开发行不自动代表这些事项已完成。

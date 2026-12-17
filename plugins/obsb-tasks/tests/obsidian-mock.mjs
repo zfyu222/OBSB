@@ -25,3 +25,19 @@ export class Notice { static messages = []; constructor(message) { Notice.messag
 export const MarkdownRenderer = { calls: [], async render(app, text, container, source) {
   this.calls.push({ text, source }); container.textContent = text;
 } };
+
+export class Menu {
+  items = new Map();
+  addSeparator() {}
+  addItem(configure) {
+    const entry = {
+      setTitle(title) { this.title = title; return this; },
+      setIcon() { return this; },
+      setDisabled(disabled) { this.disabled = disabled; return this; },
+      onClick(run) { this.run = run; return this; }
+    };
+    configure(entry);
+    this.items.set(entry.title, entry);
+  }
+  showAtMouseEvent() { Menu.last = this.items; }
+}

@@ -210,3 +210,28 @@ export function deleteTasks(board: Board, ids: string[]): Board {
   }
   const result = { ...board, revision: uid(), nodes: board.nodes.filter(n => !removed.has(n.id)) }; validate(result); return result;
 }
+
+// Preorder guarantees that each selected ancestor is seen before its descendants.
+export function copyBranches(tree: Tree, selection: Set<string>): TaskNode[] {
+  const included = new Set<string>(), nodes: TaskNode[] = [];
+  for (const n of tree.order) {
+    const child = n.parent !== null && included.has(n.parent);
+    if (!child && !selection.has(n.id)) continue;
+    included.add(n.id);
+    nodes.push({ ...n, parent: child ? n.parent : null });
+  }
+  return structuredClone(nodes);
+}
+
+export function pasteBranches(board: Board, branches: TaskNode[], parent: string | null): Board {
+  if (!branches.length) throw new Error('请先复制分支');
+  const ids = new Map(branches.map(n => [n.id, uid()]));
+  const time = now();
+  const copies = structuredClone(branches).map(n => ({
+    ...n, id: ids.get(n.id)!, parent: n.parent === null ? parent : ids.get(n.parent)!,
+    created: time, updated: time
+  }));
+  const next = { ...board, revision: uid(), nodes: board.nodes.concat(copies) };
+  validate(next);
+  return next;
+}

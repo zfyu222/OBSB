@@ -58,6 +58,7 @@ export class GraphViewport {
   private down: EventListener = event => {
     const e = event as PointerEvent, target = e.target as HTMLElement;
     if (target.closest('input,textarea,select,button:not([data-map-title]),a,[contenteditable="true"]')) return;
+    if (e.button === 2) this.contextUntil = 0;
     if (e.pointerType === 'touch') {
       this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (this.pointers.size === 2) {

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import { TaskView, Modal, Notice, MarkdownRenderer, NodeDraft, newNode, emptyBoard, TaskStore, CURRENT, upsert } from '../.test-build/view.mjs';
+import { Menu, TaskView, Modal, Notice, MarkdownRenderer, NodeDraft, newNode, emptyBoard, TaskStore, CURRENT, upsert } from '../.test-build/view.mjs';
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window), cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window) });
 const tick = () => new Promise(resolve => setTimeout(resolve, 25));
@@ -692,4 +692,37 @@ test('Ctrl-click multi-select deletes whole selected subtrees in one undoable op
   key(view.contentEl.querySelector('.obsb-task-stage'), 'z', { ctrlKey: true }); await tick();
   const current = await plugin.store.load(); assert.equal(current.nodes.length, 3); assert.ok(current.nodes.some(n => n.id === area.id));
   await view.onClose(); view.contentEl.remove();
+});
+
+test('node menu preserves multi-selection, clones branches once, validates destinations and undoes in one step', async () => {
+  const { view, area } = await setup();
+  const menu = id => {
+    const card = view.stage.querySelector(`[data-node-id="${id}"]`);
+    assert.ok(card);
+    const event = new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    card.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, true);
+    return Menu.last;
+  };
+  try {
+    const child = view.tree.children.get(area.id)[0], task = view.nodes.find(n => n.title === '任务1');
+    await view.selectMany([area.id, child.id], area.id);
+    menu(child.id).get('复制分支').run(); await view.actions;
+    assert.equal(menu(task.id).get('粘贴为子节点').disabled, true);
+    menu(area.id).get('粘贴为子节点').run(); await view.actions;
+    assert.equal(view.nodes.length, 5);
+    const copy = view.tree.byId.get(view.selected);
+    assert.equal(copy.parent, area.id);
+    assert.equal(copy.notes, area.notes);
+    assert.notEqual(copy.id, area.id);
+    const clonedChild = view.tree.children.get(copy.id)[0];
+    assert.notEqual(clonedChild.id, child.id);
+    assert.equal(clonedChild.title, child.title);
+    await view.undo(); assert.equal(view.nodes.length, 3);
+    await view.undo(true); assert.equal(view.nodes.length, 5);
+    view.mode = 'list'; view.draw();
+    menu(task.id).get('复制分支').run(); await view.actions;
+    assert.equal(view.branches.length, 1);
+    assert.equal(view.branches[0].title, task.title);
+  } finally { await view.onClose(); view.contentEl.remove(); }
 });

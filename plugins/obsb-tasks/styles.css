@@ -106,3 +106,25 @@
   .obsb-task-detail { max-width:100%; width:100%; max-height:42%; border-left:0; border-top:1px solid var(--background-modifier-border); padding:8px; }
   .obsb-task-toolbar button { min-height:32px; }
 }
+
+/* Theme-aware surfaces, without changing measured node or virtual row sizes. */
+.obsb-tasks > .obsb-task-toolbar:first-child {
+  padding:6px; border-radius:10px; background:var(--background-secondary);
+}
+.obsb-tasks :is(.obsb-task-toolbar,.obsb-task-map-controls) button {
+  border-radius:7px; box-shadow:none;
+}
+.obsb-tasks :is(.obsb-task-toolbar,.obsb-task-map-controls) button:not(.is-active):not(:disabled):hover {
+  color:var(--text-accent); background:var(--background-modifier-hover);
+}
+.obsb-tasks .obsb-task-detail { background:var(--background-secondary); border-radius:10px; }
+.obsb-tasks .obsb-task-detail h3 { font-size:var(--font-ui-medium); margin-bottom:12px; }
+.obsb-tasks .obsb-task-row:hover { background:var(--background-modifier-hover); }
+.obsb-tasks .obsb-task-row.is-selected {
+  background:var(--background-modifier-active-hover); box-shadow:inset 3px 0 var(--interactive-accent);
+}
+.obsb-tasks .obsb-core-node { border-radius:6px; }
+.obsb-tasks .obsb-core-node:not(.is-selected):hover { background:var(--background-modifier-hover); }
+.obsb-tasks .obsb-core-node.is-selected {
+  background:color-mix(in srgb, var(--interactive-accent) 9%, var(--background-primary));
+}

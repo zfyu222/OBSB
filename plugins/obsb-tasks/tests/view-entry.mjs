@@ -7,4 +7,4 @@ export { GraphCanvas } from '../src/graph-canvas';
 export { GraphViewport, zoomCamera } from '../src/graph-viewport';
 export { TaskHistory } from '../src/task-history';
 export { TaskStore, CURRENT } from '../src/store';
-export { Modal, Notice, MarkdownRenderer } from 'obsidian';
+export { Menu, Modal, Notice, MarkdownRenderer } from 'obsidian';
