@@ -1,4 +1,5 @@
 import { type App, Component, ItemView, MarkdownRenderer, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, requireApiVersion } from 'obsidian';
+import { answerMarkdown, wrapAnswerTables } from './answer-markdown';
 import { TurnActivity } from './activity';
 import { ChatMenus, commands, icon } from './chat-ui';
 import { copyMessage } from './clipboard';
@@ -957,9 +958,12 @@ class ChatView extends ItemView {
     const epoch = this.epoch;
     const component = new Component(); this.addChild(component);
     rows.push(component);
-    const rendered = document.createElement('div');
-    try { await MarkdownRenderer.render(this.app, text, rendered, source, component); }
-    catch { rendered.setText(text); rendered.addClass('obsb-prompt'); }
+    const rendered = log.ownerDocument.createElement('div');
+    rendered.addClass('markdown-rendered');
+    try {
+      await MarkdownRenderer.render(this.app, answerMarkdown(text), rendered, source, component);
+      wrapAnswerTables(rendered);
+    } catch { rendered.setText(text); rendered.addClass('obsb-prompt'); }
     if (epoch !== this.epoch || this.closed) return;
     const follow = this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 80;
     preview?.remove();

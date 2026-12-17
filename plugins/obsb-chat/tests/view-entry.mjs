@@ -16,3 +16,4 @@ export { checkUpdates, scheduleUpdates, verifyBundle } from '../src/updates.ts';
 export { TFile, TFolder } from 'obsidian';
 import { TFile } from 'obsidian';
 export const createMockFile = path => new TFile(path);
+export { answerMarkdown, wrapAnswerTables } from '../src/answer-markdown';

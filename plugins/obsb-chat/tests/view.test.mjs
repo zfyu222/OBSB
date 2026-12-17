@@ -1151,3 +1151,49 @@ test('记住上次使用的运行位置、订阅和模型，重开与切换时�
     Platform.isMobile = previousMobile;
   }
 });
+
+test('reply tables separate from prose only when the delimiter matches, outside code', async () => {
+  const { answerMarkdown } = await import('../.test-build/main.mjs');
+  const table = '| 方案 | 兼容性 | 复杂度 | 预测效果 |\n| --- | :--- | ---: | :---: |\n| 快照同步 | 低 | 一 | 中 |';
+  const heading = '**4. 四种方案对比**（笔记内容）';
+  const input = heading + '\n' + table;
+  const expected = heading + '\n\n' + table;
+  assert.equal(answerMarkdown(input), expected);
+  assert.equal(answerMarkdown(expected), expected);
+  assert.equal(answerMarkdown(input.replaceAll('\n', '\r\n')), expected.replaceAll('\n', '\r\n'));
+  assert.equal(answerMarkdown('标题\na \\| b | c\n--- | ---'), '标题\n\na \\| b | c\n--- | ---');
+  for (const example of [table, '说明\na | b\n--- | --- | ---', '说明\na | b\n正文 | 示例',
+    '说明\n    a | b\n    --- | ---', '~~~md\n' + input + '\n~~~', '````md\n```\n' + input + '\n````']) {
+    assert.equal(answerMarkdown(example), example);
+  }
+});
+
+test('new answers and history share the table fix while retaining original copy text', async () => {
+  const { view } = await setup();
+  const answer = '方案对比\n| A | B |\n| --- | --- |\n| 1 | 2 |';
+  const expected = answer.replace('对比\n', '对比\n\n');
+  const copies = [];
+  const original = view.messageBody.bind(view);
+  view.messageBody = (role, text, ...rest) => {
+    if (role === 'assistant') copies.push(text);
+    return original(role, text, ...rest);
+  };
+  try {
+    await view.renderMessage('assistant', answer);
+    await view.displayHistory([{question:'对比', answer}]);
+    const bodies = [...view.log.querySelectorAll('.obsb-assistant .obsb-body .markdown-rendered')];
+    assert.deepEqual(bodies.slice(-2).map(el => el.textContent), [expected, expected]);
+    assert.deepEqual(copies, [answer, answer]);
+  } finally { await view.onClose(); }
+});
+
+test('scroll containers preserve native table markup and link handlers', async () => {
+  const { wrapAnswerTables } = await import('../.test-build/main.mjs');
+  const root = document.createElement('div');
+  root.innerHTML = '<p>标题</p><table><tr><td><a>引用</a></td></tr></table><p>后文</p>';
+  const link = root.querySelector('a');
+  wrapAnswerTables(root); wrapAnswerTables(root);
+  assert.equal(root.querySelectorAll('.obsb-table-scroll').length, 1);
+  assert.equal(root.querySelector('.obsb-table-scroll > table a'), link);
+  assert.equal(root.querySelector('.obsb-table-scroll').tabIndex, 0);
+});
