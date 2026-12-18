@@ -56,13 +56,24 @@ export function createApi(store, runner, syncPort, syncHost, install) {
   const onboarding = signup(store, install, active);
   const sessions = new Map();
   const nightly = new Map();
+  const completedTurns = new Map();
   const previews = new Map();
   // Two native HTTP requests may arrive out of order on mobile networks.
   // Keep early cancellations scoped to their request and device.
   const earlyStops = new Map();
+  function saveCompletedTurn(key, entry) {
+    if (completedTurns.size >= 256) completedTurns.delete(completedTurns.keys().next().value);
+    completedTurns.set(key, entry);
+  }
   function disconnect(id, device) {
     sync.check();
-    for (const task of tasks(id)) if (!device || device === task.device) task.controller.abort();
+    for (const task of tasks(id)) if (!device || device === task.device) {
+      task.controller.abort();
+      task.wake?.();
+    }
+    for (const [key, entry] of completedTurns) {
+      if (entry.owner === id && (!device || entry.device === device)) completedTurns.delete(key);
+    }
     void runner.release?.(id, device);
     if (!device) for (const [key, session] of sessions) if (session.owner === id) sessions.delete(key);
   }
@@ -79,11 +90,17 @@ export function createApi(store, runner, syncPort, syncHost, install) {
     for (const [device, job] of nightly) {
       if (job.until < Date.now()) nightly.delete(device);
     }
+    for (const [key, entry] of completedTurns) {
+      if (entry.until < Date.now() || !store.auth(entry.token)) completedTurns.delete(key);
+    }
     for (const [device, stop] of earlyStops) {
       if (stop.until < Date.now()) earlyStops.delete(device);
     }
     for (const group of active.values()) for (const task of group) {
-      if (!store.auth(task.token)) task.controller.abort();
+      if (!store.auth(task.token)) {
+        task.controller.abort();
+        task.wake?.();
+      }
     }
   }, 1000).unref();
 
@@ -393,42 +410,68 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
       return send(res, 202, { stopping: true });
     }
     check(route === 'POST /v1/turn', 404, '接口不存在');
-    const data = await body(req, ['agent', 'model', 'question', 'chatId', 'requestId', 'watch', 'offset']);
+    const data = await body(req, ['agent', 'model', 'question', 'chatId', 'requestId', 'watch', 'offset', 'async']);
     // Obsidian requestUrl buffers each HTTP response. Read only new characters
     // alongside the original POST. Watching can never start or retry a turn.
     if ('watch' in data || 'offset' in data) {
       const { watch, offset } = data;
       check(Object.keys(data).length === 2 && validId(watch) && Number.isSafeInteger(offset) && offset >= 0);
+      const doneKey = device + ':' + watch;
+      const finishedEntry = () => {
+        const entry = completedTurns.get(doneKey);
+        return entry && entry.owner === id && entry.device === device && entry.token === token && entry.until >= Date.now()
+          ? entry : null;
+      };
+      const replyFinished = entry => {
+        if (entry.status === 200) return send(res, 200, { requestId: watch, offset, delta: '', running: false, ...entry.body });
+        return send(res, entry.status, entry.body);
+      };
+      const done = finishedEntry();
+      if (done) return replyFinished(done);
       const task = tasks(id).find(t => t.device === device && t.requestId === watch);
       const allowed = () => task && active.get(id)?.has(task) && task.device === device && task.token === token &&
-        task.requestId === watch && typeof task.partial === 'string' && !task.controller.signal.aborted;
+        task.requestId === watch && typeof task.partial === 'string' && (task.detached || !task.controller.signal.aborted);
       check(allowed(), 404, '任务未运行');
       check(offset <= task.partial.length);
       // A phase may have changed before the first poll or between polls.
-      // Return it immediately, then long-poll until text or a new phase arrives.
+      // Return it immediately, then long-poll until text, a new phase, or completion arrives.
       if (offset === task.partial.length && task.reported === task.events.length) {
-        check(!task.wake, 409, '已有请求等待回答');
+        if (task.wake) {
+          if (task.detached) task.wake();
+          else check(false, 409, '已有请求等待回答');
+        }
         await new Promise(resolve => {
           const finish = () => {
             clearTimeout(timer);
             res.off('close', finish);
-            task.controller.signal.removeEventListener('abort', finish);
-            task.wake = undefined;
+            if (!task.detached) task.controller.signal.removeEventListener('abort', finish);
+            if (task.wake === finish) task.wake = undefined;
             resolve();
           };
           const timer = setTimeout(finish, 2500);
           task.wake = finish;
-          task.controller.signal.addEventListener('abort', finish, { once: true });
+          if (!task.detached) task.controller.signal.addEventListener('abort', finish, { once: true });
           res.once('close', finish);
         });
       }
+      if (res.destroyed) return;
       check(store.auth(token), 401, '设备已撤权');
+      const completed = finishedEntry();
+      if (completed) return replyFinished(completed);
       check(allowed(), 404, '任务未运行');
       task.reported = task.events.length;
-      return send(res, 200, { requestId: watch, offset, delta: task.partial.slice(offset), events: task.events });
+      return send(res, 200, {
+        requestId: watch,
+        offset,
+        delta: task.partial.slice(offset),
+        events: task.events,
+        ...(task.detached ? { running: true } : {})
+      });
     }
-    const { agent, model = '', question, chatId, requestId } = data;
+    const { agent, model = '', question, chatId, requestId, async: detached = false } = data;
+    check(typeof detached === 'boolean');
     check(requestId === undefined || validId(requestId));
+    if (detached) check(validId(requestId) && !question.trimStart().startsWith('/'));
     check(store.auth(token), 401, '请重新登录');
     check(typeof question === 'string' && question.trim() && question.length <= 32000);
     if (requestId && earlyStops.get(device + requestId)?.until > Date.now()) {
@@ -485,13 +528,69 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
       })();
       return send(res, 202, job.result);
     }
-    const task = { controller, token, device, requestId, key, exclusive, slot, events: [], reported: 0 };
+    const task = { controller, token, device, requestId, key, exclusive, slot, detached, events: [], reported: 0 };
     const started = Date.now();
     const activity = kind => {
       if (signal.aborted || !phases.has(kind) || task.events.at(-1)?.kind === kind || task.events.length >= 96) return;
       task.events.push({ kind, seq: task.events.length + 1, ms: Math.max(0, Date.now() - started) });
       task.wake?.();
     };
+    const executeTurn = async onDelta => {
+      try {
+        const result = await runner.turn({ owner: id, agent, model, question, ...chat, device, chatKey: key, slot,
+          authorized: () => !!store.auth(token) && !signal.aborted,
+          signal, onDelta, activity: onDelta && activity });
+        store.accountUsage(id, agent, model, result.usage);
+        if (!store.auth(token)) return { status: 401, body: { error: '设备已撤权' } };
+        if (signal.aborted) return { status: 409, body: { code: 'stopped', error: '任务已停止', events: task.events } };
+        const { text, cached, resumed, cursor } = result;
+        if (typeof text !== 'string' || !text.trim()) return { status: 502, body: { error: 'Agent 未返回回答' } };
+        const pair = { question: question.slice(0, 6000), answer: text.slice(0, 6000) };
+        store.save(id, key, { cursor: cursor ? { ...cursor, slot } : null, history: [...chat.history.slice(-5), pair] });
+        return { status: 200, body: { chatId: key, text, resumed, cached, events: onDelta ? task.events : undefined } };
+      } catch (error) {
+        if (error instanceof HttpError) return { status: error.status, body: { error: error.message } };
+        if (!store.auth(token)) return { status: 401, body: { error: '设备已撤权' } };
+        if (signal.aborted) return { status: 409, body: { code: 'stopped', error: '任务已停止', events: task.events } };
+        if (error.code === 'OBSB_LOGIN_REQUIRED') return { status: 503, body: { error: '请管理员检查服务器 CLI 登录和网络' } };
+        if (error.code === 'write_conflict' || error.code === 'unsupported_change') return { status: 409, body: { code: error.code } };
+        if (['agent_format','agent_steps','agent_timeout','agent_incomplete'].includes(error.code)) {
+          return { status: error.code === 'agent_timeout' ? 504 : 502,
+            body: { code: error.code, events: task.events, elapsed: Math.max(0, Date.now() - started) } };
+        }
+        return { status: 502, body: { error: 'Agent 调用失败，请检查运行环境' } };
+      }
+    };
+    if (detached) {
+      if (res.destroyed) return;
+      // A crash or cancellation may leave an uncommitted CLI turn on disk.
+      if (chatId) store.save(id, key, { cursor: null, history: chat.history });
+      const onDelta = text => {
+        if (signal.aborted || typeof text !== 'string' || !text || task.partial.length + text.length > 512000) return;
+        if (!task.partial) activity('writing');
+        task.partial += text;
+        task.wake?.();
+      };
+      task.partial = '';
+      activity('accepted');
+      const finish = start(id, task);
+      // Mobile apps may be suspended or change networks mid-turn. Keep detached
+      // turns running server-side until finished, explicitly stopped, or revoked.
+      void (async () => {
+        let outcome = { status: 502, body: { error: 'Agent 调用失败，请检查运行环境' } };
+        try { outcome = await executeTurn(onDelta); }
+        finally {
+          if (store.auth(token) && outcome.status !== 401) {
+            saveCompletedTurn(device + ':' + requestId, {
+              owner: id, device, token, requestId, until: Date.now() + 3600000, ...outcome
+            });
+          }
+          finish();
+          task.wake?.();
+        }
+      })();
+      return send(res, 202, { requestId, chatId: key, running: true, events: task.events });
+    }
     const finish = start(id, task);
     const cancel = () => controller.abort();
     res.once('close', cancel);
@@ -535,29 +634,8 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
         task.wake?.();
       } : undefined;
       if (onDelta) { task.partial = ''; activity('accepted'); }
-      const result = await runner.turn({ owner: id, agent, model, question, ...chat, device, chatKey: key, slot,
-        authorized: () => !!store.auth(token) && !signal.aborted,
-        signal, onDelta, activity: onDelta && activity });
-      store.accountUsage(id, agent, model, result.usage);
-      check(store.auth(token), 401, '设备已撤权');
-      if (signal.aborted) return send(res, 409, { code: 'stopped', error: '任务已停止' });
-      const { text, cached, resumed, cursor } = result;
-      check(typeof text === 'string' && text.trim(), 502, 'Agent 未返回回答');
-      const pair = { question: question.slice(0, 6000), answer: text.slice(0, 6000) };
-      store.save(id, key, { cursor: cursor ? { ...cursor, slot } : null, history: [...chat.history.slice(-5), pair] });
-      send(res, 200, { chatId: key, text, resumed, cached, events: onDelta ? task.events : undefined });
-    } catch (error) {
-      if (error instanceof HttpError) throw error;
-      check(store.auth(token), 401, '设备已撤权');
-      if (signal.aborted) return send(res, 409, { code: 'stopped', error: '任务已停止' });
-      if (error.code === 'OBSB_LOGIN_REQUIRED') throw new HttpError(503, '请管理员检查服务器 CLI 登录和网络');
-      if (error.code === 'write_conflict' || error.code === 'unsupported_change') return conflict(error.code);
-      if (['agent_format','agent_steps','agent_timeout','agent_incomplete'].includes(error.code)) {
-        return send(res, error.code === 'agent_timeout' ? 504 : 502, {
-          code: error.code, events: task.events, elapsed: Math.max(0,Date.now()-started)
-        });
-      }
-      throw new HttpError(502, 'Agent 调用失败，请检查运行环境');
+      const outcome = await executeTurn(onDelta);
+      return send(res, outcome.status, outcome.body);
     } finally {
       res.off('close', cancel);
       finish();
@@ -573,7 +651,11 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
   server.once('close', () => { clearInterval(expire); void runner.close?.(); });
   server.cancelAll = () => {
     sessions.clear(); sync.cancel();
-    for (const group of active.values()) for (const task of group) task.controller.abort();
+    completedTurns.clear();
+    for (const group of active.values()) for (const task of group) {
+      task.controller.abort();
+      task.wake?.();
+    }
   };
   return server;
 }

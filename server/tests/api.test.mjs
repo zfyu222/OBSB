@@ -431,6 +431,115 @@ test('停止先到时只取消本设备对应的请求，不运行 CLI', async t
   assert.equal((await turn(a.token, 'ok', { requestId: randomUUID() })).status, 200);
 });
 
+test('异步普通对话在客户端断开轮询后继续完成，可幂等取回结果，仍支持停止与撤权', async t => {
+  const { alice, login, request, turn, runner } = await setup(t);
+  const a = await login(alice), b = await login(alice, 'desktop');
+  assert.equal((await turn(a.token, 'missing id', { async: true })).status, 400);
+  assert.equal((await turn(a.token, '/history', { requestId: randomUUID(), async: true })).status, 400);
+
+  let release, activeCall;
+  runner.turn = data => new Promise((resolve, reject) => {
+    activeCall = data;
+    data.activity('read');
+    release = () => resolve({ text: '后台完成的答案', cached: 9, cursor: null, resumed: false });
+    data.signal.addEventListener('abort', () => reject(Error('stopped')));
+  });
+
+  const requestId = randomUUID();
+  const accepted = await turn(a.token, '切后台问题', { requestId, async: true });
+  assert.equal(accepted.status, 202);
+  assert.equal(accepted.data.running, true);
+  assert.equal(accepted.data.requestId, requestId);
+  const chatId = accepted.data.chatId;
+  for (let i = 0; !activeCall && i < 100; i++) await pause(10);
+
+  // First watch returns current events; then client disconnects a long-poll watch.
+  const firstWatch = await request('turn', a.token, { watch: requestId, offset: 0 });
+  assert.equal(firstWatch.status, 200);
+  assert.equal(firstWatch.data.running, true);
+  assert.deepEqual(firstWatch.data.events.map(e => e.kind), ['accepted', 'read']);
+  assert.equal((await request('turn', b.token, { watch: requestId, offset: 0 })).status, 404);
+
+  const dropCtrl = new AbortController();
+  const dropped = request('turn', a.token, { watch: requestId, offset: 0 }, 'POST', dropCtrl.signal);
+  await pause(30);
+  dropCtrl.abort();
+  await assert.rejects(dropped, { name: 'AbortError' });
+  await pause(30);
+  assert.equal(activeCall.signal.aborted, false);
+
+  // A reconnecting client wakes a stale watch instead of getting locked out with 409.
+  const stale = request('turn', a.token, { watch: requestId, offset: 0 });
+  await pause(20);
+  activeCall.onDelta('增量');
+  const fresh = await request('turn', a.token, { watch: requestId, offset: 0 });
+  assert.equal((await stale).status, 200);
+  assert.equal(fresh.status, 200);
+  assert.equal(fresh.data.running, true);
+  assert.equal(fresh.data.delta, '增量');
+
+  // Task completes while no client is connected; reconnecting client fetches authoritative answer idempotently.
+  release();
+  await pause(20);
+  const finished = await request('turn', a.token, { watch: requestId, offset: 2 });
+  assert.equal(finished.status, 200);
+  assert.equal(finished.data.running, false);
+  assert.equal(finished.data.chatId, chatId);
+  assert.equal(finished.data.text, '后台完成的答案');
+  assert.equal(finished.data.cached, 9);
+  const repeat = await request('turn', a.token, { watch: requestId, offset: 2 });
+  assert.equal(repeat.status, 200);
+  assert.equal(repeat.data.text, '后台完成的答案');
+  assert.equal((await request('turn', b.token, { watch: requestId, offset: 0 })).status, 404);
+  const history = await request('chats/' + chatId, b.token);
+  assert.equal(history.status, 200);
+  assert.equal(history.data[0].answer, '后台完成的答案');
+
+  // Explicit stop aborts detached task and returns 409 stopped on watch.
+  const stopId = randomUUID();
+  activeCall = undefined;
+  assert.equal((await turn(a.token, '可停止', { requestId: stopId, async: true })).status, 202);
+  for (let i = 0; !activeCall && i < 100; i++) await pause(10);
+  assert.equal((await request('turn', a.token, { watch: stopId, offset: 0 })).status, 200);
+  const waitingStop = request('turn', a.token, { watch: stopId, offset: 0 });
+  await pause(20);
+  assert.equal((await request('stop', a.token, { requestId: stopId })).status, 202);
+  const stopped = await waitingStop;
+  assert.equal(stopped.status, 409);
+  assert.equal(stopped.data.code, 'stopped');
+  assert.equal(activeCall.signal.aborted, true);
+
+  // Structured server errors propagate through watch with status and progress events.
+  const failId = randomUUID();
+  runner.turn = async data => {
+    data.activity('correctFormat');
+    throw Object.assign(Error('private'), { code: 'agent_timeout' });
+  };
+  assert.equal((await turn(a.token, '超时', { requestId: failId, async: true })).status, 202);
+  await pause(20);
+  const timedOut = await request('turn', a.token, { watch: failId, offset: 0 });
+  assert.equal(timedOut.status, 504);
+  assert.equal(timedOut.data.code, 'agent_timeout');
+  assert.ok(timedOut.data.events.some(e => e.kind === 'correctFormat'));
+
+  // Device revocation aborts running detached task and purges completed results.
+  const revId = randomUUID();
+  runner.turn = data => new Promise((_, reject) => {
+    activeCall = data;
+    data.signal.addEventListener('abort', () => reject(Error('revoked')));
+  });
+  activeCall = undefined;
+  assert.equal((await turn(a.token, '撤权', { requestId: revId, async: true })).status, 202);
+  for (let i = 0; !activeCall && i < 100; i++) await pause(10);
+  assert.equal((await request('turn', a.token, { watch: revId, offset: 0 })).status, 200);
+  const watchingRevoke = request('turn', a.token, { watch: revId, offset: 0 });
+  await pause(20);
+  assert.equal((await request('devices/' + a.device, b.token, undefined, 'DELETE')).status, 200);
+  assert.equal((await watchingRevoke).status, 401);
+  assert.equal(activeCall.signal.aborted, true);
+  assert.equal((await request('turn', a.token, { watch: requestId, offset: 0 })).status, 401);
+});
+
 test('Linux 容器内并发读写、原生会话恢复、切换模型和运行中撤权', {
   skip: process.env.OBSB_DOCKER_TEST !== '1', timeout: 90000
 }, async t => {

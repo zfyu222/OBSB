@@ -27,7 +27,13 @@ function endpoint(raw: string): string {
 
 type Events = { events?: { seq: number; kind: string; ms: number }[] };
 export class ServerError extends Error {
-  constructor(readonly status: number, message: string, readonly stopped = false, readonly progress?: Events) { super(message); }
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly stopped = false,
+    readonly progress?: Events,
+    readonly transient = false
+  ) { super(message); }
 }
 
 async function api<T>(base: string, path: string, token: string, body?: unknown, method = body ? 'POST' : 'GET'): Promise<T> {
@@ -47,8 +53,9 @@ async function api<T>(base: string, path: string, token: string, body?: unknown,
       503: '请管理员检查服务器 CLI 的订阅登录和网络'
     };
     if (path === 'turn' && (status === 502 || status === 504)) {
-      let detail: Events & { code?: string; elapsed?: number } = {};
-      try { detail = JSON.parse(response.text) ?? {}; } catch { /* Gateway errors may be HTML. */ }
+      let detail: Events & { code?: string; elapsed?: number; error?: string } = {};
+      let parsed = false;
+      try { detail = JSON.parse(response.text) ?? {}; parsed = true; } catch { /* Gateway errors may be HTML. */ }
       const reason = new Map([
         ['agent_format','模型未按约定格式返回指令，格式修正未成功'],
         ['agent_steps','本轮操作次数已达上限，请缩小检索范围'],
@@ -60,13 +67,25 @@ async function api<T>(base: string, path: string, token: string, body?: unknown,
           ? '（服务器用时 ' + (detail.elapsed! / 1000).toFixed(1) + ' 秒）' : '';
         throw new ServerError(status, reason + elapsed, false, { events: detail.events });
       }
+      if (!parsed) {
+        throw new ServerError(
+          status,
+          status === 504 ? '服务器连接超时，请核对执行结果后再重试' : messages[502],
+          false,
+          undefined,
+          true
+        );
+      }
       if (status === 504) throw new ServerError(status, '服务器连接超时，请核对执行结果后再重试');
     }
     if (status === 409) {
       if (path === 'livesync') throw new ServerError(409, '同步库未确认空白或已有其他来源，无法自动合并，原笔记已保留');
-      let code: string | undefined;
-      try { code = JSON.parse(response.text)?.code; } catch { /* never display proxy HTML */ }
-      if (code === 'stopped') throw new ServerError(409, '任务已停止，问题已保留', true);
+      let detail: (Events & { code?: string }) | undefined;
+      try { detail = JSON.parse(response.text); } catch { /* never display proxy HTML */ }
+      const code = detail?.code;
+      if (code === 'stopped') {
+        throw new ServerError(409, '任务已停止，问题已保留', true, detail?.events ? { events: detail.events } : undefined);
+      }
       if (path === 'turn') {
         const reason = new Map([
           ['sync_starting','同步服务正在启动或切换，请稍后再发送'],
@@ -207,14 +226,17 @@ export class ServerAccount {
   releases() { return this.call<{ packages: Release[] }>('releases'); }
   release(hash: string) { return this.call<Bundle>('releases/' + hash); }
   syncStatus = '';
+  watchTimeoutMs = 15000;
+  watchOfflineLimitMs = 120000;
   devices() { return this.call<Device[]>('devices'); }
   async revoke(id: string) {
     if (!validId(id)) throw new Error('设备编号无效');
     await this.call('devices/' + id, undefined, 'DELETE');
     if (id === this.binding?.device) this.forget();
   }
-  async turn(data: Turn, onDelta?: (text: string) => void, activity?: Activity) {
+  async turn(data: Turn, onDelta?: (text: string) => void, activity?: Activity, signal?: AbortSignal) {
     type Progress = Reply & Events & { running?: boolean; requestId?: string };
+    type WatchReply = Progress & { requestId: string; offset: number; delta: string };
     let seq = 0;
     const update = (part: Events) => {
       if (!Array.isArray(part?.events)) return;
@@ -225,35 +247,14 @@ export class ServerAccount {
       }
     };
     const device = this.binding?.device;
-    let finished = false;
-    let timer: number | undefined;
-    let offset = 0, watchFailures = 0;
-    const watch = async () => {
-      if (finished || this.binding?.device !== device) return;
-      try {
-        const part = await this.call<Events & { requestId: string; offset: number; delta: string }>('turn', { watch: data.requestId, offset });
-        if (finished || part.requestId !== data.requestId || part.offset !== offset || typeof part.delta !== 'string') return;
-        update(part);
-        if (part.delta) {
-          offset += part.delta.length;
-          onDelta?.(part.delta);
-        }
-        watchFailures = 0;
-        timer = window.setTimeout(watch, 100);
-      } catch (error) {
-        // Resume only the read-only progress watch, never submit the turn twice.
-        if (!finished && this.binding?.device === device && ++watchFailures <= 3 &&
-            !(error instanceof ServerError && error.status === 401))
-          timer = window.setTimeout(watch, 350 * watchFailures);
-      }
-    };
-    if (onDelta && !data.question.trimStart().startsWith('/')) timer = window.setTimeout(watch, 150);
+    const isCommand = data.question.trimStart().startsWith('/');
+    const payload = !isCommand && data.requestId ? { ...data, async: true } : data;
     let reply: Progress;
-    try { reply = await this.call<Progress>('turn', data); }
+    try { reply = await this.call<Progress>('turn', payload); }
     catch (error) {
       if (error instanceof ServerError && error.progress && this.binding?.device === device) update(error.progress);
       throw error;
-    } finally { finished = true; window.clearTimeout(timer); }
+    }
     update(reply);
     if (data.question === '/run-nightly') {
       while (reply?.running === true && reply.requestId === data.requestId && this.binding?.device === device) {
@@ -263,6 +264,102 @@ export class ServerAccount {
       }
       if (reply?.requestId !== data.requestId || this.binding?.device !== device || reply.running !== false)
         throw new Error('无法确认当前整理任务，请检查整理日志');
+    } else if (!isCommand && reply?.running === true && reply.requestId === data.requestId) {
+      const isHidden = () => typeof document !== 'undefined' && document.hidden === true;
+      const waitWake = (ms: number) => new Promise<void>(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          window.clearTimeout(id);
+          signal?.removeEventListener('abort', finish);
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
+          if (typeof window !== 'undefined') window.removeEventListener('online', finish);
+          resolve();
+        };
+        const onVisible = () => { if (!isHidden()) finish(); };
+        const id = window.setTimeout(finish, ms);
+        signal?.addEventListener('abort', finish, { once: true });
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+        if (typeof window !== 'undefined') window.addEventListener('online', finish);
+      });
+      const resumeWake = Symbol('resume');
+      const watchOnce = (currentOffset: number) => new Promise<WatchReply>((resolve, reject) => {
+        let settled = false;
+        const startedAt = Date.now();
+        const cleanup = () => {
+          window.clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onResume);
+          if (typeof window !== 'undefined') window.removeEventListener('online', onResume);
+        };
+        const settle = (ok: boolean, value: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (ok) resolve(value as WatchReply);
+          else reject(value);
+        };
+        const onAbort = () => settle(false, new Error('已停止'));
+        const onResume = () => {
+          if (!isHidden() && Date.now() - startedAt > 3500) settle(false, resumeWake);
+        };
+        const timer = window.setTimeout(() => settle(false, new Error('轮询超时')), this.watchTimeoutMs);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onResume);
+        if (typeof window !== 'undefined') window.addEventListener('online', onResume);
+        void this.call<WatchReply>('turn', { watch: data.requestId, offset: currentOffset }).then(
+          value => settle(true, value),
+          error => settle(false, error)
+        );
+      });
+      let offset = 0, failures = 0, foregroundOfflineSince = 0;
+      while (reply.running === true) {
+        if (signal?.aborted) throw new Error('已停止');
+        if (this.binding?.device !== device) throw new Error('设备授权已变更');
+        try {
+          const part = await watchOnce(offset);
+          if (signal?.aborted) throw new Error('已停止');
+          if (this.binding?.device !== device) throw new Error('设备授权已变更');
+          if (part.requestId !== data.requestId || part.offset !== offset || typeof part.delta !== 'string') {
+            throw new Error('服务器会话返回异常');
+          }
+          failures = 0;
+          foregroundOfflineSince = 0;
+          update(part);
+          if (part.delta) {
+            offset += part.delta.length;
+            onDelta?.(part.delta);
+          }
+          if (part.running === false) {
+            reply = part;
+            break;
+          }
+          await waitWake(100);
+        } catch (error) {
+          if (signal?.aborted || this.binding?.device !== device) throw error;
+          if (error === resumeWake) continue;
+          if (error instanceof ServerError) {
+            if (error.progress) update(error.progress);
+            if (!error.transient) {
+              if (error.status === 404) {
+                throw new ServerError(404, '服务器未找到当前任务，请先检查笔记与最近对话后再决定是否重试');
+              }
+              throw error;
+            }
+          }
+          failures++;
+          if (!isHidden()) {
+            if (!foregroundOfflineSince) foregroundOfflineSince = Date.now();
+            if (failures >= 10 && Date.now() - foregroundOfflineSince >= this.watchOfflineLimitMs) {
+              throw new Error('与 OBSB 服务器连接中断，后台任务可能仍在运行，请稍后在最近对话或笔记中核对结果');
+            }
+          } else {
+            foregroundOfflineSince = 0;
+          }
+          await waitWake(Math.min(5000, (isHidden() ? 1000 : 400) * failures));
+        }
+      }
     }
     if (!validId(reply?.chatId) || (data.chatId && data.chatId !== reply.chatId) ||
       typeof reply.text !== 'string' || !reply.text.trim()) throw new Error('服务器会话返回异常');

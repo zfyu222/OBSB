@@ -1095,7 +1095,7 @@ class ChatView extends ItemView {
       const reply = agent
         ? await this.plugin.local.turn(this.app.vault, agent, question, request.signal, { ...this.chat, ...personal, model: this.model.value }, onDelta, activity)
         : await this.plugin.account.turn({ agent: this.remoteAgent.value, model: this.model.value, question,
-          requestId, chatId: this.chatId }, onDelta, activity);
+          requestId, chatId: this.chatId }, onDelta, activity, request.signal);
       if (this.closed || epoch !== this.epoch) return;
       if (request.signal.aborted) throw new Error('已停止');
       const other = background();

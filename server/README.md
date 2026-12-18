@@ -115,9 +115,9 @@ export OBSB_AGENT_IMAGE=obsb-agent:fixture
 | GET `/v1/devices` | 仅列出本账号有效设备。 |
 | DELETE `/v1/devices/<设备ID>` | 撤销本人的指定设备，清除该设备的服务端对话状态，终止运行中任务。已写入的内容不会回滚。 |
 | GET `/v1/agents` | 当前镜像可启动的工具、版本和模型列表。共享 CodeBuddy 在公共登录环境中查询支持的模型，手工配置优先。ready 为 false 时管家禁止发送。就绪要求 NAS 公共 CLI 登录检查通过且配置了专用网络，不保证订阅额度、授权有效期或实际网络连通。 |
-| POST `/v1/turn` | 首次发送 `{"agent":"codex","model":"","question":"问题"}`，返回 chatId、text、resumed 和 cached。新管家每轮另带唯一 UUID 字段 requestId，后续带上同一 chatId。model 留空沿用默认模型，cached 为 null 表示未知。 |
+| POST `/v1/turn` | 首次发送 `{"agent":"codex","model":"","question":"问题"}`，同步调用返回 chatId、text、resumed 和 cached。新管家普通对话另带唯一 UUID 字段 requestId 及 `"async":true`，服务端校验后立即返回 HTTP 202（`running:true`）并在后台持续运行，客户端切后台或临时断网不中止任务；后续带上同一 chatId。model 留空沿用默认模型，cached 为 null 表示未知。 |
 | GET `/v1/chats` 和 `/v1/chats/<id>` | 仅返回当前账号的非空会话标题列表（按更新时间倒序）或最近 6 轮问答。标题来自最早保留的问题。无权读取的会话返回 404。需同步更新 HTTPS 转发脚本。 |
-| POST `/v1/turn` 读取增量 | 原设备在请求尚未结束时另发 `{"watch":"当前请求的 UUID","offset":0}`，返回 requestId、offset、delta 和 events。下次偏移加上 delta 的 JS 字符串长度。有新步骤时可立即返回空正文，否则最多等待 2.5 秒。同一任务只允许一个挂起的读取。撤权、停止或结束后不再提供增量，完整答案和会话以原请求为准。 |
+| POST `/v1/turn` 读取增量与结果 | 原设备发送 `{"watch":"当前请求的 UUID","offset":0}`，返回 requestId、offset、delta 和 events（异步模式附带 `running`）。下次偏移加上 delta 的 JS 字符串长度。有新步骤时可立即返回空正文，否则最多等待 2.5 秒。异步任务完成后结果保留一小时，再次轮询返回 `running:false` 及完整回答，停止或失败返回对应状态码与执行记录；撤权立即清除。 |
 | 执行记录 `events` | 增量和最终回答均可附带本轮累计的记录，最多 96 条。客户端按 seq 去重，kind 为允许展示的操作类别，ms 为相对服务端本轮开始的毫秒数。记录不包含命令或工具输出。 |
 | POST `/v1/stop` | 发送 `{"requestId":"当前请求的 UUID"}`。只停止本设备对应的任务，接受时返回 202。原请求终止后返回 409，code 为 `stopped`。若停止请求先到，短暂记住该设备的取消编号，避免迟到的发送启动任务。 |
 

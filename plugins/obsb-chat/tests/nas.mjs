@@ -58,8 +58,18 @@ async function environment(t, docker = false) {
     await once(api, 'close');
     store.close(); await rm(dir, { recursive: true, force: true });
   });
-  const requestUrl = async ({ url: target, headers, method, body }) => {
+  let intercept;
+  const requestUrl = async options => {
+    const { url: target, headers, method, body } = options;
     assert.ok(target.startsWith(url + '/v1/'));
+    if (intercept) {
+      const overridden = await intercept(options, async () => {
+        requests.push({ path: target.slice(url.length), method, body: body && JSON.parse(body) });
+        const response = await fetch(target, { method, headers, body });
+        return { status: response.status, text: await response.text() };
+      });
+      if (overridden !== undefined) return overridden;
+    }
     requests.push({ path: target.slice(url.length), method, body: body && JSON.parse(body) });
     const response = await fetch(target, { method, headers, body });
     return { status: response.status, text: await response.text() };
@@ -109,7 +119,7 @@ async function environment(t, docker = false) {
     const send = async text => { view.input.value = text; await view.send(); };
     return { app, plugin, view, login, send, saved: () => saved, local, secrets };
   }
-  return { alice, store, calls, requests, device, url, runner };
+  return { alice, store, calls, requests, device, url, runner, setIntercept: fn => { intercept = fn; } };
 }
 
 test('旧版手机读取新版桌面写入的偏好和个人规则，回退后沿用授权', {
@@ -324,7 +334,8 @@ test('桌面和手机连接同一服务端，令牌独立，模型切换、上�
   assert.match(calls[1].question, /小段/);
   assert.equal(calls[1].model, 'three');
   assert.match(b.view.status.textContent, /缓存读取 12/);
-  assert.deepEqual(Object.keys(requests.at(-1).body).sort(), ['agent','chatId','model','question','requestId']);
+  const followUp = requests.findLast(r => r.body?.question?.startsWith('追问'));
+  assert.deepEqual(Object.keys(followUp.body).sort(), ['agent','async','chatId','model','question','requestId']);
   button(b.view.contentEl, '新对话').click();
   await until(() => !b.view.chatId);
   await b.send('第二次');
@@ -706,4 +717,65 @@ test('手机在出错时补齐服务端阶段，区分指令格式、等待超�
     assert.equal(requests.filter(r=>r.body?.question===code).length,1);
     assert.equal(d.view.input.value,code);
   }
+});
+
+test('手机切后台断网和半开轮询不中断服务器回答，切回前台自动取回结果且不卡死', async t => {
+  const { device, runner, requests, setIntercept } = await environment(t);
+  const d = await device(true);
+  await d.login();
+  d.plugin.account.watchTimeoutMs = 150;
+  let finish, activeCall;
+  runner.turn = data => new Promise(resolve => {
+    activeCall = data;
+    data.activity('search');
+    finish = () => {
+      data.activity('edit');
+      resolve({ text: '切后台期间写好的游戏创意卡片', cached: 6, cursor: null, resumed: false });
+    };
+  });
+  let outage = 0, hangOnce = true;
+  setIntercept(async options => {
+    const body = options.body ? JSON.parse(options.body) : null;
+    if (body?.watch) {
+      if (hangOnce) {
+        hangOnce = false;
+        return new Promise(() => {});
+      }
+      if (outage > 0) {
+        outage--;
+        throw new Error('network suspended');
+      }
+    }
+  });
+  t.after(() => {
+    setIntercept(null);
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+  });
+
+  const pending = d.send('加一个游戏创意卡片');
+  await until(() => !!activeCall);
+  // Simulate app moving to background while network is suspended and a watch hangs.
+  Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+  outage = 4;
+  await pause(80);
+  assert.equal(activeCall.signal.aborted, false);
+  finish();
+  await pause(250);
+  // Return to foreground: polling wakes immediately and renders the completed answer.
+  Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+  outage = 0;
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  await pending;
+  assert.match(d.view.log.textContent, /切后台期间写好的游戏创意卡片/);
+  assert.match(d.view.log.textContent, /调用编辑工具/);
+  assert.equal(requests.filter(r => r.body?.question === '加一个游戏创意卡片').length, 1);
+
+  // If server loses the task (404 on watch), client stops waiting instead of ticking forever.
+  setIntercept(async options => {
+    const body = options.body ? JSON.parse(options.body) : null;
+    if (body?.watch) return { status: 404, text: JSON.stringify({ error: '任务未运行' }) };
+  });
+  runner.turn = () => new Promise(() => {});
+  await assert.rejects(d.send('服务端重启场景'), /服务器未找到当前任务/);
+  assert.equal(d.view.sendButton.disabled, false);
 });
