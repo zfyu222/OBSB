@@ -130,7 +130,7 @@ sh preview.sh restore-backup alice before-switch recovered
 ```
 
 - `test-restore` 使用合成数据。验收实际订阅的 `verify-nightly` 只在临时目录处理随机笔记，会消耗已登录 CLI 的订阅用量。
-- 备份位于数据卷 `server/backups/<用户ID>/<备份名>/`，包含 Git bundle、暂存差异、成功基准、InBox、Raw、Drived、Assets 和个人 Skills。附件只按字节复制并核对 SHA-256。备份名不可重复。验证命令在独立临时目录还原，完成后清理。回迁不会覆盖非空目标。
+- 备份位于数据卷 `server/backups/<用户ID>/<备份名>/`，包含 Git bundle、暂存差异、成功基准、InBox、Raw、Drived、Assets 和个人 Skills。若存在 `template/`、根目录非隐藏 Markdown、`.gitignore` 或 `.livesync/ignore`，也一并保留。附件只按字节复制并核对 SHA-256。备份名不可重复。验证命令在独立临时目录还原，完成后清理。回迁不会覆盖非空目标。
 - 旧版独立 Git 库迁移时，在离线受信副本上执行 `python3 -I -B tools/account_archive.py legacy --root <新版数据根> --owner <目标账号ID> --vault <旧库> --state <包含nightly-state.json的目录> --archive <新归档路径>`。用相同的 root、owner 和 archive 先执行 `verify`，核对成功后对新账号执行 `restore`，再开通同步。缺少基准或基准不属于该库历史时先停止并找回状态。勿对现用库直接操作。
 - 上述文件与源数据在同一个卷上，需要纳入独立的受保护备份。归档不含 Obsidian 配置、设备凭据、服务器订阅登录、SQLite 账号和偏好、LiveSync 连接设置及 CouchDB 数据。整机灾备需另行保护这些服务状态，恢复到新账号后需要重新授权和配对。勿公开归档，勿将备份放入同步目录。
 - 管家自身无法启动时，可直接访问 `/install/previous.zip` 下载上一个不同版本。管理员用 `sh preview.sh rollback-manager` 离线切换推荐版本并隔离故障版本，之后从 `/install/obsb-chat.zip` 获取回退包。已装故障版的设备退出 Obsidian 后覆盖管家的三个发行文件，保留其他文件，再启动客户端。回退不更改独立插件或公共工程。高于被隔离版本的修复版可正常更新。

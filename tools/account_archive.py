@@ -20,6 +20,12 @@ from nightly_orchestrator import (NightlyError, exclusive_lock, git,
                                   previous_successful_baseline, save_baseline)
 
 ROOTS = ("InBox", "Raw", "Drived", "Assets")
+CONTENT_DIRS = (*ROOTS, "template")
+POLICY_FILES = (".gitignore", ".livesync/ignore")
+
+
+def root_note(name):
+    return not name.startswith(".") and Path(name).suffix.lower() == ".md"
 
 
 def require(ok):
@@ -54,16 +60,19 @@ def inventory(folder):
 
 
 def sources(vault, skills):
-    for name in ROOTS:
+    for name in CONTENT_DIRS:
         folder = vault / name
-        if folder.exists():
+        if folder.exists() or folder.is_symlink():
             for path in files(folder):
                 require(".git" not in path.relative_to(folder).parts)
                 yield path, "vault/" + path.relative_to(vault).as_posix()
-    ignore = vault / ".gitignore"
-    if ignore.exists():
-        require(ignore.is_file() and ignore.resolve() == ignore and ignore.stat().st_nlink == 1)
-        yield ignore, "vault/.gitignore"
+    # Preserve tracked ignore rules, never the LiveSync database or device settings.
+    policies = [vault / name for name in POLICY_FILES]
+    notes = [p for p in vault.iterdir() if root_note(p.name)]
+    for path in policies + notes:
+        if path.exists() or path.is_symlink():
+            require(path.is_file() and path.resolve() == path and path.stat().st_nlink == 1)
+            yield path, "vault/" + path.relative_to(vault).as_posix()
     if skills:
         for path in files(skills):
             yield path, "skills/" + path.relative_to(skills).as_posix()
@@ -136,7 +145,7 @@ def restore(root, owner, archive, source_owner=None):
     marker = state / "new-vault"
     require(list(state.iterdir()) == [marker] and marker.resolve() == marker and marker.read_text() == owner)
     require(not any(skills.iterdir()))
-    require(all(p.name in ROOTS and p.is_dir() and p.resolve() == p and not any(p.iterdir())
+    require(all(p.name in CONTENT_DIRS and p.is_dir() and p.resolve() == p and not any(p.iterdir())
                 for p in vault.iterdir()))
     require(not (root / "server" / "livesync" / (owner + ".json")).exists())
     with exclusive_lock(state), tempfile.TemporaryDirectory(dir=root) as temp:
@@ -167,7 +176,9 @@ def restore(root, owner, archive, source_owner=None):
             parts = Path(key).parts
             require(".git" not in parts and len(parts) >= 2)
             if parts[0] == "vault":
-                require(parts[1] in ROOTS or key == "vault/.gitignore")
+                require((len(parts) >= 3 and parts[1] in CONTENT_DIRS)
+                        or (len(parts) == 2 and root_note(parts[1]))
+                        or key[6:] in POLICY_FILES)
                 target = fresh.joinpath(*parts[1:])
             else:
                 require(parts[0] == "skills")

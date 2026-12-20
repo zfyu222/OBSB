@@ -94,9 +94,23 @@ class Recovery(unittest.TestCase):
         head = git(old,"rev-parse","HEAD").stdout.strip()
         save_baseline(state,head)
         (old / "Raw/pending.md").write_text("legacy")
+        (old / "template").mkdir()
+        (old / ".livesync").mkdir()
+        (old / ".livesync/profile.json").write_text("not archived")
+        (old / ".hidden.md").write_text("not archived")
+        extra = {"template/模板.md": "template", "未命名.md": "", ".livesync/ignore": "**/@eaDir/**"}
+        for name, body in extra.items():
+            (old / name).write_text(body, encoding="utf-8")
+        git(old, "add", "--", ".livesync/ignore")
+        git(old, "commit", "-m", "Track sync ignore policy")
+        head = git(old,"rev-parse","HEAD").stdout.strip()
         target, got, runtime, _ = self.empty("new")
         export(target,self.owner,self.archive,(old,state,None))
         restore(target,self.owner,self.archive)
+        for name, body in extra.items():
+            self.assertEqual((got / name).read_text(encoding="utf-8"), body)
+        self.assertFalse((got / ".livesync/profile.json").exists())
+        self.assertFalse((got / ".hidden.md").exists())
         self.assertEqual(git(got,"rev-parse","HEAD").stdout.strip(),head)
         self.assertEqual(git(got,"symbolic-ref","HEAD").stdout.strip(),"refs/heads/master")
         self.assertEqual(raw_candidates(got,head,snapshot_visible_state(got)),["Raw/pending.md"])
