@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { checkUpdates, scheduleUpdates, provisionSync, setupFolders, Platform } from '../.test-build/main.mjs';
+import { checkUpdates, installedUpdatedAt, installedVersions, scheduleUpdates, provisionSync, setupFolders, Platform } from '../.test-build/main.mjs';
 
 test('目录初始化只执行一次，保留用户路径，名称冲突时不更改配置', async () => {
   const config = { newFileLocation:'root', newFileFolderPath:'/', attachmentFolderPath:'/' };
@@ -177,4 +177,39 @@ test('启动和每小时只检查一次，自更新跳过重复检查，卸载�
     stop();
     assert.equal(timers.size, 0);
   } finally { [window.setInterval,window.clearInterval] = orig; }
+});
+
+test('强制刷新：同版本也重装管家、任务和思维导图，LiveSync 与个人数据不动', async () => {
+  const old = Platform.isMobile;
+  Platform.isMobile = true;
+  try {
+    const f = fixture();
+    await f.run();
+    f.installed.length = 0;
+    await f.run();
+    assert.deepEqual(f.installed, ['sync']);
+    f.installed.length = 0;
+    const writes = [];
+    const adapter = f.app.vault.adapter, write = adapter.write;
+    adapter.write = async (path, value) => { writes.push(path); return write(path, value); };
+    const status = await checkUpdates(f.app, f.account, () => true, async () => f.installed.push('sync'), () => false, true);
+    assert.match(status, /已强制刷新/);
+    assert.deepEqual(f.installed, ['obsb-tasks', 'obsidian-enhancing-mindmap', 'sync', 'obsb-chat']);
+    assert.ok(writes.includes('.obsidian/plugins/obsb-tasks/main.js'));
+    assert.ok(!writes.some(path => path.includes('obsidian-livesync')));
+    assert.equal(f.data.get('.obsidian/plugins/obsb-tasks/data.json'), 'personal');
+    assert.equal(f.host.plugins['obsb-chat'].manifest.version, '0.3.0-beta.2');
+  } finally { Platform.isMobile = old; }
+});
+
+test('插件信息列出版本和最后更新时间', async () => {
+  const f = fixture();
+  const mtime = Date.UTC(2026, 11, 23, 5, 0, 0);
+  f.app.vault.adapter.stat = async path => f.data.has(path) ? { mtime, ctime: mtime, size: 1, type: 'file' } : null;
+  const rows = installedVersions(f.app);
+  assert.deepEqual(rows.find(r => r.id === 'obsb-chat'), { id: 'obsb-chat', name: 'AI 管家', text: '0.3.0-beta.1 · 运行中' });
+  assert.equal(rows.find(r => r.id === 'obsidian-enhancing-mindmap').text, '未安装');
+  assert.deepEqual(await installedUpdatedAt(f.app), { 'obsb-chat': mtime, 'obsb-tasks': mtime });
+  f.app.vault.adapter.stat = async () => { throw Error('unsupported'); };
+  assert.deepEqual(await installedUpdatedAt(f.app), {});
 });

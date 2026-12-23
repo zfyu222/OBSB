@@ -11,7 +11,7 @@ import { provisionSync } from './livesync';
 import { Preferences, shortcuts, type Shortcut } from './preferences';
 import { PersonalSkills } from './skills';
 import { DeveloperMode } from './developer';
-import { checkUpdates, installedVersions, scheduleUpdates } from './updates';
+import { checkUpdates, installedUpdatedAt, installedVersions, scheduleUpdates } from './updates';
 import { chatUri, noteTarget } from './protocol';
 
 const VIEW = 'obsb-chat';
@@ -53,6 +53,8 @@ export default class ObsbChatPlugin extends Plugin {
   private chatQueued = false;
   private unloaded = false;
   updateStatus = '启动时及每小时自动检查 NAS 推荐版本';
+  updating = false;
+  runUpdate?: (force?: boolean) => Promise<void>;
   private saveQueue: Promise<void> = Promise.resolve();
   async onload(): Promise<void> {
     this.account = new ServerAccount(this.app);
@@ -87,20 +89,28 @@ export default class ObsbChatPlugin extends Plugin {
       this.register(this.preferences.start());
       this.register(this.personal.start());
       if (reloading) void sync();
-      this.register(scheduleUpdates(this.app, this.account, async () => {
+      const runUpdate = async (force = false) => {
+        if (this.updating) return;
+        this.updating = true;
         let configured = false;
-        await this.developer.refreshRole();
         try {
-          this.updateStatus = '正在核对 NAS 推荐版本…';
-          this.updateStatus = await checkUpdates(this.app, this.account, requireApiVersion,
-            async () => { configured = true; await sync(); }, () => this.unloaded);
-          this.app.saveLocalStorage('obsb-last-update-v1', Date.now());
-          if (this.updateStatus.startsWith('已安装')) new Notice(this.updateStatus);
-        } catch {
-          this.updateStatus = '更新未完成，将在下次例行检查时重试';
-        }
-        if (!configured && !this.unloaded && this.account.loggedIn) await sync();
-      }, reloading));
+          await this.developer.refreshRole();
+          try {
+            this.updateStatus = force ? '正在从 NAS 强制刷新…' : '正在核对 NAS 推荐版本…';
+            this.updateStatus = await checkUpdates(this.app, this.account, requireApiVersion,
+              async () => { configured = true; await sync(); }, () => this.unloaded, force);
+            this.app.saveLocalStorage('obsb-last-update-v1', Date.now());
+            if (this.updateStatus.startsWith('已安装')) new Notice(this.updateStatus);
+          } catch (error) {
+            this.updateStatus = force
+              ? '强制刷新未完成' + (error instanceof Error && error.message ? '：' + error.message : '') + '，可稍后重试'
+              : '更新未完成，将在下次例行检查时重试';
+          }
+          if (!configured && !this.unloaded && this.account.loggedIn) await sync();
+        } finally { this.updating = false; }
+      };
+      this.runUpdate = runUpdate;
+      this.register(scheduleUpdates(this.app, this.account, () => runUpdate(), reloading));
     });
     this.addCommand({ id: 'configure-sync', name: '配置笔记同步', callback: () => sync(true) });
     if (!Platform.isMobile) this.addCommand({ id: 'sync-personal-skills', name: '同步个人 Skills', callback: async () => {
@@ -1252,7 +1262,26 @@ class ChatSettings extends PluginSettingTab {
     const last = this.app.loadLocalStorage('obsb-last-update-v1');
     this.containerEl.createEl('p', { text: this.plugin.updateStatus });
     if (typeof last === 'number') this.containerEl.createEl('small', { text: '上次检查 ' + new Date(last).toLocaleString() });
-    for (const [name, text] of installedVersions(this.app)) new Setting(this.containerEl).setName(name).setDesc(text);
+    for (const row of installedVersions(this.app)) {
+      const setting = new Setting(this.containerEl).setName(row.name).setDesc(row.text);
+      void installedUpdatedAt(this.app).then(times => {
+        const at = times[row.id];
+        if (at && setting.settingEl.isConnected) setting.setDesc(row.text + ' · 最后更新 ' + new Date(at).toLocaleString());
+      });
+    }
+    new Setting(this.containerEl).setName('强制刷新插件')
+      .setDesc('立即从 NAS 重新下载并安装推荐版本的插件（版本相同也会重装），不等每小时的例行检查。个人设置和 LiveSync 配置保留。管家自身更新时会自动重新加载。')
+      .addButton(button => button.setButtonText('强制刷新').onClick(async () => {
+        const { plugin } = this;
+        if (!plugin.runUpdate) { new Notice('插件尚未就绪，请稍后重试'); return; }
+        if (!plugin.account.loggedIn) { new Notice('请先在「账号与设备」中登录 OBSB 服务器'); return; }
+        if (plugin.updating) { new Notice('正在检查更新，请稍后重试'); return; }
+        button.setDisabled(true);
+        new Notice('正在从 NAS 强制刷新…');
+        await plugin.runUpdate(true);
+        new Notice(plugin.updateStatus);
+        if (this.containerEl.isConnected) this.display();
+      }));
     if (!Platform.isMobile) {
       const installed = this.app.loadLocalStorage('obsb-core-installed-v1');
       new Setting(this.containerEl).setName('桌面 Core').setDesc(this.plugin.developer.selected

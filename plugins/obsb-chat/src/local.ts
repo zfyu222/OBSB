@@ -39,11 +39,11 @@ export function restoreCore(app: App) {
   const saved = app.loadLocalStorage?.(installedKey);
   installedRoot = typeof saved === 'string' ? destination(saved)?.root : undefined;
 }
-export function managedCore(app: App, hash: string) {
+export function managedCore(app: App, hash: string, force = false) {
   if (sourceRoot !== undefined) return false;
   const dest = destination(hash);
   if (!dest) return false;
-  return app.loadLocalStorage?.(installedKey) !== hash || !dest.fs.existsSync(dest.path.join(dest.root, 'cli.mjs'));
+  return force || app.loadLocalStorage?.(installedKey) !== hash || !dest.fs.existsSync(dest.path.join(dest.root, 'cli.mjs'));
 }
 export function installCore(app: App, files: Record<string, string>, hash: string) {
   const dest = destination(hash);

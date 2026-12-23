@@ -16,16 +16,33 @@ type Host = {
   enablePluginAndSave(id: string): Promise<unknown>;
 };
 type UpdateApp = App & { plugins: Host; obsbReloading?: boolean };
+export type InstalledRow = { id: string; name: string; text: string };
 const lastUpdate = 'obsb-last-update-v1';
-export function installedVersions(app: App) {
+const names: Record<string, string> = { [chat]: 'AI 管家', 'obsb-tasks': '任务管理',
+  'obsidian-enhancing-mindmap': '思维导图', [live]: 'LiveSync' };
+export function installedVersions(app: App): InstalledRow[] {
   const host = (app as UpdateApp).plugins;
-  const names: Record<string, string> = { [chat]: 'AI 管家', 'obsb-tasks': '任务管理',
-    'obsidian-enhancing-mindmap': '思维导图', [live]: 'LiveSync' };
   return Object.entries(names).map(([id, name]) => {
     const active = host.plugins[id]?.manifest.version;
     const saved = host.manifests[id]?.version;
-    return [name, active ? active + ' · 运行中' : saved ? saved + ' · 未启用' : '未安装'];
+    return { id, name, text: active ? active + ' · 运行中' : saved ? saved + ' · 未启用' : '未安装' };
   });
+}
+
+// Last update time = last modification time of the installed main.js, which is
+// rewritten whenever the plugin is installed, updated or force-refreshed.
+export async function installedUpdatedAt(app: App): Promise<Record<string, number>> {
+  const host = (app as UpdateApp).plugins;
+  const result: Record<string, number> = {};
+  for (const id of Object.keys(names)) {
+    const manifest = host.manifests[id];
+    if (!manifest) continue;
+    try {
+      const stat = await app.vault.adapter.stat((manifest.dir ?? app.vault.configDir + '/plugins/' + id) + '/main.js');
+      if (stat && stat.mtime > 0) result[id] = stat.mtime;
+    } catch { /* time is informational only */ }
+  }
+  return result;
 }
 function requireValid(value: unknown): asserts value {
   if (!value) throw new Error('组件校验失败');
@@ -108,8 +125,11 @@ async function install(app: UpdateApp, pack: Bundle) {
   }
 }
 
+// force: reinstall the NAS recommended build of every managed plugin even when the
+// installed version is equal or newer. LiveSync is never replaced (it keeps the
+// encrypted binding), and developer-mode / custom Core directories stay untouched.
 export async function checkUpdates(base: App, account: ServerAccount, compatible: (min: string) => boolean,
-  ready: () => Promise<void>, disposed: () => boolean) {
+  ready: () => Promise<void>, disposed: () => boolean, force = false) {
   const app = base as UpdateApp;
   const binding = account.binding;
   const current = () => !disposed() && account.loggedIn && account.binding === binding;
@@ -127,14 +147,14 @@ export async function checkUpdates(base: App, account: ServerAccount, compatible
     if (!compatible(item.minAppVersion)) { skipped.push(id); continue; }
     if (id === live) requireValid(item.version === '1.0.30');
     if (id === core) {
-      if (!managedCore(app, item.sha256)) continue;
+      if (!managedCore(app, item.sha256, force)) continue;
     } else {
       const installed = app.plugins.manifests[id];
-      if (installed && compare(installed.version, item.version) >= 0) {
-        if (id === live && installed.version !== item.version) skipped.push(id);
+      if (id === live && installed) {
+        if (installed.version !== item.version) skipped.push(id);
         continue;
       }
-      if (id === live && installed) { skipped.push(id); continue; }
+      if (installed && !force && compare(installed.version, item.version) >= 0) continue;
     }
     requireValid(current());
     const pack = await account.release(item.sha256);
@@ -156,7 +176,7 @@ export async function checkUpdates(base: App, account: ServerAccount, compatible
     base.saveLocalStorage?.(lastUpdate, Date.now());
   }
   const changed = plan.map(p => p.pack.id + ' ' + p.pack.version);
-  return (changed.length ? '已安装或更新 ' + changed.join('、') : '已核对 NAS 推荐版本') +
+  return (changed.length ? (force ? '已强制刷新 ' : '已安装或更新 ') + changed.join('、') : '已核对 NAS 推荐版本') +
     (skipped.length ? ' · 暂不兼容 ' + skipped.join('、') : '');
 }
 
