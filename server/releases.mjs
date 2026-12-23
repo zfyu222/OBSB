@@ -70,7 +70,8 @@ async function download(url, max, binary = false) {
 }
 async function upstream(id, get) {
   const repo = sources[id];
-  const suffix = id === live ? '/tags/1.0.30' : '?per_page=10';
+  // GitHub may return a new release mid-list instead of first; sort all candidates by semver.
+  const suffix = id === live ? '/tags/1.0.30' : '?per_page=100';
   const info = JSON.parse(await get('https://api.github.com/repos/' + repo + '/releases' + suffix, 2000000));
   const candidates = (Array.isArray(info) ? info : [info]).filter(r => !r.draft && semver.test(r.tag_name) &&
     (!r.prerelease || id === 'obsidian-enhancing-mindmap'));

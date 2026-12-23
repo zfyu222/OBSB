@@ -35,7 +35,7 @@ async function fixture(t) {
       assets.push({ name, browser_download_url: url, digest: 'sha256:' + hash(data), size: data.length });
     }
     responses.set('https://api.github.com/repos/' + repo + '/releases' +
-      (repo.startsWith('vrtmrz') ? '/tags/1.0.30' : '?per_page=10'), JSON.stringify({ assets, tag_name: tag }));
+      (repo.startsWith('vrtmrz') ? '/tags/1.0.30' : '?per_page=100'), JSON.stringify({ assets, tag_name: tag }));
   }
   const tasks = (v, error) => set('zfyu222/obsb-tasks', 'obsb-tasks', v, error);
   tasks('0.3.14');
