@@ -8,6 +8,7 @@ export { chatUri } from '../src/protocol.ts';
 export { avoidChatOverlays } from '../src/mobile-layout.ts';
 export { provisionSync, setupFolders } from '../src/livesync.ts';
 export { Preferences } from '../src/preferences.ts';
+export { Bookmarks, mergeBookmarkLists, validBookmarkItems } from '../src/bookmarks.ts';
 export { PersonalSkills } from '../src/skills.ts';
 export { DeveloperMode } from '../src/developer.ts';
 export { managedCore, selectSource, installCore } from '../src/local.ts';

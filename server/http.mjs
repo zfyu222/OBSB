@@ -40,6 +40,35 @@ async function body(req, allowed) {
   return value;
 }
 
+function validBookmarkItems(items) {
+  const maxItems = 500;
+  const maxDepth = 16;
+  const banned = new Set(['__proto__', 'constructor', 'prototype']);
+  let count = 0;
+  const isPlain = v => !!v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every(k => !banned.has(k));
+  const checkList = (list, depth) => {
+    if (!Array.isArray(list) || depth > maxDepth) return false;
+    for (const item of list) {
+      if (++count > maxItems || !isPlain(item)) return false;
+      if (typeof item.type !== 'string' || !item.type || item.type.length > 32) return false;
+      if ('ctime' in item && (typeof item.ctime !== 'number' || !Number.isFinite(item.ctime) || item.ctime < 0)) return false;
+      if ('title' in item && (typeof item.title !== 'string' || item.title.length > 1024)) return false;
+      for (const field of ['path', 'subpath', 'query', 'url']) {
+        if (field in item && (typeof item[field] !== 'string' || item[field].length > 4096)) return false;
+      }
+      if ('options' in item && !isPlain(item.options)) return false;
+      if (item.type === 'group') {
+        if (!checkList(item.items, depth + 1)) return false;
+      } else if ('items' in item) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!checkList(items, 0)) return false;
+  return Buffer.byteLength(JSON.stringify(items), 'utf8') <= 100 * 1024;
+}
+
 export function createApi(store, runner, syncPort, syncHost, install) {
   const sync = liveSync(store, syncPort, syncHost);
   const releases = releaseStore(store.root);
@@ -352,6 +381,14 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
         ['enter', 'modifier', 'button'].includes(values.sendKey));
       check(store.savePreferences(id, revision, values), 409, '偏好已变更，请重新同步');
       return send(res, 200, { revision: revision + 1, values });
+    }
+    if (route === 'GET /v1/bookmarks') return send(res, 200, store.bookmarks(id));
+    if (route === 'POST /v1/bookmarks') {
+      const { revision, items } = await body(req, ['revision', 'items']);
+      check(store.auth(token), 401, '请重新登录');
+      check(Number.isSafeInteger(revision) && revision >= 0 && validBookmarkItems(items));
+      check(store.saveBookmarks(id, revision, items), 409, '书签已变更，请重新同步');
+      return send(res, 200, { revision: revision + 1, items });
     }
     const optionalPlugins = new Set(['obsb-tasks']);
     if (route === 'GET /v1/plugins') return send(res, 200, store.plugins(id));

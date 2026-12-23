@@ -42,6 +42,7 @@ export function openStore(directory) {
     'CREATE TABLE IF NOT EXISTS administrators(owner TEXT PRIMARY KEY REFERENCES users(id));' +
     "CREATE TABLE IF NOT EXISTS account_holds(owner TEXT PRIMARY KEY REFERENCES users(id),state TEXT NOT NULL CHECK(state IN ('disabled','deleted')),changed INTEGER NOT NULL);" +
     'CREATE TABLE IF NOT EXISTS preferences(owner TEXT PRIMARY KEY REFERENCES users(id),revision INTEGER NOT NULL,prefs TEXT NOT NULL);' +
+    'CREATE TABLE IF NOT EXISTS bookmarks(owner TEXT PRIMARY KEY REFERENCES users(id),revision INTEGER NOT NULL,items TEXT NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS user_plugins(owner TEXT PRIMARY KEY REFERENCES users(id),revision INTEGER NOT NULL,plugins TEXT NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS sync_origins(owner TEXT PRIMARY KEY REFERENCES users(id),source TEXT NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS usage_totals(owner TEXT REFERENCES users(id),agent TEXT,model TEXT,metric TEXT,total INTEGER NOT NULL,PRIMARY KEY(owner,agent,model,metric));' +
@@ -105,7 +106,7 @@ export function openStore(directory) {
         if (state === 'purged') {
           // Only the OBSB identity and application state. Vaults and backups are keyed by
           // immutable UUID and must never be assigned to a replacement with the same name.
-          for (const table of ['pending_sync', 'administrators', 'preferences', 'user_plugins', 'sync_origins', 'usage_totals', 'account_holds']) {
+          for (const table of ['pending_sync', 'administrators', 'preferences', 'bookmarks', 'user_plugins', 'sync_origins', 'usage_totals', 'account_holds']) {
             db.prepare('DELETE FROM ' + table + ' WHERE owner=?').run(id);
           }
           db.prepare('DELETE FROM users WHERE id=?').run(id);
@@ -251,6 +252,17 @@ export function openStore(directory) {
       const result = revision === 0
         ? db.prepare('INSERT OR IGNORE INTO preferences VALUES(?,1,?)').run(owner, json)
         : db.prepare('UPDATE preferences SET revision=revision+1,prefs=? WHERE owner=? AND revision=?').run(json, owner, revision);
+      return result.changes === 1;
+    },
+    bookmarks(owner) {
+      const row = db.prepare('SELECT revision,items FROM bookmarks WHERE owner=?').get(owner);
+      return row ? { revision: row.revision, items: JSON.parse(row.items) } : { revision: 0, items: null };
+    },
+    saveBookmarks(owner, revision, items) {
+      const json = JSON.stringify(items);
+      const result = revision === 0
+        ? db.prepare('INSERT OR IGNORE INTO bookmarks VALUES(?,1,?)').run(owner, json)
+        : db.prepare('UPDATE bookmarks SET revision=revision+1,items=? WHERE owner=? AND revision=?').run(json, owner, revision);
       return result.changes === 1;
     },
     plugins(owner) {

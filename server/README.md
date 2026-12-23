@@ -16,6 +16,10 @@
 
 登录设备通过 `GET /v1/preferences` 读取本人偏好。首次返回 `{ "revision": 0, "values": null }`。写入时向同一路径 POST 当前版本号和完整的[四项偏好](../docs/Obsidian初始化配置.md#22-livesync-与-obsb-的配置分工)。服务端从设备授权解析账号，通过 SQLite 条件写入递增版本。未知字段或非法值返回 400，撤权返回 401，过期版本返回 409，客户端重新读取并合并。更新已有预览环境时同时更新 HTTPS 转发脚本，管理服务启动时自动建表。
 
+## 书签同步
+
+登录设备通过 `GET /v1/bookmarks` 读取本人书签数组（对应 Obsidian 的 `.obsidian/bookmarks.json`）。首次返回 `{ "revision": 0, "items": null }`。写入时向同一路径 POST `{ "revision": <当前版本>, "items": [...] }`，校验节点结构、嵌套深度（最多 16 层）、总数（最多 500 项）与序列化大小（最大 100 KiB），通过 SQLite 条件写入递增版本。非法数据返回 400，撤权返回 401，过期版本返回 409，客户端重新读取并执行三方合并。与 `/v1/preferences` 分离以兼容旧版客户端。更新已有预览环境时同时更新 HTTPS 转发脚本，管理服务启动时自动建表。
+
 ## 可选插件
 
 登录设备通过 `GET /v1/plugins` 读取本人已启用的可选插件列表（当前支持 `obsb-tasks`；`obsidian-enhancing-mindmap`、`obsb-chat` 和 `obsidian-livesync` 为必选）。首次返回 `{ "revision": 0, "enabled": null }`。写入时向同一路径 POST `{ "revision": <当前版本>, "enabled": [...] }`，通过 SQLite 条件写入递增版本并按账号同步到所有设备。必选、未知或重复插件返回 400，撤权返回 401，过期版本返回 409。更新已有预览环境时同时更新 HTTPS 转发脚本，管理服务启动时自动建表。

@@ -258,6 +258,41 @@ test('通用偏好只允许本人设备按版本更新，拒绝额外字段、�
   assert.deepEqual((await call(a.token)).data, { revision: 2, values });
 });
 
+test('书签只允许本人设备按版本同步，校验结构并拒绝旧版本与已撤权设备', async t => {
+  const { alice, bob, login, request } = await setup(t);
+  const a = await login(alice), other = await login(alice), b = await login(bob);
+  const items = [
+    { type: 'file', ctime: 1000, path: 'Raw/示例.md', subpath: '#标题', title: '示例' },
+    { type: 'group', ctime: 2000, title: '分组', items: [{ type: 'folder', ctime: 2001, path: 'InBox' }] }
+  ];
+  const call = (token, body) => request('bookmarks', token, body);
+  assert.equal((await call('')).status, 401);
+  assert.deepEqual((await call(a.token)).data, { revision: 0, items: null });
+  for (const bad of [
+    null,
+    {},
+    [{ type: '' }],
+    [{ type: 'group', items: 'not-array' }],
+    [{ type: 'file', path: 123 }],
+    [{ type: 'file', items: [] }],
+    [{ type: 'file', ctime: -1 }],
+    JSON.parse('[{"type":"file","__proto__":{"polluted":true}}]')
+  ]) {
+    assert.equal((await call(a.token, { revision: 0, items: bad })).status, 400);
+  }
+  assert.equal((await call(a.token, { revision: 0, items, owner: bob.id })).status, 400);
+  const both = await Promise.all([a, other].map(d => call(d.token, { revision: 0, items })));
+  assert.deepEqual(both.map(r => r.status).sort(), [200, 409]);
+  assert.deepEqual((await call(b.token)).data, { revision: 0, items: null });
+  assert.deepEqual((await call(other.token)).data, { revision: 1, items });
+  assert.equal((await call(other.token, { revision: 1, items: [] })).data.revision, 2);
+  assert.equal((await call(a.token, { revision: 1, items })).status, 409);
+  await request('devices/' + other.device, a.token, undefined, 'DELETE');
+  assert.equal((await call(other.token)).status, 401);
+  assert.equal((await call(other.token, { revision: 2, items })).status, 401);
+  assert.deepEqual((await call(a.token)).data, { revision: 2, items: [] });
+});
+
 test('可选插件选择按账号跨设备同步，拒绝必选/未知/重复插件、旧版本与已撤权设备', async t => {
   const { alice, bob, login, request } = await setup(t);
   const a = await login(alice), other = await login(alice), b = await login(bob);

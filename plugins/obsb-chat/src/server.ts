@@ -374,6 +374,9 @@ export class ServerAccount {
   preferences(change?: { revision: number; values: unknown }) {
     return this.call<{ revision: number; values: unknown }>('preferences', change);
   }
+  bookmarks(change?: { revision: number; items: unknown }) {
+    return this.call<{ revision: number; items: unknown }>('bookmarks', change);
+  }
   plugins(change?: { revision: number; enabled: string[] }) {
     return this.call<{ revision: number; enabled: string[] | null }>('plugins', change);
   }

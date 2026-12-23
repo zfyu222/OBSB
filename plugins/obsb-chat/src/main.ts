@@ -9,6 +9,7 @@ import { closeLocalWorkers, desktopCore, names, onCoreChange, restoreCore, type 
 import { AccountModal, ServerAccount, ServerError, type Agent } from './server';
 import { provisionSync } from './livesync';
 import { Preferences, shortcuts, type Shortcut } from './preferences';
+import { Bookmarks } from './bookmarks';
 import { PersonalSkills } from './skills';
 import { DeveloperMode } from './developer';
 import { checkUpdates, installedUpdatedAt, installedVersion, installedVersions, isOptionalPlugin, optionalPluginEnabled, optionalPlugins, pendingVersion, releaseVersionMap, removePlugin, scheduleUpdates, validOptionalState, type OptionalPluginState } from './updates';
@@ -43,6 +44,7 @@ export default class ObsbChatPlugin extends Plugin {
   local = desktopCore;
   account!: ServerAccount;
   preferences!: Preferences;
+  bookmarks!: Bookmarks;
   personal!: PersonalSkills;
   developer!: DeveloperMode;
   private retrySync?: () => Promise<void>;
@@ -130,6 +132,7 @@ export default class ObsbChatPlugin extends Plugin {
   async onload(): Promise<void> {
     this.account = new ServerAccount(this.app);
     this.preferences = new Preferences(this.app, this.account);
+    this.bookmarks = new Bookmarks(this.app, this.account);
     this.personal = new PersonalSkills(this.app, this.account);
     restoreCore(this.app);
     this.developer = new DeveloperMode(this.app, this.account);
@@ -162,6 +165,7 @@ export default class ObsbChatPlugin extends Plugin {
         if (!this.account.loggedIn) { this.nasVersions = {}; this.optionalState = undefined; }
       }));
       this.register(this.preferences.start());
+      this.register(this.bookmarks.start());
       this.register(this.personal.start());
       if (reloading) void sync();
       const runUpdate = async (force = false, notify = true) => {
@@ -197,6 +201,10 @@ export default class ObsbChatPlugin extends Plugin {
     this.addCommand({ id: 'sync-preferences', name: '同步通用偏好', callback: async () => {
       await this.preferences.sync();
       new Notice(this.preferences.status);
+    } });
+    this.addCommand({ id: 'sync-bookmarks', name: '同步书签', callback: async () => {
+      await this.bookmarks.sync();
+      new Notice(this.bookmarks.status);
     } });
     const data = await this.loadData();
     this.settings = { capture: { draft: '', ...data?.capture } };
@@ -1281,8 +1289,9 @@ class ChatView extends ItemView {
 class ChatSettings extends PluginSettingTab {
   constructor(private plugin: ObsbChatPlugin) { super(plugin.app, plugin); }
   private unsubscribe?: () => void;
+  private unsubscribeBookmarks?: () => void;
   private unsubscribeSkills?: () => void;
-  hide(): void { this.unsubscribe?.(); this.unsubscribeSkills?.(); }
+  hide(): void { this.unsubscribe?.(); this.unsubscribeBookmarks?.(); this.unsubscribeSkills?.(); }
   display(): void {
     this.renderSettings(true);
   }
@@ -1292,7 +1301,7 @@ class ChatSettings extends PluginSettingTab {
       .addButton(button => button.setButtonText('账号与设备').onClick(() => this.plugin.openAccount()));
     const prefs = this.plugin.preferences;
     this.containerEl.createEl('h3', { text: '通用偏好' });
-    this.containerEl.createEl('p', { text: '登录后每分钟同步行号、可读行宽、内联标题和发送快捷键。草稿、布局及 Agent 选择仅保存在本机。' });
+    this.containerEl.createEl('p', { text: '登录后每分钟同步行号、可读行宽、内联标题、发送快捷键及书签。草稿、布局及 Agent 选择仅保存在本机。' });
     const state = new Setting(this.containerEl).setName('偏好同步')
       .addButton(button => button.setButtonText('立即同步').onClick(() => prefs.sync()));
     const controls = this.containerEl.createDiv();
@@ -1312,6 +1321,13 @@ class ChatSettings extends PluginSettingTab {
     this.unsubscribe?.();
     this.unsubscribe = prefs.subscribe(draw);
     draw();
+    const bookmarks = this.plugin.bookmarks;
+    const bookmarkState = new Setting(this.containerEl).setName('书签同步')
+      .addButton(button => button.setButtonText('立即同步').onClick(() => bookmarks.sync()));
+    const drawBookmarks = () => { bookmarkState.setDesc(bookmarks.status); };
+    this.unsubscribeBookmarks?.();
+    this.unsubscribeBookmarks = bookmarks.subscribe(drawBookmarks);
+    drawBookmarks();
     this.containerEl.createEl('h3', { text: '个人 Skills' });
     this.unsubscribeSkills?.();
     if (Platform.isMobile) {

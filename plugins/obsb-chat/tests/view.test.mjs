@@ -30,6 +30,7 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 await import('./nas.mjs');
 await import('./updates.mjs');
 await import('./preferences.mjs');
+await import('./bookmarks.mjs');
 await import('./developer.mjs');
 
 test('管理空库的加密同步，重启不重复配置，重新登录更换设备凭据，拒绝未知来源', async () => {
