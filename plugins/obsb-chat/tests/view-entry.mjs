@@ -12,7 +12,7 @@ export { PersonalSkills } from '../src/skills.ts';
 export { DeveloperMode } from '../src/developer.ts';
 export { managedCore, selectSource, installCore } from '../src/local.ts';
 export { ServerError } from '../src/server.ts';
-export { checkUpdates, installedUpdatedAt, installedVersions, scheduleUpdates, verifyBundle } from '../src/updates.ts';
+export { checkUpdates, installedUpdatedAt, installedVersion, installedVersions, pendingVersion, releaseVersionMap, scheduleUpdates, verifyBundle } from '../src/updates.ts';
 export { TFile, TFolder } from 'obsidian';
 import { TFile } from 'obsidian';
 export const createMockFile = path => new TFile(path);

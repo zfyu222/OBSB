@@ -13,20 +13,57 @@ export class Plugin extends Component {
   constructor(app) { super(); this.app = app; this.manifest = { id: 'obsb-chat' }; this.protocols = new Map(); this.commands = new Map(); }
   async loadData() { return {}; } async saveData() {}
   registerView(type, factory) { this.factory = factory; }
-  addSettingTab() {} addRibbonIcon() {} addCommand(command) { this.commands.set(command.id, command); }
+  addSettingTab(tab) { this.settingTab = tab; } addRibbonIcon() {} addCommand(command) { this.commands.set(command.id, command); }
   registerObsidianProtocolHandler(action, callback) { this.protocols.set(action, callback); }
 }
 export class ItemView extends Component {
   constructor(leaf) { super(); this.leaf = leaf; this.app = leaf.app; this.contentEl = document.createElement('div'); }
 }
-export class PluginSettingTab {}
+export class PluginSettingTab {
+  constructor(app, plugin) { this.app = app; this.plugin = plugin; this.containerEl = document.createElement('div'); }
+}
 export class Modal {
   static opened = [];
   constructor(app) { this.app = app; this.contentEl = document.createElement('div'); }
   open() { Modal.opened.push(this); document.body.append(this.contentEl); this.onOpen?.(); }
   close() { Modal.opened = Modal.opened.filter(modal => modal !== this); this.onClose?.(); this.contentEl.remove(); }
 }
-export class Setting {}
+export class Setting {
+  constructor(containerEl) {
+    this.settingEl = containerEl.createDiv('setting-item');
+    const info = this.settingEl.createDiv('setting-item-info');
+    this.nameEl = info.createDiv('setting-item-name');
+    this.descEl = info.createDiv('setting-item-description');
+    this.controlEl = this.settingEl.createDiv('setting-item-control');
+  }
+  setName(name) { this.nameEl.textContent = name; return this; }
+  setDesc(desc) { this.descEl.textContent = desc; return this; }
+  addButton(cb) {
+    const el = this.controlEl.createEl('button');
+    const btn = {
+      buttonEl: el,
+      setButtonText: text => { el.textContent = text; return btn; },
+      setDisabled: value => { el.disabled = value; return btn; },
+      onClick: handler => { el.addEventListener('click', handler); return btn; }
+    };
+    cb(btn); return this;
+  }
+  addDropdown(cb) {
+    const el = this.controlEl.createEl('select');
+    const dd = {
+      selectEl: el,
+      addOptions: opts => { for (const [k, v] of Object.entries(opts)) el.createEl('option', { value: k, text: v }); return dd; },
+      setValue: v => { el.value = v; return dd; },
+      onChange: handler => { el.addEventListener('change', () => handler(el.value)); return dd; }
+    };
+    cb(dd); return this;
+  }
+  addText(cb) {
+    const el = this.controlEl.createEl('input');
+    const text = { inputEl: el, setValue: v => { el.value = v; return text; } };
+    cb(text); return this;
+  }
+}
 export class MarkdownView {}
 export class WorkspaceLeaf {}
 export const Platform = { isMobile: false };

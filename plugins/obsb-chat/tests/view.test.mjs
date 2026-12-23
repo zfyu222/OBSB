@@ -11,6 +11,7 @@ const proto = dom.window.HTMLElement.prototype;
 proto.empty = function () { this.replaceChildren(); };
 proto.addClass = function (name) { this.classList.add(name); };
 proto.setText = function (text) { this.textContent = text; };
+proto.appendText = function (text) { this.append(document.createTextNode(text)); };
 proto.createEl = function (tag, options = {}) {
   const el = document.createElement(tag);
   if (typeof options === 'string') options = { cls: options };

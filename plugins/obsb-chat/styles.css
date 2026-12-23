@@ -179,3 +179,14 @@ body.is-mobile:has(.workspace-leaf.mod-active .workspace-leaf-content[data-type=
 .is-mobile .obsb-capture textarea { font-size: 16px; min-height: 140px; resize: none; }
 .obsb-chat .obsb-toolbar .obsb-unread { position: relative; }
 .obsb-chat .obsb-toolbar .obsb-unread::after { content: ""; position: absolute; top: 2px; right: 2px; width: 7px; height: 7px; border-radius: 50%; background: var(--interactive-accent); }
+.obsb-update-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: var(--font-ui-smaller, 11px);
+  font-weight: 500;
+  color: var(--text-accent);
+  background: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
+  vertical-align: middle;
+}

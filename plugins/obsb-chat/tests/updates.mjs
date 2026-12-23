@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { checkUpdates, installedUpdatedAt, installedVersions, scheduleUpdates, provisionSync, setupFolders, Platform } from '../.test-build/main.mjs';
+import { checkUpdates, installedUpdatedAt, installedVersion, installedVersions, pendingVersion, releaseVersionMap, scheduleUpdates, provisionSync, setupFolders, Platform } from '../.test-build/main.mjs';
 
 test('目录初始化只执行一次，保留用户路径，名称冲突时不更改配置', async () => {
   const config = { newFileLocation:'root', newFileFolderPath:'/', attachmentFolderPath:'/' };
@@ -202,14 +202,96 @@ test('强制刷新：同版本也重装管家、任务和思维导图，LiveSync
   } finally { Platform.isMobile = old; }
 });
 
-test('插件信息列出版本和最后更新时间', async () => {
+test('插件信息列出版本和最后更新时间，仅在本地落后或未安装时提示 NAS 最新版本', async () => {
   const f = fixture();
   const mtime = Date.UTC(2026, 11, 23, 5, 0, 0);
   f.app.vault.adapter.stat = async path => f.data.has(path) ? { mtime, ctime: mtime, size: 1, type: 'file' } : null;
   const rows = installedVersions(f.app);
   assert.deepEqual(rows.find(r => r.id === 'obsb-chat'), { id: 'obsb-chat', name: 'AI 管家', text: '0.3.0-beta.1 · 运行中' });
   assert.equal(rows.find(r => r.id === 'obsidian-enhancing-mindmap').text, '未安装');
+  assert.equal(installedVersion(f.app, 'obsb-chat'), '0.3.0-beta.1');
+  assert.equal(installedVersion(f.app, 'obsidian-enhancing-mindmap'), undefined);
   assert.deepEqual(await installedUpdatedAt(f.app), { 'obsb-chat': mtime, 'obsb-tasks': mtime });
   f.app.vault.adapter.stat = async () => { throw Error('unsupported'); };
   assert.deepEqual(await installedUpdatedAt(f.app), {});
+
+  assert.equal(pendingVersion('0.3.0-beta.1', '0.3.0-beta.2'), '0.3.0-beta.2');
+  assert.equal(pendingVersion('0.3.0-beta.2', '0.3.0-beta.2'), undefined);
+  assert.equal(pendingVersion('0.3.0-beta.3', '0.3.0-beta.2'), undefined);
+  assert.equal(pendingVersion(undefined, '0.3.0-beta.2'), '0.3.0-beta.2');
+  assert.equal(pendingVersion('custom', '0.3.0-beta.2'), undefined);
+  assert.equal(pendingVersion('0.3.0-beta.1', undefined), undefined);
+  assert.equal(pendingVersion('0.3.0-beta.1', 'bad'), undefined);
+
+  assert.deepEqual(
+    releaseVersionMap([
+      { id: 'obsb-chat', version: '0.3.0-beta.9', minAppVersion: '1.11.4', desktopOnly: false, sha256: 'a'.repeat(64) },
+      { id: 'bad', version: 'invalid', minAppVersion: '1.11.4', desktopOnly: false, sha256: 'b'.repeat(64) }
+    ]),
+    { 'obsb-chat': '0.3.0-beta.9' }
+  );
+});
+
+test('非强制检查更新回传 NAS 版本并跳过相同或更高版本，设置页按钮只触发非强制更新且仅落后插件显示徽标', async () => {
+  const f = fixture();
+  const seen = [];
+  await checkUpdates(f.app, f.account, () => true, async () => {}, () => false, false, v => seen.push(v));
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]['obsb-chat'], '0.3.0-beta.2');
+  f.installed.length = 0;
+  const status = await checkUpdates(f.app, f.account, () => true, async () => {}, () => false, false, v => seen.push(v));
+  assert.equal(status, '已核对 NAS 推荐版本，当前已是最新');
+  assert.deepEqual(f.installed, []);
+
+  // ChatSettings UI: badge only when behind/missing, button calls runUpdate(false, false)
+  const { default: Plugin } = await import('../.test-build/main.mjs');
+  const host = f.app.plugins;
+  host.manifests['obsb-chat'].version = '0.3.0-beta.1'; // behind 0.3.0-beta.2
+  host.plugins['obsb-chat'].manifest.version = '0.3.0-beta.1';
+  host.manifests['obsb-tasks'].version = '0.3.0-beta.2'; // equal
+  host.plugins['obsb-tasks'].manifest.version = '0.3.0-beta.2';
+  delete host.manifests['obsidian-enhancing-mindmap']; // missing -> show badge
+  delete host.plugins['obsidian-enhancing-mindmap'];
+  host.manifests['obsidian-livesync'] = { id: 'obsidian-livesync', version: '1.0.30', dir: '.obsidian/plugins/obsidian-livesync' };
+  host.plugins['obsidian-livesync'] = { manifest: host.manifests['obsidian-livesync'] };
+  const app = {
+    ...f.app,
+    loadLocalStorage: () => null,
+    saveLocalStorage: () => {},
+    vault: { ...f.app.vault, getName: () => 'test', adapter: { ...f.app.vault.adapter, stat: async () => null } },
+    workspace: {}
+  };
+  const plugin = new Plugin(app);
+  await plugin.onload();
+  plugin.account = {
+    loggedIn: true,
+    binding: { url: 'https://example.test', name: 'u', owner: 'o' },
+    releases: async () => ({ packages: f.packages })
+  };
+  plugin.preferences = { status: 'ok', conflict: null, sendKey: 'enter', subscribe: () => () => {}, sync: async () => {} };
+  plugin.personal = { status: 'ok', root: '', conflicts: [], subscribe: () => () => {}, sync: async () => {} };
+  plugin.developer = { selected: false };
+  const calls = [];
+  plugin.runUpdate = async (force, notify) => { calls.push({ force, notify }); plugin.updateStatus = '已核对 NAS 推荐版本，当前已是最新'; };
+
+  document.body.append(plugin.settingTab.containerEl);
+  try {
+    plugin.settingTab.display();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const names = [...plugin.settingTab.containerEl.querySelectorAll('.setting-item-name')].map(el => el.textContent);
+    assert.ok(names.includes('AI 管家NAS 最新 0.3.0-beta.2'));
+    assert.ok(names.includes('任务管理'));
+    assert.ok(!names.some(n => n.startsWith('任务管理NAS')));
+    assert.ok(names.includes('思维导图NAS 最新 0.3.0-beta.2'));
+    assert.ok(names.includes('LiveSync'));
+    assert.ok(!names.some(n => n.startsWith('LiveSyncNAS')));
+    const updateBtn = [...plugin.settingTab.containerEl.querySelectorAll('button')].find(b => b.textContent === '检查更新');
+    assert.ok(updateBtn, '应有「检查更新」按钮');
+    assert.ok(![...plugin.settingTab.containerEl.querySelectorAll('button')].some(b => b.textContent === '强制刷新'));
+    updateBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(calls, [{ force: false, notify: false }]);
+  } finally {
+    plugin.settingTab.containerEl.remove();
+  }
 });

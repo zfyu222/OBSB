@@ -20,6 +20,27 @@ export type InstalledRow = { id: string; name: string; text: string };
 const lastUpdate = 'obsb-last-update-v1';
 const names: Record<string, string> = { [chat]: 'AI 管家', 'obsb-tasks': '任务管理',
   'obsidian-enhancing-mindmap': '思维导图', [live]: 'LiveSync' };
+export function installedVersion(app: App, id: string): string | undefined {
+  const host = (app as UpdateApp).plugins;
+  return host.plugins[id]?.manifest.version ?? host.manifests[id]?.version;
+}
+export function releaseVersionMap(packages: Release[] | undefined): Record<string, string> {
+  const map: Record<string, string> = {};
+  if (!Array.isArray(packages)) return map;
+  for (const item of packages) {
+    if (item && typeof item.id === 'string' && typeof item.version === 'string' && version.test(item.version)) {
+      map[item.id] = item.version;
+    }
+  }
+  return map;
+}
+// Show the NAS latest version only when the local plugin is missing or behind it.
+export function pendingVersion(local: string | undefined, latest: string | undefined): string | undefined {
+  if (!latest || !version.test(latest)) return undefined;
+  if (!local) return latest;
+  if (!version.test(local)) return undefined;
+  return compare(local, latest) < 0 ? latest : undefined;
+}
 export function installedVersions(app: App): InstalledRow[] {
   const host = (app as UpdateApp).plugins;
   return Object.entries(names).map(([id, name]) => {
@@ -129,11 +150,13 @@ async function install(app: UpdateApp, pack: Bundle) {
 // installed version is equal or newer. LiveSync is never replaced (it keeps the
 // encrypted binding), and developer-mode / custom Core directories stay untouched.
 export async function checkUpdates(base: App, account: ServerAccount, compatible: (min: string) => boolean,
-  ready: () => Promise<void>, disposed: () => boolean, force = false) {
+  ready: () => Promise<void>, disposed: () => boolean, force = false,
+  onVersions?: (versions: Record<string, string>) => void) {
   const app = base as UpdateApp;
   const binding = account.binding;
   const current = () => !disposed() && account.loggedIn && account.binding === binding;
   const { packages } = await account.releases();
+  onVersions?.(releaseVersionMap(packages));
   if (!packages?.length) return 'NAS 暂无推荐版本';
   requireValid(Array.isArray(packages) && packages.length === ids.length &&
     ids.every(id => packages.filter(p => p.id === id).length === 1));
@@ -176,7 +199,9 @@ export async function checkUpdates(base: App, account: ServerAccount, compatible
     base.saveLocalStorage?.(lastUpdate, Date.now());
   }
   const changed = plan.map(p => p.pack.id + ' ' + p.pack.version);
-  return (changed.length ? (force ? '已强制刷新 ' : '已安装或更新 ') + changed.join('、') : '已核对 NAS 推荐版本') +
+  return (changed.length
+    ? (force ? '已强制刷新 ' : '已安装或更新 ') + changed.join('、')
+    : '已核对 NAS 推荐版本' + (skipped.length ? '' : '，当前已是最新')) +
     (skipped.length ? ' · 暂不兼容 ' + skipped.join('、') : '');
 }
 
