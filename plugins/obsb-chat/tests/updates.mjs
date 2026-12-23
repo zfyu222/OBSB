@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { checkUpdates, installedUpdatedAt, installedVersion, installedVersions, pendingVersion, releaseVersionMap, scheduleUpdates, provisionSync, setupFolders, Platform } from '../.test-build/main.mjs';
+import { checkUpdates, installedUpdatedAt, installedVersion, installedVersions, optionalPluginEnabled, pendingVersion, releaseVersionMap, removePlugin, scheduleUpdates, validOptionalState, provisionSync, setupFolders, Platform } from '../.test-build/main.mjs';
 
 test('目录初始化只执行一次，保留用户路径，名称冲突时不更改配置', async () => {
   const config = { newFileLocation:'root', newFileFolderPath:'/', attachmentFolderPath:'/' };
@@ -291,6 +291,102 @@ test('非强制检查更新回传 NAS 版本并跳过相同或更高版本，设
     updateBtn.click();
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.deepEqual(calls, [{ force: false, notify: false }]);
+  } finally {
+    plugin.settingTab.containerEl.remove();
+  }
+});
+
+test('可选插件按用户账号生效：未配置不自动装新、停用移除保留 data.json、重新添加恢复、强制刷新不重装已停用', async () => {
+  const f = fixture();
+  delete f.host.manifests['obsb-tasks'];
+  delete f.host.plugins['obsb-tasks'];
+  for (const k of [...f.data.keys()]) if (k.includes('/obsb-tasks/')) f.data.delete(k);
+
+  let state = { revision: 0, enabled: null };
+  f.account.plugins = async change => {
+    if (!change) return state;
+    if (change.revision !== state.revision) throw Object.assign(new Error('conflict'), { status: 409 });
+    state = { revision: state.revision + 1, enabled: [...change.enabled] };
+    return state;
+  };
+
+  assert.equal(validOptionalState(state), true);
+  assert.equal(validOptionalState({ revision: 1, enabled: ['obsb-chat'] }), false);
+  assert.equal(optionalPluginEnabled(f.app, 'obsb-tasks', state), false);
+  assert.equal(optionalPluginEnabled(f.app, 'obsidian-enhancing-mindmap', state), true);
+
+  // 未配置且未安装任务管理：检查更新只装必选（思维导图、管家），不装任务管理
+  await checkUpdates(f.app, f.account, () => true, async () => {}, () => false);
+  assert.ok(f.host.manifests['obsidian-enhancing-mindmap']);
+  assert.equal(f.host.manifests['obsb-tasks'], undefined);
+
+  // 账号启用任务管理后：检查更新自动安装
+  await f.account.plugins({ revision: 0, enabled: ['obsb-tasks'] });
+  const addedStatus = await checkUpdates(f.app, f.account, () => true, async () => {}, () => false);
+  assert.match(addedStatus, /obsb-tasks/);
+  assert.ok(f.host.manifests['obsb-tasks']);
+  f.data.set('.obsidian/plugins/obsb-tasks/data.json', '{"keep":true}');
+
+  // 账号停用任务管理后：即使 force=true 也移除三个程序文件且保留 data.json
+  await f.account.plugins({ revision: 1, enabled: [] });
+  const removedStatus = await checkUpdates(f.app, f.account, () => true, async () => {}, () => false, true);
+  assert.match(removedStatus, /已移除 obsb-tasks/);
+  assert.equal(f.host.manifests['obsb-tasks'], undefined);
+  assert.equal(f.data.has('.obsidian/plugins/obsb-tasks/main.js'), false);
+  assert.equal(f.data.get('.obsidian/plugins/obsb-tasks/data.json'), '{"keep":true}');
+
+  // 再次启用：保留已有 data.json 不报未登记文件错误
+  await f.account.plugins({ revision: 2, enabled: ['obsb-tasks'] });
+  await checkUpdates(f.app, f.account, () => true, async () => {}, () => false);
+  assert.ok(f.host.manifests['obsb-tasks']);
+  assert.equal(f.data.get('.obsidian/plugins/obsb-tasks/data.json'), '{"keep":true}');
+
+  // 拒绝直接移除必选插件
+  await assert.rejects(() => removePlugin(f.app, 'obsidian-enhancing-mindmap'), /校验/);
+
+  // 设置页 UI：未启用可选插件不显示 NAS 最新徽标，提供「添加」按钮；点击后保存到账号并安装，按钮变为「删除」
+  state = { revision: 3, enabled: [] };
+  await removePlugin(f.app, 'obsb-tasks');
+  const { default: Plugin } = await import('../.test-build/main.mjs');
+  const app = {
+    ...f.app,
+    loadLocalStorage: () => null,
+    saveLocalStorage: () => {},
+    vault: { ...f.app.vault, getName: () => 'test', adapter: { ...f.app.vault.adapter, stat: async () => null } },
+    workspace: {}
+  };
+  const plugin = new Plugin(app);
+  await plugin.onload();
+  plugin.account = {
+    loggedIn: true,
+    binding: { url: 'https://example.test', name: 'u', owner: 'o' },
+    releases: async () => ({ packages: f.packages }),
+    release: f.account.release,
+    plugins: f.account.plugins
+  };
+  plugin.preferences = { status: 'ok', conflict: null, sendKey: 'enter', subscribe: () => () => {}, sync: async () => {} };
+  plugin.personal = { status: 'ok', root: '', conflicts: [], subscribe: () => () => {}, sync: async () => {} };
+  plugin.developer = { selected: false };
+  document.body.append(plugin.settingTab.containerEl);
+  try {
+    plugin.settingTab.display();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const names = [...plugin.settingTab.containerEl.querySelectorAll('.setting-item-name')].map(el => el.textContent);
+    assert.ok(names.includes('任务管理'));
+    assert.ok(!names.some(n => n.startsWith('任务管理NAS')));
+    const addBtn = [...plugin.settingTab.containerEl.querySelectorAll('button')].find(b => b.textContent === '添加');
+    assert.ok(addBtn, '应有「添加」按钮');
+    addBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(state, { revision: 4, enabled: ['obsb-tasks'] });
+    assert.ok(f.host.manifests['obsb-tasks']);
+    const delBtn = [...plugin.settingTab.containerEl.querySelectorAll('button')].find(b => b.textContent === '删除');
+    assert.ok(delBtn, '添加后应切换为「删除」按钮');
+    delBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(state, { revision: 5, enabled: [] });
+    assert.equal(f.host.manifests['obsb-tasks'], undefined);
+    assert.equal(f.data.get('.obsidian/plugins/obsb-tasks/data.json'), '{"keep":true}');
   } finally {
     plugin.settingTab.containerEl.remove();
   }

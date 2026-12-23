@@ -1,9 +1,22 @@
 import { Platform, type App } from 'obsidian';
-import type { ServerAccount } from './server';
+import { ServerError, type ServerAccount } from './server';
 import { installCore, managedCore } from './local';
 
 const chat = 'obsb-chat', core = 'obsb-core', live = 'obsidian-livesync';
 const ids = [core, 'obsb-tasks', 'obsidian-enhancing-mindmap', live, chat];
+export const requiredPlugins = [chat, 'obsidian-enhancing-mindmap', live] as const;
+export const optionalPlugins = ['obsb-tasks'] as const;
+export type OptionalPluginState = { revision: number; enabled: string[] | null };
+export function isOptionalPlugin(id: string): boolean {
+  return (optionalPlugins as readonly string[]).includes(id);
+}
+export function validOptionalState(raw: unknown): raw is OptionalPluginState {
+  if (!raw || typeof raw !== 'object') return false;
+  const r = raw as Record<string, unknown>;
+  return Number.isSafeInteger(r.revision) && (r.revision as number) >= 0 &&
+    ((r.revision === 0 && r.enabled === null) ||
+      (Array.isArray(r.enabled) && r.enabled.every(p => typeof p === 'string' && isOptionalPlugin(p))));
+}
 const files = ['main.js', 'styles.css', 'manifest.json'];
 const version = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-(?:beta\.\d{1,6}|dev))?$/;
 export type Release = { id: string; version: string; minAppVersion: string; desktopOnly: boolean; sha256: string };
@@ -18,8 +31,14 @@ type Host = {
 type UpdateApp = App & { plugins: Host; obsbReloading?: boolean };
 export type InstalledRow = { id: string; name: string; text: string };
 const lastUpdate = 'obsb-last-update-v1';
-const names: Record<string, string> = { [chat]: 'AI 管家', 'obsb-tasks': '任务管理',
-  'obsidian-enhancing-mindmap': '思维导图', [live]: 'LiveSync' };
+const names: Record<string, string> = { [chat]: 'AI 管家', 'obsidian-enhancing-mindmap': '思维导图',
+  [live]: 'LiveSync', 'obsb-tasks': '任务管理' };
+export function optionalPluginEnabled(app: App, id: string, state?: OptionalPluginState): boolean {
+  if (!isOptionalPlugin(id)) return true;
+  if (state && Array.isArray(state.enabled)) return state.enabled.includes(id);
+  // revision === 0 (never configured for this account): keep locally installed, do not auto-install missing.
+  return !!installedVersion(app, id);
+}
 export function installedVersion(app: App, id: string): string | undefined {
   const host = (app as UpdateApp).plugins;
   return host.plugins[id]?.manifest.version ?? host.manifests[id]?.version;
@@ -115,7 +134,10 @@ async function install(app: UpdateApp, pack: Bundle) {
     const path = dir + '/' + file;
     if (await adapter.exists(path)) backup.set(path, await adapter.read(path));
   }
-  if (!old && (backup.size || await adapter.exists(dir + '/data.json'))) throw new Error('有未登记的插件文件');
+  const allowLeftoverData = isOptionalPlugin(id);
+  if (!old && (backup.size || (!allowLeftoverData && await adapter.exists(dir + '/data.json')))) {
+    throw new Error('有未登记的插件文件');
+  }
   const manifest = { ...JSON.parse(pack.files['manifest.json']), dir };
   if (id === chat) app.obsbReloading = true;
   try {
@@ -146,23 +168,77 @@ async function install(app: UpdateApp, pack: Bundle) {
   }
 }
 
-// force: reinstall the NAS recommended build of every managed plugin even when the
+// Remove only the three release files for an optional plugin. Preserve data.json and vault notes.
+export async function removePlugin(base: App, id: string): Promise<boolean> {
+  requireValid(isOptionalPlugin(id));
+  const app = base as UpdateApp;
+  const host = app.plugins, adapter = app.vault.adapter;
+  const old = host.manifests[id];
+  const active = !!host.plugins[id];
+  if (!old && !active) return false;
+  const dir = old?.dir ?? (app.vault.configDir + '/plugins/' + id);
+  const backup = new Map<string, string>();
+  for (const file of files) {
+    const path = dir + '/' + file;
+    if (await adapter.exists(path)) backup.set(path, await adapter.read(path));
+  }
+  try {
+    if (active) await host.disablePlugin(id);
+    for (const file of files) {
+      const path = dir + '/' + file;
+      if (await adapter.exists(path)) await adapter.remove(path);
+    }
+    delete host.manifests[id];
+    return true;
+  } catch (e) {
+    for (const [path, content] of backup) await adapter.write(path, content);
+    if (old) host.manifests[id] = old;
+    if (active) await host.enablePluginAndSave(id);
+    throw e;
+  }
+}
+
+// force: reinstall the NAS recommended build of every enabled managed plugin even when the
 // installed version is equal or newer. LiveSync is never replaced (it keeps the
-// encrypted binding), and developer-mode / custom Core directories stay untouched.
+// encrypted binding), disabled optional plugins stay removed, and developer-mode / custom Core directories stay untouched.
 export async function checkUpdates(base: App, account: ServerAccount, compatible: (min: string) => boolean,
   ready: () => Promise<void>, disposed: () => boolean, force = false,
-  onVersions?: (versions: Record<string, string>) => void) {
+  onVersions?: (versions: Record<string, string>) => void,
+  onOptional?: (state: OptionalPluginState) => void) {
   const app = base as UpdateApp;
   const binding = account.binding;
   const current = () => !disposed() && account.loggedIn && account.binding === binding;
+  let optionalState: OptionalPluginState | undefined;
+  if (typeof account.plugins === 'function') {
+    try {
+      const res = await account.plugins();
+      if (validOptionalState(res)) {
+        optionalState = res;
+        onOptional?.(res);
+      }
+    } catch (error) {
+      // Older servers without /v1/plugins treat all managed plugins as required.
+      if (!(error instanceof ServerError && error.status === 404)) throw error;
+    }
+  }
   const { packages } = await account.releases();
   onVersions?.(releaseVersionMap(packages));
   if (!packages?.length) return 'NAS 暂无推荐版本';
   requireValid(Array.isArray(packages) && packages.length === ids.length &&
     ids.every(id => packages.filter(p => p.id === id).length === 1));
   const plan: Array<{ pack: Bundle; release: Release }> = [];
+  const toRemove: string[] = [];
   const skipped: string[] = [];
   for (const id of ids) {
+    if (isOptionalPlugin(id) && optionalState !== undefined) {
+      const want = optionalPluginEnabled(app, id, optionalState);
+      if (!want) {
+        if (optionalState.enabled !== null && (app.plugins.manifests[id] || app.plugins.plugins[id])) {
+          toRemove.push(id);
+        }
+        continue;
+      }
+    }
     const item = packages.find(p => p.id === id)!;
     requireValid(version.test(item.version) && version.test(item.minAppVersion) &&
       typeof item.desktopOnly === 'boolean' && /^[0-9a-f]{64}$/.test(item.sha256));
@@ -191,6 +267,11 @@ export async function checkUpdates(base: App, account: ServerAccount, compatible
     if (pack.id === core) installCore(app, pack.files, release.sha256);
     else await install(app, pack);
   }
+  const removed: string[] = [];
+  for (const id of toRemove) {
+    requireValid(current());
+    if (await removePlugin(app, id)) removed.push(id);
+  }
   requireValid(current());
   await ready();
   const self = plan.find(p => p.pack.id === chat);
@@ -199,10 +280,12 @@ export async function checkUpdates(base: App, account: ServerAccount, compatible
     base.saveLocalStorage?.(lastUpdate, Date.now());
   }
   const changed = plan.map(p => p.pack.id + ' ' + p.pack.version);
-  return (changed.length
-    ? (force ? '已强制刷新 ' : '已安装或更新 ') + changed.join('、')
-    : '已核对 NAS 推荐版本' + (skipped.length ? '' : '，当前已是最新')) +
-    (skipped.length ? ' · 暂不兼容 ' + skipped.join('、') : '');
+  const parts: string[] = [];
+  if (changed.length) parts.push((force ? '已强制刷新 ' : '已安装或更新 ') + changed.join('、'));
+  if (removed.length) parts.push('已移除 ' + removed.join('、'));
+  if (!parts.length) parts.push('已核对 NAS 推荐版本' + (skipped.length ? '' : '，当前已是最新'));
+  if (skipped.length) parts.push('暂不兼容 ' + skipped.join('、'));
+  return parts.join(' · ');
 }
 
 export function scheduleUpdates(base: App, account: ServerAccount, check: () => Promise<void>,

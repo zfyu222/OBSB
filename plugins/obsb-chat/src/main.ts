@@ -11,7 +11,7 @@ import { provisionSync } from './livesync';
 import { Preferences, shortcuts, type Shortcut } from './preferences';
 import { PersonalSkills } from './skills';
 import { DeveloperMode } from './developer';
-import { checkUpdates, installedUpdatedAt, installedVersion, installedVersions, pendingVersion, releaseVersionMap, scheduleUpdates } from './updates';
+import { checkUpdates, installedUpdatedAt, installedVersion, installedVersions, isOptionalPlugin, optionalPluginEnabled, optionalPlugins, pendingVersion, releaseVersionMap, removePlugin, scheduleUpdates, validOptionalState, type OptionalPluginState } from './updates';
 import { chatUri, noteTarget } from './protocol';
 
 const VIEW = 'obsb-chat';
@@ -55,17 +55,76 @@ export default class ObsbChatPlugin extends Plugin {
   updateStatus = '启动时及每小时自动检查 NAS 推荐版本';
   updating = false;
   nasVersions: Record<string, string> = {};
+  optionalState?: OptionalPluginState;
   runUpdate?: (force?: boolean, notify?: boolean) => Promise<void>;
   async refreshNasVersions(): Promise<Record<string, string>> {
     if (!this.account?.loggedIn) return this.nasVersions;
     const binding = this.account.binding;
+    const active = () => !this.unloaded && this.account.loggedIn && this.account.binding === binding;
     try {
       const { packages } = await this.account.releases();
-      if (!this.unloaded && this.account.loggedIn && this.account.binding === binding) {
-        this.nasVersions = releaseVersionMap(packages);
-      }
+      if (active()) this.nasVersions = releaseVersionMap(packages);
     } catch { /* informational only; keep cached versions */ }
+    if (typeof this.account.plugins === 'function') {
+      try {
+        const res = await this.account.plugins();
+        if (active() && validOptionalState(res)) this.optionalState = res;
+      } catch { /* optional; older servers may return 404 */ }
+    }
     return this.nasVersions;
+  }
+  async setOptionalPlugin(id: string, enable: boolean): Promise<string> {
+    if (!this.account?.loggedIn) return '请先在「账号与设备」中登录 OBSB 服务器';
+    if (!isOptionalPlugin(id)) return '必选插件不能添加或删除';
+    if (this.updating) return '正在处理插件更新，请稍后重试';
+    this.updating = true;
+    try {
+      let saved: OptionalPluginState | undefined;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const current = await this.account.plugins();
+        if (!validOptionalState(current)) throw new Error('插件配置格式异常');
+        const base = current.enabled ?? optionalPlugins.filter(p => !!installedVersion(this.app, p));
+        const nextSet = new Set(base);
+        if (enable) nextSet.add(id);
+        else nextSet.delete(id);
+        const next = [...nextSet].sort();
+        try {
+          const res = await this.account.plugins({ revision: current.revision, enabled: next });
+          if (!validOptionalState(res)) throw new Error('插件配置返回异常');
+          saved = res;
+          break;
+        } catch (error) {
+          if (!(error instanceof ServerError && error.status === 409) || attempt === 2) throw error;
+        }
+      }
+      if (!saved) throw new Error('插件配置保存未完成');
+      this.optionalState = saved;
+      try {
+        if (enable) {
+          this.updateStatus = await checkUpdates(this.app, this.account, requireApiVersion,
+            async () => {}, () => this.unloaded, false,
+            versions => { this.nasVersions = versions; },
+            state => { this.optionalState = state; });
+          this.app.saveLocalStorage('obsb-last-update-v1', Date.now());
+          return this.updateStatus;
+        }
+        const removed = await removePlugin(this.app, id);
+        this.updateStatus = removed ? '已为账号移除 ' + id + '（保留个人数据）' : '已为账号停用 ' + id;
+        return this.updateStatus;
+      } catch (error) {
+        const detail = error instanceof Error && error.message ? '：' + error.message : '';
+        this.updateStatus = (enable ? '已为账号添加，但安装未完成' : '已为账号移除，但本机清理未完成') + detail + '，将在下次检查时重试';
+        return this.updateStatus;
+      }
+    } catch (error) {
+      if (error instanceof ServerError && error.status === 404) {
+        return '当前服务器暂不支持可选插件同步，请先更新服务端';
+      }
+      const detail = error instanceof Error && error.message ? '：' + error.message : '';
+      return '可选插件设置未保存' + detail;
+    } finally {
+      this.updating = false;
+    }
   }
   private saveQueue: Promise<void> = Promise.resolve();
   async onload(): Promise<void> {
@@ -100,7 +159,7 @@ export default class ObsbChatPlugin extends Plugin {
       this.register(this.account.subscribe(() => {
         closeLocalWorkers();
         this.account.syncStatus = '';
-        if (!this.account.loggedIn) this.nasVersions = {};
+        if (!this.account.loggedIn) { this.nasVersions = {}; this.optionalState = undefined; }
       }));
       this.register(this.preferences.start());
       this.register(this.personal.start());
@@ -115,7 +174,8 @@ export default class ObsbChatPlugin extends Plugin {
             this.updateStatus = force ? '正在从 NAS 强制刷新…' : '正在核对 NAS 推荐版本…';
             this.updateStatus = await checkUpdates(this.app, this.account, requireApiVersion,
               async () => { configured = true; await sync(); }, () => this.unloaded, force,
-              versions => { this.nasVersions = versions; });
+              versions => { this.nasVersions = versions; },
+              state => { this.optionalState = state; });
             this.app.saveLocalStorage('obsb-last-update-v1', Date.now());
             if (notify && this.updateStatus.startsWith('已安装')) new Notice(this.updateStatus);
           } catch (error) {
@@ -1282,27 +1342,63 @@ class ChatSettings extends PluginSettingTab {
     const last = this.app.loadLocalStorage('obsb-last-update-v1');
     this.containerEl.createEl('p', { text: this.plugin.updateStatus });
     if (typeof last === 'number') this.containerEl.createEl('small', { text: '上次检查 ' + new Date(last).toLocaleString() });
+    const describeRow = (row: { id: string; name: string; text: string }, at?: number) => {
+      const optional = isOptionalPlugin(row.id);
+      const enabled = optionalPluginEnabled(this.app, row.id, this.plugin.optionalState);
+      const installed = !!installedVersion(this.app, row.id);
+      let base: string;
+      if (!optional) base = row.text + ' · 必选';
+      else if (enabled && installed) base = row.text + ' · 可选（按账号同步）';
+      else if (enabled && !installed) base = '等待安装 · 可选（按账号同步）';
+      else if (!enabled && installed) base = row.text + ' · 待移除（按账号同步）';
+      else base = '未添加 · 可选（按账号同步，添加后同步到该账号所有设备）';
+      return at && installed ? base + ' · 最后更新 ' + new Date(at).toLocaleString() : base;
+    };
     const rows = installedVersions(this.app).map(row => {
-      const setting = new Setting(this.containerEl).setDesc(row.text);
-      const drawName = (checkConnected = false) => {
+      const optional = isOptionalPlugin(row.id);
+      const setting = new Setting(this.containerEl);
+      let updatedAt: number | undefined;
+      let toggleBtn: { setButtonText(t: string): unknown; setDisabled(d: boolean): unknown } | undefined;
+      const drawRow = (checkConnected = false) => {
         if (checkConnected && !setting.settingEl.isConnected) return;
-        const latest = pendingVersion(installedVersion(this.app, row.id), this.plugin.nasVersions[row.id]);
+        const enabled = optionalPluginEnabled(this.app, row.id, this.plugin.optionalState);
+        const latest = enabled
+          ? pendingVersion(installedVersion(this.app, row.id), this.plugin.nasVersions[row.id])
+          : undefined;
         setting.nameEl.empty();
         setting.nameEl.appendText(row.name);
         if (latest) setting.nameEl.createSpan({ cls: 'obsb-update-badge', text: 'NAS 最新 ' + latest });
+        setting.setDesc(describeRow(row, updatedAt));
+        if (toggleBtn) toggleBtn.setButtonText(enabled ? '删除' : '添加');
       };
-      drawName();
-      return { row, setting, drawName };
+      if (optional) {
+        setting.addButton(button => {
+          toggleBtn = button;
+          button.onClick(async () => {
+            const { plugin } = this;
+            if (!plugin.account.loggedIn) { new Notice('请先在「账号与设备」中登录 OBSB 服务器'); return; }
+            if (plugin.updating) { new Notice('正在处理插件更新，请稍后重试'); return; }
+            const wantEnable = !optionalPluginEnabled(this.app, row.id, plugin.optionalState);
+            button.setDisabled(true);
+            new Notice((wantEnable ? '正在为账号添加 ' : '正在为账号删除 ') + row.name + '…');
+            const message = await plugin.setOptionalPlugin(row.id, wantEnable);
+            new Notice(message);
+            if (this.containerEl.isConnected) this.renderSettings(false);
+          });
+        });
+      }
+      drawRow();
+      return { row, drawRow, setTime: (at: number) => { updatedAt = at; } };
     });
     void installedUpdatedAt(this.app).then(times => {
-      for (const { row, setting } of rows) {
-        const at = times[row.id];
-        if (at && setting.settingEl.isConnected) setting.setDesc(row.text + ' · 最后更新 ' + new Date(at).toLocaleString());
+      for (const item of rows) {
+        const at = times[item.row.id];
+        if (at) { item.setTime(at); item.drawRow(true); }
       }
     });
     if (refresh && this.plugin.account.loggedIn) {
       void this.plugin.refreshNasVersions().then(() => {
-        for (const { drawName } of rows) drawName(true);
+        for (const item of rows) item.drawRow(true);
       });
     }
     new Setting(this.containerEl).setName('插件更新')

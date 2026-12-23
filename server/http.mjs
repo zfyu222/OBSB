@@ -353,6 +353,18 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
       check(store.savePreferences(id, revision, values), 409, '偏好已变更，请重新同步');
       return send(res, 200, { revision: revision + 1, values });
     }
+    const optionalPlugins = new Set(['obsb-tasks']);
+    if (route === 'GET /v1/plugins') return send(res, 200, store.plugins(id));
+    if (route === 'POST /v1/plugins') {
+      const { revision, enabled } = await body(req, ['revision', 'enabled']);
+      check(store.auth(token), 401, '请重新登录');
+      check(Number.isSafeInteger(revision) && revision >= 0 && Array.isArray(enabled) &&
+        enabled.every(p => typeof p === 'string' && optionalPlugins.has(p)) &&
+        new Set(enabled).size === enabled.length);
+      const sorted = [...enabled].sort();
+      check(store.savePlugins(id, revision, sorted), 409, '插件选择已变更，请重新同步');
+      return send(res, 200, { revision: revision + 1, enabled: sorted });
+    }
     if (route === 'GET /v1/releases') {
       const { packages } = await releases.status();
       return send(res, 200, { packages });

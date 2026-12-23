@@ -258,6 +258,28 @@ test('通用偏好只允许本人设备按版本更新，拒绝额外字段、�
   assert.deepEqual((await call(a.token)).data, { revision: 2, values });
 });
 
+test('可选插件选择按账号跨设备同步，拒绝必选/未知/重复插件、旧版本与已撤权设备', async t => {
+  const { alice, bob, login, request } = await setup(t);
+  const a = await login(alice), other = await login(alice), b = await login(bob);
+  const call = (token, body) => request('plugins', token, body);
+  assert.equal((await call('')).status, 401);
+  assert.deepEqual((await call(a.token)).data, { revision: 0, enabled: null });
+  for (const bad of [['obsb-chat'], ['obsidian-enhancing-mindmap'], ['unknown'], ['obsb-tasks', 'obsb-tasks'], 'obsb-tasks']) {
+    assert.equal((await call(a.token, { revision: 0, enabled: bad })).status, 400);
+  }
+  assert.equal((await call(a.token, { revision: 0, enabled: ['obsb-tasks'], owner: bob.id })).status, 400);
+  const both = await Promise.all([a, other].map(d => call(d.token, { revision: 0, enabled: ['obsb-tasks'] })));
+  assert.deepEqual(both.map(r => r.status).sort(), [200, 409]);
+  assert.deepEqual((await call(b.token)).data, { revision: 0, enabled: null });
+  assert.deepEqual((await call(other.token)).data, { revision: 1, enabled: ['obsb-tasks'] });
+  assert.deepEqual((await call(other.token, { revision: 1, enabled: [] })).data, { revision: 2, enabled: [] });
+  assert.equal((await call(a.token, { revision: 1, enabled: ['obsb-tasks'] })).status, 409);
+  await request('devices/' + other.device, a.token, undefined, 'DELETE');
+  assert.equal((await call(other.token)).status, 401);
+  assert.equal((await call(other.token, { revision: 2, enabled: ['obsb-tasks'] })).status, 401);
+  assert.deepEqual((await call(a.token)).data, { revision: 2, enabled: [] });
+});
+
 test('登录状态按账号查询，订阅失效后拒绝发送，不回传原始认证错误', async t => {
   const { alice, bob, login, runner, request, turn } = await setup(t);
   const a = await login(alice), b = await login(bob);

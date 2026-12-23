@@ -374,6 +374,9 @@ export class ServerAccount {
   preferences(change?: { revision: number; values: unknown }) {
     return this.call<{ revision: number; values: unknown }>('preferences', change);
   }
+  plugins(change?: { revision: number; enabled: string[] }) {
+    return this.call<{ revision: number; enabled: string[] | null }>('plugins', change);
+  }
 }
 
 export class AccountModal extends Modal {
