@@ -173,6 +173,14 @@
 .obsb-chat .obsb-model-split {
   display: grid; grid-template-columns: 48px minmax(0, 1fr); flex: 1; min-height: 150px; max-height: 270px; overflow: hidden;
 }
+.obsb-chat .obsb-model-split.is-empty {
+  grid-template-columns: minmax(0, 1fr); min-height: 96px;
+}
+.obsb-chat .obsb-model-empty {
+  display: flex; align-items: center; justify-content: center; flex: 1;
+  padding: 18px 16px; font-size: 12px; line-height: 1.55; color: var(--text-muted); text-align: center;
+  overflow-wrap: anywhere;
+}
 .obsb-chat .obsb-agent-rail {
   display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 5px;
   border-right: 1px solid var(--obsb-line); overflow-y: auto; overscroll-behavior: contain;
@@ -220,9 +228,6 @@
 }
 .obsb-chat .obsb-model-check { display: inline-flex; flex: none; color: var(--text-muted); }
 .obsb-chat .obsb-model-check svg { width: 15px; height: 15px; stroke-width: 2; }
-.obsb-chat .obsb-model-empty {
-  padding: 18px 10px; font-size: 12px; line-height: 1.5; color: var(--text-muted); text-align: center;
-}
 .obsb-chat .obsb-model-footer {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: none;
   padding: 6px 9px; border-top: 1px solid var(--obsb-line);

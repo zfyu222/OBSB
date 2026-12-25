@@ -1254,13 +1254,19 @@ test('Orca 风格运行位置与模型选择器：左侧 Agent 图标栏、右�
       const hits = [...list.querySelectorAll('.obsb-model-option')];
       assert.ok(hits.some(b => b.dataset.agent === 'codebuddy' && b.dataset.model === 'three'));
 
-      // 无本地 CLI 时浏览「本地」显示提示
-      plugin.local.discover = async () => [];
+      // 无本地 CLI 时显示具体原因；未处于本地模式时收起空白左侧栏
+      plugin.local.discover = async () => { throw new Error('未找到本地 Core，请设置 OBSB_CORE_DIR'); };
       await view.connect();
       search.value = '';
       search.dispatchEvent(new dom.window.Event('input'));
       localBtn.click();
-      assert.match(list.textContent, /不可用|未检测到/);
+      assert.match(list.textContent, /未找到本地 Core/);
+      await switchAgent(view, 'server');
+      view.modelPicker.click();
+      localBtn.click();
+      assert.equal(rail.hidden, true);
+      assert.ok(menu.querySelector('.obsb-model-split').classList.contains('is-empty'));
+      assert.match(list.textContent, /未找到本地 Core/);
     } finally { await view.onClose(); view.unload(); }
 
     // 移动端仅展示服务器 Agent 与模型列表，无运行位置切换

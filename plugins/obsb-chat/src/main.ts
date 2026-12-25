@@ -360,6 +360,7 @@ class ChatView extends ItemView {
   private agents: Agent[] = [];
   private localAgents: { agent: LocalAgent; version: string; models: string[] }[] = [];
   private localLoaded = false;
+  private localError = '';
   private localAgentVersion = '';
   private lastLocalAgent?: LocalAgent;
   private chatId?: string;
@@ -1042,6 +1043,11 @@ class ChatView extends ItemView {
     const query = this.modelSearch.value.trim().toLowerCase();
 
     // Left vertical Agent icon rail
+    const unauth = (this.browseScope === 'server' && !this.plugin.account.loggedIn)
+      || (this.browseScope === 'local' && !this.plugin.account.binding);
+    const hideRail = !query && (unauth || !entries.length);
+    this.agentRail.hidden = hideRail;
+    this.agentRail.parentElement?.classList.toggle('is-empty', hideRail);
     this.agentRail.empty();
     for (const entry of entries) {
       const btn = this.agentRail.createEl('button', {
@@ -1115,9 +1121,10 @@ class ChatView extends ItemView {
     } else if (this.browseScope === 'local' && !this.plugin.account.binding) {
       this.modelList.createDiv({ cls: 'obsb-model-empty', text: '首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent' });
     } else if (this.browseScope === 'local' && !entries.length) {
+      const fallback = this.localError || '未检测到本地 CLI 工具，请检查 Node.js、Core 和 PATH 后点击刷新';
       this.modelList.createDiv({
         cls: 'obsb-model-empty',
-        text: this.localLoaded ? '未检测到本地 CLI 工具，请检查 Node.js、Core 和 PATH 后点击刷新' : '正在检测本地 CLI 工具…'
+        text: this.localLoaded ? fallback : '正在检测本地 CLI 工具…'
       });
     } else {
       const current = entries.find(item => item.agent === this.browseAgent) ?? entries[0];
@@ -1130,7 +1137,9 @@ class ChatView extends ItemView {
         if (!current.ready) {
           this.modelList.createDiv({
             cls: 'obsb-model-empty',
-            text: current.scope === 'server' ? '该 Agent 暂未就绪，请管理员检查订阅登录' : current.label + ' 不可用，请检查本机安装后刷新'
+            text: current.scope === 'server'
+              ? '该 Agent 暂未就绪，请管理员检查订阅登录'
+              : (this.localError || current.label + ' 不可用，请检查本机安装后刷新')
           });
         } else {
           renderOption(current.scope, current.agent, current.label, '', 'CLI 默认模型', false);
@@ -1294,15 +1303,21 @@ class ChatView extends ItemView {
     const mode = this.mode;
     if (!mode || !this.plugin.account.binding) {
       this.localAgents = [];
+      this.localError = '';
       this.localLoaded = true;
       this.syncScopeUi();
       return [];
     }
     this.discovery?.abort();
     const probe = this.discovery = new AbortController();
-    const list = await this.plugin.local.discover(probe.signal).catch(() => []);
+    let localError = '';
+    const list = await this.plugin.local.discover(probe.signal).catch((error: unknown) => {
+      localError = error instanceof Error ? error.message : String(error ?? '');
+      return [];
+    });
     if (probe.signal.aborted || this.closed) return [];
     this.localAgents = list;
+    this.localError = list.length ? '' : localError;
     this.localLoaded = true;
     mode.empty();
     mode.createEl('option', { value: 'server', text: '服务器' });
