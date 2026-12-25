@@ -1200,71 +1200,78 @@ test('scroll containers preserve native table markup and link handlers', async (
   assert.equal(root.querySelector('.obsb-table-scroll').tabIndex, 0);
 });
 
-test('运行位置与模型弹窗清晰分层：桌面分段切换保持展开并切换本地 Agent，手机仅显示服务器配置', async () => {
+test('Orca 风格运行位置与模型选择器：左侧 Agent 图标栏、右侧展开模型、搜索与底部位置切换', async () => {
   const previousMobile = Platform.isMobile;
   try {
     const { view, plugin } = await setup();
     try {
       const menu = view.contentEl.querySelector('.obsb-model-menu');
-      const labels = [...menu.querySelectorAll('.obsb-field-label')].map(el => el.textContent);
-      assert.deepEqual(labels, ['Agent', '模型']);
       assert.equal(view.mode.hidden, true);
       assert.equal(view.mode.getAttribute('aria-hidden'), 'true');
       assert.equal(view.mode.getAttribute('tabindex'), '-1');
+      assert.ok(menu.querySelector('.obsb-native-sync'));
 
+      // 打开弹窗：默认浏览服务器 Agent，左侧栏显示服务器 Agent，右侧展开该 Agent 模型
+      view.modelPicker.click();
+      await tick();
+      assert.equal(menu.hidden, false);
+      const rail = menu.querySelector('.obsb-agent-rail');
+      const list = menu.querySelector('.obsb-model-list');
       const serverBtn = menu.querySelectorAll('.obsb-scope-btn')[0];
       const localBtn = menu.querySelectorAll('.obsb-scope-btn')[1];
       assert.equal(serverBtn.getAttribute('aria-checked'), 'true');
-      assert.equal(localBtn.getAttribute('aria-checked'), 'false');
+      assert.ok(rail.querySelector('button[data-agent="codex"]'));
+      assert.equal(list.querySelector('.obsb-model-agent-head span').textContent, 'Codex');
+      assert.equal(list.querySelector('button.obsb-model-option.is-selected').dataset.model, '');
 
-      // 打开弹窗并点击「本地」分段按钮，弹窗保持打开并切换为本地 Agent 下拉
-      view.modelPicker.click();
-      assert.equal(menu.hidden, false);
-      localBtn.click();
-      await tick();
-      assert.equal(menu.hidden, false);
-      assert.equal(serverBtn.getAttribute('aria-checked'), 'false');
-      assert.equal(localBtn.getAttribute('aria-checked'), 'true');
-      assert.equal(view.remoteAgent.hidden, true);
-      const localSelect = menu.querySelector('select[aria-label="本地 Agent"]');
-      assert.equal(localSelect.hidden, false);
-      assert.deepEqual([...localSelect.options].map(o => o.text), ['Codex', 'CodeBuddy', 'Antigravity']);
-      assert.match(menu.querySelector('.obsb-model-note').textContent, /完全访问.*v1\.2\.3/);
-
-      // 通过本地 Agent 下拉切换到 CodeBuddy，弹窗保持展开且模型同步更新
-      localSelect.value = 'codebuddy';
-      localSelect.dispatchEvent(new dom.window.Event('change'));
-      await tick();
-      assert.equal(view.mode.value, 'codebuddy');
-      assert.deepEqual([...view.model.options].map(o => o.value), ['', 'three']);
-
-      // 切回服务器自动恢复服务器 Agent
-      serverBtn.click();
-      await tick();
-      assert.equal(menu.hidden, false);
-      assert.equal(view.mode.value, 'server');
-      assert.equal(view.remoteAgent.hidden, false);
-      assert.equal(localSelect.hidden, true);
-
-      // 无本地 CLI 时点击「本地」不清空服务器状态并在弹窗内提示
-      plugin.local.discover = async () => [];
-      await view.connect();
+      // 点击底部「本地」仅切换浏览范围，不清空服务器状态；左侧栏展示三个本地 Agent
       view.input.value = '服务器草稿';
       localBtn.click();
-      await tick();
+      assert.equal(menu.hidden, false);
       assert.equal(view.mode.value, 'server');
       assert.equal(view.input.value, '服务器草稿');
-      assert.match(menu.querySelector('.obsb-model-note').textContent, /未检测到本地 CLI 工具/);
+      assert.equal(localBtn.getAttribute('aria-checked'), 'true');
+      assert.deepEqual([...rail.querySelectorAll('.obsb-rail-btn')].map(b => b.dataset.agent), ['codex', 'codebuddy', 'antigravity']);
+      assert.match(menu.querySelector('.obsb-model-note').textContent, /完全访问/);
+
+      // 点击左侧 CodeBuddy 图标展开其模型列表（弹窗保持打开），再点击具体模型才真正切换
+      rail.querySelector('button[data-agent="codebuddy"]').click();
+      assert.equal(menu.hidden, false);
+      assert.equal(list.querySelector('.obsb-model-agent-head span').textContent, 'CodeBuddy');
+      assert.deepEqual([...list.querySelectorAll('.obsb-model-option')].map(b => b.dataset.model), ['', 'three']);
+      list.querySelector('button[data-model="three"]').click();
+      await tick();
+      assert.equal(menu.hidden, true);
+      assert.equal(view.mode.value, 'codebuddy');
+      assert.equal(view.model.value, 'three');
+      assert.equal(view.remoteAgent.hidden, true);
+
+      // 打开搜索跨 Agent / 跨位置筛选
+      view.modelPicker.click();
+      const search = menu.querySelector('.obsb-model-search');
+      search.value = 'three';
+      search.dispatchEvent(new dom.window.Event('input'));
+      const hits = [...list.querySelectorAll('.obsb-model-option')];
+      assert.ok(hits.some(b => b.dataset.agent === 'codebuddy' && b.dataset.model === 'three'));
+
+      // 无本地 CLI 时浏览「本地」显示提示
+      plugin.local.discover = async () => [];
+      await view.connect();
+      search.value = '';
+      search.dispatchEvent(new dom.window.Event('input'));
+      localBtn.click();
+      assert.match(list.textContent, /不可用|未检测到/);
     } finally { await view.onClose(); view.unload(); }
 
-    // 移动端仅展示服务器与模型标题和 Agent/模型行，无运行位置切换
+    // 移动端仅展示服务器 Agent 与模型列表，无运行位置切换
     Platform.isMobile = true;
     const mobile = await setup();
     try {
       const menu = mobile.view.contentEl.querySelector('.obsb-model-menu');
       assert.equal(menu.querySelector('.obsb-scope-switch'), null);
-      assert.equal(menu.querySelector('.obsb-menu-head').textContent, '服务器与模型');
-      assert.deepEqual([...menu.querySelectorAll('.obsb-field-label')].map(el => el.textContent), ['Agent', '模型']);
+      mobile.view.modelPicker.click();
+      assert.ok(menu.querySelector('.obsb-agent-rail .obsb-rail-btn'));
+      assert.ok(menu.querySelector('.obsb-model-list .obsb-model-option'));
     } finally { await mobile.view.onClose(); mobile.view.unload(); }
   } finally {
     Platform.isMobile = previousMobile;

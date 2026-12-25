@@ -1,7 +1,7 @@
-import { type App, Component, ItemView, MarkdownRenderer, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, requireApiVersion } from 'obsidian';
+import { type App, Component, ItemView, MarkdownRenderer, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, requireApiVersion, setIcon } from 'obsidian';
 import { answerMarkdown, wrapAnswerTables } from './answer-markdown';
 import { TurnActivity } from './activity';
-import { ChatMenus, commands, icon } from './chat-ui';
+import { ChatMenus, agentBadge, commands, icon } from './chat-ui';
 import { copyMessage } from './clipboard';
 import { CaptureModal, captureUri, type CaptureState } from './capture';
 import { avoidChatOverlays } from './mobile-layout';
@@ -344,17 +344,24 @@ class ChatView extends ItemView {
   private modelLabel!: HTMLElement;
   private route!: HTMLElement;
   private remoteAgent!: HTMLSelectElement;
-  private localAgentSelect?: HTMLSelectElement;
   private modelFields!: HTMLElement;
+  private modelPanel!: HTMLElement;
+  private modelSearch!: HTMLInputElement;
+  private modelRefreshBtn!: HTMLButtonElement;
+  private agentRail!: HTMLElement;
+  private modelList!: HTMLElement;
+  private modelFooter!: HTMLElement;
   private modelNote!: HTMLElement;
   private scopeServerBtn?: HTMLButtonElement;
   private scopeLocalBtn?: HTMLButtonElement;
+  private browseScope: 'server' | 'local' = 'server';
+  private browseAgent = '';
+  private modelHighlight = -1;
   private agents: Agent[] = [];
   private localAgents: { agent: LocalAgent; version: string; models: string[] }[] = [];
   private localLoaded = false;
   private localAgentVersion = '';
   private lastLocalAgent?: LocalAgent;
-  private modelNotice = '';
   private chatId?: string;
   private runningId?: string;
   private unsubscribe?: () => void;
@@ -458,86 +465,110 @@ class ChatView extends ItemView {
     this.modelPicker = icon(this.button(actions, '选择 Agent 和模型', () => {}), 'chevron-down');
     this.modelPicker.addClass('obsb-picker');
     this.modelLabel = this.modelPicker.createSpan({ cls: 'obsb-model-label' });
-    const picker = this.menus.add(this.modelPicker, 'obsb-bottom-menu obsb-model-menu', () => {
-      this.modelNotice = '';
-      this.syncScopeUi();
+    const picker = this.modelPanel = this.menus.add(this.modelPicker, 'obsb-bottom-menu obsb-model-menu', () => {
+      this.browseScope = this.localAgent ? 'local' : 'server';
+      this.browseAgent = this.localAgent ?? this.remoteAgent.value ?? '';
+      this.modelSearch.value = '';
+      this.modelHighlight = -1;
+      this.renderModelMenu();
+      if (!Platform.isMobile) queueMicrotask(() => this.modelSearch.focus());
     });
+    picker.setAttribute('data-custom-focus', 'true');
+    picker.setAttribute('data-custom-keys', 'true');
     this.route = dock.createDiv('obsb-route');
     this.modeLabel = this.route.createDiv('obsb-location');
-    if (Platform.isMobile) {
-      picker.createDiv({ cls: 'obsb-menu-head', text: '服务器与模型' });
-    } else {
-      const scopeSection = picker.createDiv('obsb-scope-section');
-      scopeSection.createDiv({ cls: 'obsb-scope-label', text: '运行位置' });
-      const scopeSwitch = scopeSection.createDiv({ cls: 'obsb-scope-switch', attr: { role: 'radiogroup', 'aria-label': '运行位置' } });
-      const makeScopeBtn = (text: string, glyph: string, onSelect: () => void) => {
-        const btn = scopeSwitch.createEl('button', { cls: 'obsb-scope-btn', text, attr: { type: 'button', role: 'radio', 'aria-checked': 'false', 'data-keep-open': 'true' } });
-        icon(btn, glyph, false);
-        btn.addEventListener('click', onSelect);
+
+    // Orca-style top search + refresh bar
+    const searchBar = picker.createDiv('obsb-model-searchbar');
+    const searchIco = searchBar.createSpan({ cls: 'obsb-glyph obsb-search-ico', attr: { 'aria-hidden': 'true' } });
+    setIcon(searchIco, 'search');
+    this.modelSearch = searchBar.createEl('input', {
+      type: 'search',
+      cls: 'obsb-model-search',
+      attr: { placeholder: '搜索所有模型和 Agent…', 'aria-label': '搜索所有模型和 Agent' }
+    });
+    this.modelRefreshBtn = icon(this.button(searchBar, '刷新 Agent 与模型', async () => {
+      if (this.anyBusy) return;
+      this.modelRefreshBtn.classList.add('is-spinning');
+      try { await this.connect(); }
+      finally {
+        this.modelRefreshBtn.classList.remove('is-spinning');
+        this.renderModelMenu();
+      }
+    }), 'refresh-cw');
+    this.modelRefreshBtn.setAttribute('data-keep-open', 'true');
+    this.modelRefreshBtn.addClass('obsb-model-refresh');
+
+    // Master-detail split: left Agent icon rail, right Model list belonging to the Agent
+    const split = picker.createDiv('obsb-model-split');
+    this.agentRail = split.createDiv({ cls: 'obsb-agent-rail', attr: { role: 'tablist', 'aria-label': 'Agent 列表', 'aria-orientation': 'vertical' } });
+    this.modelList = split.createDiv({ cls: 'obsb-model-list', attr: { role: 'listbox', 'aria-label': '模型列表' } });
+
+    // Slim footer: desktop scope switch (server / local) + contextual note
+    this.modelFooter = picker.createDiv('obsb-model-footer');
+    if (!Platform.isMobile) {
+      const scopeSwitch = this.modelFooter.createDiv({ cls: 'obsb-scope-switch', attr: { role: 'radiogroup', 'aria-label': '运行位置' } });
+      const makeScopeBtn = (text: string, scope: 'server' | 'local') => {
+        const btn = scopeSwitch.createEl('button', {
+          cls: 'obsb-scope-btn', text,
+          attr: { type: 'button', role: 'radio', 'aria-checked': 'false', 'data-keep-open': 'true' }
+        });
+        btn.addEventListener('click', () => {
+          this.browseScope = scope;
+          this.modelHighlight = -1;
+          this.ensureBrowseAgent();
+          this.renderModelMenu();
+        });
         return btn;
       };
-      this.scopeServerBtn = makeScopeBtn('服务器', 'server', () => {
-        if (this.anyBusy) return;
-        this.modelNotice = '';
-        if (this.localAgent) void this.switchMode('server', true).catch(error => this.fail(error));
-        else this.syncScopeUi();
-      });
-      this.scopeLocalBtn = makeScopeBtn('本地', 'laptop', () => {
-        if (this.anyBusy) return;
-        if (!this.plugin.account.binding) {
-          this.modelNotice = '首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent';
-          this.status.setText(this.modelNotice);
-          this.syncScopeUi();
-          return;
-        }
-        if (this.localAgent) {
-          this.modelNotice = '';
-          this.syncScopeUi();
-          return;
-        }
-        if (!this.localAgents.length) {
-          this.modelNotice = '未检测到本地 CLI 工具，请检查 Node.js、Core 和 PATH 后刷新';
-          this.syncScopeUi();
-          return;
-        }
-        const target = this.lastLocalAgent && this.localAgents.some(item => item.agent === this.lastLocalAgent)
-          ? this.lastLocalAgent : this.localAgents[0].agent;
-        void this.switchMode(target, true).catch(error => this.fail(error));
-      });
-      picker.createDiv('obsb-menu-divider');
-      // Keep the native select synced for backward-compatible scripting/tests without duplicating UI.
-      const mode = this.mode = picker.createEl('select', { cls: 'obsb-agent', attr: { 'aria-label': '运行位置与 Agent', 'aria-hidden': 'true', tabindex: '-1' } });
+      this.scopeServerBtn = makeScopeBtn('服务器', 'server');
+      this.scopeLocalBtn = makeScopeBtn('本地', 'local');
+    }
+    this.modelNote = this.modelFooter.createDiv('obsb-model-note');
+    this.modelNote.hidden = true;
+    this.modelFooter.hidden = Platform.isMobile;
+
+    // Keyboard navigation across visible model rows inside the popover
+    picker.addEventListener('keydown', e => {
+      const rows = [...this.modelList.querySelectorAll<HTMLButtonElement>('button.obsb-model-option:not(:disabled)')];
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        if (!rows.length) return;
+        e.preventDefault();
+        const next = this.modelHighlight < 0
+          ? (e.key === 'ArrowDown' ? 0 : rows.length - 1)
+          : (this.modelHighlight + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length;
+        this.setModelHighlight(rows, next);
+      } else if (e.key === 'Enter' && e.target === this.modelSearch) {
+        if (!rows.length) return;
+        e.preventDefault();
+        rows[this.modelHighlight >= 0 ? this.modelHighlight : 0].click();
+      }
+    });
+    this.modelSearch.addEventListener('input', () => {
+      this.modelHighlight = -1;
+      this.renderModelMenu();
+    });
+
+    // Hidden native selects kept strictly synced for backward-compatible scripting/tests.
+    const nativeSync = this.modelFields = picker.createDiv({ cls: 'obsb-native-sync', attr: { 'aria-hidden': 'true' } });
+    if (!Platform.isMobile) {
+      const mode = this.mode = nativeSync.createEl('select', { cls: 'obsb-agent', attr: { 'aria-label': '运行位置与 Agent', 'aria-hidden': 'true', tabindex: '-1' } });
       mode.hidden = true;
       mode.createEl('option', { value: 'server', text: '服务器' });
       this.register(onCoreChange(() => {
         if (this.closed) return;
-        // Core may arrive after the first login probe. Keep the server chat intact.
         const refresh = this.localAgent ? this.connect() : this.discoverLocal();
         void refresh.catch(error => this.fail(error));
       }));
       mode.addEventListener('change', () => { void this.switchMode(mode.value).catch(error => this.fail(error)); });
     }
-    const choices = this.modelFields = picker.createDiv('obsb-session-bar');
-    choices.hidden = true;
-    const agentRow = choices.createDiv('obsb-field');
-    agentRow.createSpan({ cls: 'obsb-field-label', text: 'Agent' });
-    this.remoteAgent = agentRow.createEl('select', { attr: { 'aria-label': '服务器 Agent' } });
+    this.remoteAgent = nativeSync.createEl('select', { attr: { 'aria-label': '服务器 Agent', 'aria-hidden': 'true', tabindex: '-1' } });
     this.remoteAgent.addEventListener('change', () => {
       const agent = this.remoteAgent.value;
       this.rememberSelection({ mode: 'server', serverAgent: agent });
       this.populateModels(this.selectedModels(), this.savedModel('server', agent));
     });
-    if (!Platform.isMobile) {
-      this.localAgentSelect = agentRow.createEl('select', { attr: { 'aria-label': '本地 Agent' } });
-      this.localAgentSelect.hidden = true;
-      this.localAgentSelect.addEventListener('change', () => {
-        const agent = this.localAgentSelect!.value;
-        if (agent) void this.switchMode(agent, true).catch(error => this.fail(error));
-      });
-    }
-    const modelRow = choices.createDiv('obsb-field');
-    modelRow.createSpan({ cls: 'obsb-field-label', text: '模型' });
-    this.model = modelRow.createEl('select', { attr: { 'aria-label': '模型' } });
+    this.model = nativeSync.createEl('select', { attr: { 'aria-label': '模型', 'aria-hidden': 'true', tabindex: '-1' } });
     this.model.addEventListener('change', () => {
       if (this.localAgent) {
         this.rememberSelection({ mode: this.localAgent, model: { scope: 'local', agent: this.localAgent, value: this.model.value } });
@@ -547,8 +578,6 @@ class ChatView extends ItemView {
       this.selectionStatus();
       this.menus.close(true);
     });
-    this.modelNote = picker.createDiv('obsb-model-note');
-    this.modelNote.hidden = true;
     this.syncScopeUi();
     this.status = this.route.createDiv('obsb-status');
     this.status.setAttribute('role', 'status');
@@ -912,56 +941,217 @@ class ChatView extends ItemView {
     this.commands.disabled = !this.agentReady || this.submitting;
     this.syncScopeUi();
   }
+  private agentDisplayName(agent: string): string {
+    return Object.prototype.hasOwnProperty.call(names, agent) ? names[agent as LocalAgent] : agent;
+  }
+  private setModelHighlight(rows: HTMLButtonElement[], index: number): void {
+    this.modelHighlight = index;
+    rows.forEach((row, i) => row.classList.toggle('is-highlighted', i === index));
+    rows[index]?.scrollIntoView?.({ block: 'nearest' });
+  }
+  private ensureBrowseAgent(): void {
+    if (this.browseScope === 'local') {
+      if (this.localAgents.some(item => item.agent === this.browseAgent)) return;
+      if (this.localAgent) { this.browseAgent = this.localAgent; return; }
+      if (this.lastLocalAgent && this.localAgents.some(item => item.agent === this.lastLocalAgent)) {
+        this.browseAgent = this.lastLocalAgent;
+        return;
+      }
+      this.browseAgent = this.localAgents[0]?.agent ?? '';
+      return;
+    }
+    if (this.agents.some(item => item.agent === this.browseAgent)) return;
+    this.browseAgent = this.remoteAgent.value || this.agents.find(item => item.ready !== false)?.agent || this.agents[0]?.agent || '';
+  }
+  private async pickTarget(scope: 'server' | 'local', agent: string, model: string): Promise<void> {
+    if (this.anyBusy) return;
+    this.menus.close(true);
+    if (scope === 'local') {
+      if (!this.plugin.account.binding) {
+        this.status.setText('首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent');
+        return;
+      }
+      if (!Object.prototype.hasOwnProperty.call(names, agent)) return;
+      const target = agent as LocalAgent;
+      this.rememberSelection({ mode: target, model: { scope: 'local', agent: target, value: model } });
+      if (this.localAgent === target) {
+        this.model.value = model;
+        this.selectionStatus();
+        return;
+      }
+      await this.switchMode(target, false, model);
+      return;
+    }
+    this.rememberSelection({ mode: 'server', serverAgent: agent, model: { scope: 'server', agent, value: model } });
+    if (this.localAgent) {
+      await this.switchMode('server', false, model, agent);
+      return;
+    }
+    if (this.remoteAgent.value !== agent) {
+      this.remoteAgent.value = agent;
+      this.populateModels(this.selectedModels(), model);
+    } else {
+      this.model.value = model;
+      this.selectionStatus();
+    }
+  }
   private syncScopeUi(): void {
-    const isLocal = !!this.localAgent;
+    this.remoteAgent.hidden = !!this.localAgent;
+    if (this.modelPanel && !this.modelPanel.hidden) this.renderModelMenu();
+  }
+  private renderModelMenu(): void {
+    if (!this.agentRail || !this.modelList) return;
+    const activeScope: 'server' | 'local' = this.localAgent ? 'local' : 'server';
+    const activeAgent = this.localAgent ?? this.remoteAgent.value;
+    const activeModel = this.model.value;
+    if (Platform.isMobile) this.browseScope = 'server';
+    this.ensureBrowseAgent();
     if (this.scopeServerBtn) {
-      this.scopeServerBtn.classList.toggle('is-active', !isLocal);
-      this.scopeServerBtn.setAttribute('aria-checked', String(!isLocal));
+      this.scopeServerBtn.classList.toggle('is-active', this.browseScope === 'server');
+      this.scopeServerBtn.setAttribute('aria-checked', String(this.browseScope === 'server'));
     }
     if (this.scopeLocalBtn) {
-      this.scopeLocalBtn.classList.toggle('is-active', isLocal);
-      this.scopeLocalBtn.setAttribute('aria-checked', String(isLocal));
+      this.scopeLocalBtn.classList.toggle('is-active', this.browseScope === 'local');
+      this.scopeLocalBtn.setAttribute('aria-checked', String(this.browseScope === 'local'));
     }
-    this.remoteAgent.hidden = isLocal;
-    if (this.localAgentSelect) {
-      this.localAgentSelect.hidden = !isLocal;
-      const missing = this.localAgent && !this.localAgents.some(item => item.agent === this.localAgent) ? this.localAgent : '';
-      const sig = JSON.stringify([this.localAgents.map(item => [item.agent, item.version]), missing]);
-      if (this.localAgentSelect.dataset.sig !== sig) {
-        this.localAgentSelect.dataset.sig = sig;
-        this.localAgentSelect.empty();
-        for (const { agent, version } of this.localAgents) {
-          this.localAgentSelect.createEl('option', { value: agent, text: names[agent], attr: { title: version } });
+
+    const scopeEntries = (scope: 'server' | 'local') => scope === 'server'
+      ? this.agents.map(item => ({
+          scope: 'server' as const,
+          agent: item.agent,
+          label: this.agentDisplayName(item.agent),
+          models: item.models,
+          ready: item.ready !== false,
+          meta: item.ready === false ? '未就绪' : ''
+        }))
+      : [
+          ...this.localAgents.map(item => ({
+            scope: 'local' as const,
+            agent: item.agent,
+            label: names[item.agent],
+            models: item.models,
+            ready: true,
+            meta: item.version ? (item.version.startsWith('v') ? item.version : 'v' + item.version) : ''
+          })),
+          ...(this.localAgent && !this.localAgents.some(item => item.agent === this.localAgent)
+            ? [{ scope: 'local' as const, agent: this.localAgent, label: names[this.localAgent], models: [], ready: false, meta: '不可用' }]
+            : [])
+        ];
+
+    const entries = scopeEntries(this.browseScope);
+    const query = this.modelSearch.value.trim().toLowerCase();
+
+    // Left vertical Agent icon rail
+    this.agentRail.empty();
+    for (const entry of entries) {
+      const btn = this.agentRail.createEl('button', {
+        cls: 'obsb-rail-btn',
+        attr: {
+          type: 'button',
+          role: 'tab',
+          'aria-label': entry.label + (entry.ready ? '' : '（' + entry.meta + '）'),
+          'aria-selected': String(entry.agent === this.browseAgent),
+          title: entry.label + (entry.meta ? ' · ' + entry.meta : ''),
+          'data-keep-open': 'true',
+          'data-agent': entry.agent
         }
-        if (missing) {
-          const option = this.localAgentSelect.createEl('option', { value: missing, text: names[missing] + '（不可用）' });
-          option.disabled = true;
-        }
+      });
+      if (entry.agent === this.browseAgent) btn.addClass('is-active');
+      if (!entry.ready) btn.addClass('is-disabled');
+      agentBadge(btn, entry.agent, entry.label);
+      if (entry.scope === activeScope && entry.agent === activeAgent) btn.createSpan({ cls: 'obsb-rail-dot', attr: { 'aria-hidden': 'true' } });
+      btn.addEventListener('click', () => {
+        this.browseAgent = entry.agent;
+        this.modelSearch.value = '';
+        this.modelHighlight = -1;
+        this.renderModelMenu();
+      });
+    }
+
+    // Right Model list (models expanded inside selected Agent, or cross-agent search)
+    this.modelList.empty();
+    const renderOption = (scope: 'server' | 'local', agent: string, agentLabel: string, value: string, text: string, showAgent: boolean, disabled = false) => {
+      const selected = scope === activeScope && agent === activeAgent && value === activeModel;
+      const row = this.modelList.createEl('button', {
+        cls: 'obsb-model-option',
+        attr: { type: 'button', role: 'option', 'aria-selected': String(selected), 'data-agent': agent, 'data-model': value }
+      });
+      row.disabled = disabled || this.anyBusy;
+      const nameSpan = row.createSpan({ cls: 'obsb-model-name', text });
+      if (showAgent) {
+        const scopeTag = !Platform.isMobile && scope !== activeScope ? (scope === 'local' ? '本地 · ' : '服务器 · ') : '';
+        row.createSpan({ cls: 'obsb-model-agent-tag', text: scopeTag + agentLabel });
       }
-      if (this.localAgent) this.localAgentSelect.value = this.localAgent;
-      this.localAgentSelect.disabled = this.anyBusy || !this.localAgents.length;
-    }
-    if (this.modelNote) {
-      let note = this.modelNotice;
-      let warn = !!note;
-      if (!note) {
-        if (isLocal && this.localAgent) {
-          if (this.agentReady) {
-            const ver = this.localAgentVersion
-              ? ' · ' + (this.localAgentVersion.startsWith('v') ? this.localAgentVersion : 'v' + this.localAgentVersion)
-              : '';
-            note = '完全访问 · 可运行命令和修改文件' + ver;
-          } else if (this.localLoaded && !this.localAgents.some(item => item.agent === this.localAgent)) {
-            note = names[this.localAgent] + ' 不可用，请检查本机安装后刷新';
-            warn = true;
+      if (selected) {
+        row.addClass('is-selected');
+        const checkWrap = row.createSpan({ cls: 'obsb-model-check', attr: { 'aria-hidden': 'true' } });
+        setIcon(checkWrap, 'check');
+      }
+      row.title = showAgent ? agentLabel + ' · ' + text : text;
+      void nameSpan;
+      row.addEventListener('click', () => {
+        void this.pickTarget(scope, agent, value).catch(error => this.fail(error));
+      });
+      return row;
+    };
+
+    if (query) {
+      const pool = Platform.isMobile ? scopeEntries('server') : [...scopeEntries('server'), ...scopeEntries('local')];
+      let count = 0;
+      for (const entry of pool) {
+        if (!entry.ready) continue;
+        const agentHit = entry.label.toLowerCase().includes(query) || entry.agent.toLowerCase().includes(query);
+        const candidates: [string, string][] = [['', 'CLI 默认模型'], ...entry.models.map(id => [id, id] as [string, string])];
+        for (const [value, text] of candidates) {
+          if (agentHit || text.toLowerCase().includes(query)) {
+            renderOption(entry.scope, entry.agent, entry.label, value, text, true);
+            count++;
           }
-        } else if (!this.plugin.account.loggedIn) {
-          note = '请先在「账号与设备」登录 OBSB 服务器';
         }
       }
-      this.modelNote.setText(note);
-      this.modelNote.hidden = !note;
-      this.modelNote.classList.toggle('is-warn', warn);
+      if (!count) this.modelList.createDiv({ cls: 'obsb-model-empty', text: '没有匹配的模型或 Agent' });
+    } else if (this.browseScope === 'server' && !this.plugin.account.loggedIn) {
+      this.modelList.createDiv({ cls: 'obsb-model-empty', text: '请先在「账号与设备」登录 OBSB 服务器' });
+    } else if (this.browseScope === 'local' && !this.plugin.account.binding) {
+      this.modelList.createDiv({ cls: 'obsb-model-empty', text: '首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent' });
+    } else if (this.browseScope === 'local' && !entries.length) {
+      this.modelList.createDiv({
+        cls: 'obsb-model-empty',
+        text: this.localLoaded ? '未检测到本地 CLI 工具，请检查 Node.js、Core 和 PATH 后点击刷新' : '正在检测本地 CLI 工具…'
+      });
+    } else {
+      const current = entries.find(item => item.agent === this.browseAgent) ?? entries[0];
+      if (!current) {
+        this.modelList.createDiv({ cls: 'obsb-model-empty', text: '暂无可用 Agent' });
+      } else {
+        const header = this.modelList.createDiv('obsb-model-agent-head');
+        header.createSpan({ text: current.label });
+        if (current.meta) header.createSpan({ cls: 'obsb-model-agent-meta' + (current.ready ? '' : ' is-warn'), text: current.meta });
+        if (!current.ready) {
+          this.modelList.createDiv({
+            cls: 'obsb-model-empty',
+            text: current.scope === 'server' ? '该 Agent 暂未就绪，请管理员检查订阅登录' : current.label + ' 不可用，请检查本机安装后刷新'
+          });
+        } else {
+          renderOption(current.scope, current.agent, current.label, '', 'CLI 默认模型', false);
+          for (const id of current.models) renderOption(current.scope, current.agent, current.label, id, id, false);
+        }
+      }
+    }
+
+    // Footer contextual note
+    const showLocalWarn = this.browseScope === 'local' && !!this.plugin.account.binding && entries.some(item => item.ready);
+    const note = showLocalWarn ? '完全访问 · 可修改文件' : '';
+    this.modelNote.setText(note);
+    this.modelNote.hidden = !note;
+    this.modelFooter.hidden = Platform.isMobile && !note;
+
+    // Preserve keyboard highlight if active
+    const rows = [...this.modelList.querySelectorAll<HTMLButtonElement>('button.obsb-model-option:not(:disabled)')];
+    if (this.modelHighlight >= 0 && this.modelHighlight < rows.length) {
+      rows[this.modelHighlight].classList.add('is-highlighted');
+    } else {
+      this.modelHighlight = -1;
     }
   }
   private selectedModels(): string[] {
@@ -1015,16 +1205,14 @@ class ChatView extends ItemView {
     if (models.includes(previous)) this.model.value = previous;
     this.selectionStatus();
   }
-  private async switchMode(value: string, keepModelMenu = false): Promise<void> {
+  private async switchMode(value: string, keepModelMenu = false, preferredModel?: string, preferredServerAgent?: string): Promise<void> {
     if (this.anyBusy || !this.mode || Platform.isMobile) return;
     if (value !== 'server' && !this.plugin.account.binding) {
       this.mode.value = 'server';
-      this.modelNotice = '首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent';
-      this.status.setText(this.modelNotice);
+      this.status.setText('首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent');
       this.syncScopeUi();
       return;
     }
-    this.modelNotice = '';
     const wasLocal = !!this.localAgent;
     this.drafts.set(wasLocal ? 'local' : 'server', this.input.value);
     this.localAgent = Object.prototype.hasOwnProperty.call(names, value) ? value as LocalAgent : undefined;
@@ -1043,9 +1231,9 @@ class ChatView extends ItemView {
       this.fill(this.drafts.get(local ? 'local' : 'server') ?? '', !keepModelMenu);
     }
     this.syncScopeUi();
-    await this.connect();
+    await this.connect(preferredModel, preferredServerAgent);
   }
-  private async connectNas(epoch: number): Promise<void> {
+  private async connectNas(epoch: number, preferredModel?: string, preferredServerAgent?: string): Promise<void> {
     const preserve = this.model.options.length > 0;
     const previousAgent = preserve ? this.remoteAgent.value : '';
     const previousModel = preserve ? this.model.value : '';
@@ -1078,14 +1266,17 @@ class ChatView extends ItemView {
         this.status.setText('服务器暂无可用 Agent，请管理员检查公共 CLI 的订阅登录和网络');
         return;
       }
-      const preferred = previousAgent || saved.serverAgent || '';
+      const preferred = preferredServerAgent || previousAgent || saved.serverAgent || '';
       const chosen = ready.some(item => item.agent === preferred)
         ? preferred
         : saved.serverAgent && ready.some(item => item.agent === saved.serverAgent)
           ? saved.serverAgent
           : ready[0].agent;
       this.remoteAgent.value = chosen;
-      this.populateModels(this.selectedModels(), preserve && previousAgent === chosen ? previousModel : this.savedModel('server', chosen));
+      this.populateModels(
+        this.selectedModels(),
+        preferredModel !== undefined ? preferredModel : (preserve && previousAgent === chosen ? previousModel : this.savedModel('server', chosen))
+      );
       this.agentReady = true;
       this.selectionStatus();
     } catch (error) {
@@ -1124,7 +1315,7 @@ class ChatView extends ItemView {
     this.syncScopeUi();
     return list;
   }
-  async connect(): Promise<void> {
+  async connect(preferredModel?: string, preferredServerAgent?: string): Promise<void> {
     if (this.anyBusy || this.closed) return;
     this.commands.hidden = this.remoteAgent.hidden = !this.nas;
     this.modelFields.hidden = false;
@@ -1149,14 +1340,14 @@ class ChatView extends ItemView {
         return;
       }
       this.localAgentVersion = found.version;
-      this.populateModels(found.models, preserve ? previousModel : this.savedModel('local', agent));
+      this.populateModels(found.models, preferredModel !== undefined ? preferredModel : (preserve ? previousModel : this.savedModel('local', agent)));
       this.agentReady = true;
       this.selectionStatus();
       this.status.setText(names[agent] + ' ' + found.version + ' · ' + this.status.textContent);
       this.controls();
       return;
     }
-    await Promise.all([local, this.connectNas(epoch)]);
+    await Promise.all([local, this.connectNas(epoch, preferredModel, preferredServerAgent)]);
   }
   private messageBody(role: 'user' | 'assistant', text: string, byline = 'AI 管家', log = this.log): HTMLElement {
     const el = log.createDiv('obsb-message');
