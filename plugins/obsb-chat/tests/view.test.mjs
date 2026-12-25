@@ -1283,3 +1283,33 @@ test('Orca 风格运行位置与模型选择器：左侧 Agent 图标栏、右�
     Platform.isMobile = previousMobile;
   }
 });
+
+test('跨平台 Core 目录解析支持 Windows LOCALAPPDATA、macOS Application Support 与 Linux XDG', async () => {
+  const { appDataDir, managedCore, installCore, selectSource } = await import('../.test-build/main.mjs');
+  const posix = await import('node:path/posix');
+  assert.equal(appDataDir({ LOCALAPPDATA: '/win/data', HOME: '/home/u' }, 'win32', posix), '/win/data');
+  assert.equal(appDataDir({ HOME: '/Users/demo' }, 'darwin', posix), '/Users/demo/Library/Application Support');
+  assert.equal(appDataDir({ HOME: '/home/demo', XDG_DATA_HOME: '/custom/xdg' }, 'linux', posix), '/custom/xdg');
+  assert.equal(appDataDir({ HOME: '/home/demo' }, 'linux', posix), '/home/demo/.local/share');
+  assert.equal(appDataDir({}, 'darwin', posix), undefined);
+
+  const dir = await mkdtemp(join(tmpdir(), 'obsb-mac-core-'));
+  const original = window.require;
+  const load = createRequire(import.meta.url);
+  const hash = 'b'.repeat(64);
+  try {
+    selectSource(undefined);
+    window.require = name => name === 'node:process' ? { env: { HOME: dir }, platform: 'darwin' } : load(name);
+    const store = new Map();
+    const app = { loadLocalStorage: k => store.get(k), saveLocalStorage: (k, v) => store.set(k, v) };
+    assert.equal(managedCore(app, hash), true);
+    installCore(app, { 'cli.mjs': '// ok' }, hash);
+    assert.equal(store.get('obsb-core-installed-v1'), hash);
+    assert.equal(managedCore(app, hash), false);
+    const installed = await readFile(join(dir, 'Library', 'Application Support', 'OBSB', 'packages', hash, 'cli.mjs'), 'utf8');
+    assert.equal(installed, '// ok');
+  } finally {
+    window.require = original;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,7 @@
 import { Platform, type App } from 'obsidian';
 import { skillFiles, skillHash, skillName, skillText, type SkillEntry } from '../../../server/skills.mjs';
 import { ServerError, type ServerAccount } from './server';
+import { appDataDir } from './local';
 
 type Hash = string | null;
 type Conflict = { name: string; local: Hash; remote: Hash };
@@ -25,9 +26,10 @@ function desktopFiles(folder: string, create: boolean) {
   const fs = load('node:fs') as typeof import('node:fs');
   const path = load('node:path') as typeof import('node:path');
   const crypto = load('node:crypto') as typeof import('node:crypto');
-  const env = load('node:process').env;
-  if (!env.LOCALAPPDATA || !path.isAbsolute(env.LOCALAPPDATA)) throw Error();
-  let root = fs.realpathSync(env.LOCALAPPDATA);
+  const { env, platform } = load('node:process') as typeof import('node:process');
+  const base = appDataDir(env, platform, path);
+  if (!base) throw Error();
+  let root = fs.realpathSync(base);
   for (const part of ['OBSB', 'users', folder, 'skills']) {
     root = path.join(root, part);
     if (create && !fs.existsSync(root)) fs.mkdirSync(root, { mode: 0o700 });

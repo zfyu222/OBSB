@@ -1,6 +1,6 @@
 import { Platform, type App } from 'obsidian';
 import type { ServerAccount } from './server';
-import { selectSource } from './local';
+import { appDataDir, selectSource } from './local';
 
 const repository = 'https://github.com/zfyu222/OBSB.git';
 const storage = 'obsb-developer-v1';
@@ -16,8 +16,9 @@ function desktop(): Host {
   const path = load('node:path') as Host['path'];
   const { execFile } = load('node:child_process') as typeof import('node:child_process');
   const { env, platform } = load('node:process') as typeof import('node:process');
-  if (!env.LOCALAPPDATA || !path.isAbsolute(env.LOCALAPPDATA)) throw Error('无法定位本机开发目录');
-  const base = fs.realpathSync(env.LOCALAPPDATA);
+  const rawBase = appDataDir(env, platform, path);
+  if (!rawBase) throw Error('无法定位本机开发目录');
+  const base = fs.realpathSync(rawBase);
   const git: Git = (cwd, args) => new Promise((resolve, reject) => {
     const bin = (env.PATH ?? '').split(path.delimiter).map(p => p.replace(/^"|"$/g, '')).filter(p => path.isAbsolute(p))
       .map(p => path.join(p, platform === 'win32' ? 'git.exe' : 'git'))

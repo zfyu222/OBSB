@@ -25,15 +25,63 @@ export function selectSource(root: string | null | undefined) {
   sourceRoot = root;
   coreChanged();
 }
+export function appDataDir(
+  env: NodeJS.ProcessEnv,
+  platform: string | undefined,
+  path: Pick<typeof import('node:path'), 'isAbsolute' | 'join'>
+): string | undefined {
+  if (env.LOCALAPPDATA && path.isAbsolute(env.LOCALAPPDATA)) return env.LOCALAPPDATA;
+  if (platform === 'darwin' && env.HOME && path.isAbsolute(env.HOME)) {
+    return path.join(env.HOME, 'Library', 'Application Support');
+  }
+  if (platform === 'linux') {
+    if (env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME)) return env.XDG_DATA_HOME;
+    if (env.HOME && path.isAbsolute(env.HOME)) return path.join(env.HOME, '.local', 'share');
+  }
+  return undefined;
+}
+function desktopPath(
+  env: NodeJS.ProcessEnv,
+  platform: string | undefined,
+  path: typeof import('node:path'),
+  fs: typeof import('node:fs')
+): string {
+  const existing = (env.PATH ?? '').split(path.delimiter)
+    .map(entry => entry.replace(/^"|"$/g, ''))
+    .filter(entry => path.isAbsolute(entry));
+  if (platform === 'win32') return existing.join(path.delimiter);
+  const seen = new Set(existing);
+  const add = (dir: string) => {
+    if (path.isAbsolute(dir) && !seen.has(dir) && fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+      seen.add(dir);
+      existing.push(dir);
+    }
+  };
+  if (platform === 'darwin') {
+    add('/opt/homebrew/bin');
+    add('/usr/local/bin');
+  }
+  if (env.HOME && path.isAbsolute(env.HOME)) {
+    add(path.join(env.HOME, '.local', 'bin'));
+    const nvmRoot = path.join(env.HOME, '.nvm', 'versions', 'node');
+    if (fs.statSync(nvmRoot, { throwIfNoEntry: false })?.isDirectory()) {
+      try {
+        const versions = fs.readdirSync(nvmRoot).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+        for (const ver of versions) add(path.join(nvmRoot, ver, 'bin'));
+      } catch { /* ignore unreadable nvm dir */ }
+    }
+  }
+  return existing.join(path.delimiter);
+}
 function destination(hash: string) {
   const load = (window as Window & { require?: NodeRequire }).require;
   if (Platform.isMobile || !load || !/^[a-f0-9]{64}$/.test(hash)) return;
-  const { env } = load('node:process') as typeof import('node:process');
-  if (env.OBSB_CORE_DIR || !env.LOCALAPPDATA) return;
+  const { env, platform } = load('node:process') as typeof import('node:process');
   const path = load('node:path') as typeof import('node:path');
   const fs = load('node:fs') as typeof import('node:fs');
-  if (!path.isAbsolute(env.LOCALAPPDATA)) return;
-  return { path, fs, root: path.join(env.LOCALAPPDATA, 'OBSB', 'packages', hash) };
+  const base = appDataDir(env, platform, path);
+  if (env.OBSB_CORE_DIR || !base) return;
+  return { path, fs, root: path.join(base, 'OBSB', 'packages', hash) };
 }
 export function restoreCore(app: App) {
   const saved = app.loadLocalStorage?.(installedKey);
@@ -79,24 +127,28 @@ function desktop() {
   const fs = load('node:fs') as typeof import('node:fs');
   const { spawn } = load('node:child_process') as typeof import('node:child_process');
   if (sourceRoot === null) throw new Error('开发者模式未就绪，请在账号与设备中重试或退出开发者模式');
-  const root = sourceRoot || env.OBSB_CORE_DIR || installedRoot || (env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'OBSB', 'core'));
+  const base = appDataDir(env, platform, path);
+  const root = sourceRoot || env.OBSB_CORE_DIR || installedRoot || (base && path.join(base, 'OBSB', 'core'));
   if (!root || !path.isAbsolute(root) || !fs.existsSync(path.join(root, 'cli.mjs'))) {
-    throw new Error('未找到本地 Core，请安装到 %LOCALAPPDATA%\\OBSB\\core 或设置 OBSB_CORE_DIR');
+    throw new Error(platform === 'win32'
+      ? '未找到本地 Core，请安装到 %LOCALAPPDATA%\\OBSB\\core 或设置 OBSB_CORE_DIR'
+      : '未找到本地 Core，请在「设置 → 检查更新」同步 Core，或设置 OBSB_CORE_DIR');
   }
-  const node = (env.PATH ?? '').split(path.delimiter)
-    .map(entry => entry.replace(/^"|"$/g, '')).filter(entry => path.isAbsolute(entry))
+  const searchPath = desktopPath(env, platform, path, fs);
+  const node = searchPath.split(path.delimiter)
     .map(entry => path.join(entry, platform === 'win32' ? 'node.exe' : 'node'))
     .find(file => fs.statSync(file, { throwIfNoEntry: false })?.isFile());
   if (!node) throw new Error('未找到 Node.js，请安装并重启 Obsidian');
-  return { spawn, root, node, env, fs, path, entry: path.join(root, 'cli.mjs') };
+  const hostEnv = platform === 'win32' ? env : { ...env, PATH: searchPath };
+  return { spawn, root, node, env: hostEnv, fs, path, entry: path.join(root, 'cli.mjs') };
 }
 
 function run(args: string[], input: string, signal: AbortSignal, onDelta?: (text: string) => void, activity?: Activity): Promise<string> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new Error('已停止'));
-    const { spawn, root, node, entry } = desktop();
+    const { spawn, root, node, env, entry } = desktop();
     const child = spawn(node, [entry, ...args], {
-      cwd: root, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe', 'ipc']
+      cwd: root, env, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe', 'ipc']
     });
     let output = '', diagnostic = '';
     // Ask Core to stop the CLI process tree, including Windows npm shims.
@@ -165,7 +217,7 @@ function borrow(host: ReturnType<typeof desktop>, key: string, agent: LocalAgent
     return worker;
   }
   const child = host.spawn(host.node, [host.entry, workerAction, agent, vault], {
-    cwd: host.root, windowsHide: true, shell: false, stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+    cwd: host.root, env: host.env, windowsHide: true, shell: false, stdio: ['ignore', 'ignore', 'ignore', 'ipc']
   });
   const created: Worker = { key, child };
   workers.add(created);

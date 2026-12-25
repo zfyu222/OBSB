@@ -11,7 +11,7 @@ export { Preferences } from '../src/preferences.ts';
 export { Bookmarks, mergeBookmarkLists, validBookmarkItems } from '../src/bookmarks.ts';
 export { PersonalSkills } from '../src/skills.ts';
 export { DeveloperMode } from '../src/developer.ts';
-export { managedCore, selectSource, installCore } from '../src/local.ts';
+export { appDataDir, managedCore, selectSource, installCore } from '../src/local.ts';
 export { ServerError } from '../src/server.ts';
 export { checkUpdates, installedUpdatedAt, installedVersion, installedVersions, isOptionalPlugin, optionalPluginEnabled, pendingVersion, releaseVersionMap, removePlugin, scheduleUpdates, validOptionalState, verifyBundle } from '../src/updates.ts';
 export { TFile, TFolder } from 'obsidian';
