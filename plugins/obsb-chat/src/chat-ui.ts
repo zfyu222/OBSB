@@ -33,6 +33,9 @@ export class ChatMenus {
     this.active = undefined;
     if (restoreFocus) trigger.focus();
   }
+  closeExcept(cls: string): void {
+    if (this.active && !this.active.panel.classList.contains(cls)) this.close();
+  }
   outside(target: EventTarget | null): void {
     const current = this.active;
     if (current && !current.panel.contains(target as Node) && !current.trigger.contains(target as Node)) this.close();
@@ -52,14 +55,18 @@ export class ChatMenus {
       this.active = { trigger, panel };
       trigger.setAttribute('aria-expanded', 'true');
       panel.hidden = false;
-      panel.querySelector<HTMLElement>('input,button:not(:disabled),select:not(:disabled):not([hidden])')?.focus();
+      const preferred = panel.querySelector<HTMLElement>('.obsb-scope-btn.is-active:not(:disabled)')
+        ?? panel.querySelector<HTMLElement>('input:not(:disabled):not([hidden]):not([tabindex="-1"]),button:not(:disabled):not([hidden]):not([tabindex="-1"]),select:not(:disabled):not([hidden]):not([tabindex="-1"])');
+      preferred?.focus();
     });
     panel.addEventListener('click', e => {
-      if ((e.target as Element).closest('button')) this.close(true);
+      const btn = (e.target as Element).closest('button');
+      if (btn && !btn.hasAttribute('data-keep-open')) this.close(true);
     });
     panel.addEventListener('keydown', e => {
       if ((e.target as Element).closest('select') || !['ArrowUp', 'ArrowDown'].includes(e.key)) return;
-      const items = [...panel.querySelectorAll<HTMLElement>('input,button:not(:disabled):not([hidden]),select:not([hidden]):not(:disabled)')];
+      const items = [...panel.querySelectorAll<HTMLElement>('input,button:not(:disabled):not([hidden]),select:not([hidden]):not(:disabled)')]
+        .filter(el => !el.hasAttribute('aria-hidden') && el.getAttribute('tabindex') !== '-1' && !el.closest('[hidden]'));
       if (!items.length) return;
       e.preventDefault();
       items[(items.indexOf(e.target as HTMLElement) + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();

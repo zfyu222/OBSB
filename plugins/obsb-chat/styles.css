@@ -140,16 +140,78 @@
   border-radius: 12px; max-height: min(52cqh, 340px); overflow-y: auto; overscroll-behavior: contain;
 }
 .obsb-chat .obsb-top-menu { top: calc(10px + var(--obsb-control)); right: var(--obsb-space); width: min(220px, 95cqw); }
-.obsb-chat .obsb-bottom-menu { bottom: calc(100% + 6px); left: 0; width: min(100%, 300px); }
+.obsb-chat .obsb-bottom-menu { bottom: calc(100% + 6px); left: 0; width: min(100%, 304px); }
 .obsb-chat .obsb-recent, .obsb-chat .obsb-slash { width: min(100cqw, 344px); grid-template-columns: minmax(0,1fr); }
 .obsb-chat .obsb-recent input { width: 100%; font-size: var(--font-ui-small); }
-.obsb-chat .obsb-model-menu::before { content: "运行位置与模型"; padding: 0 3px; font-size: 12px; color: var(--text-muted); }
-.is-mobile .obsb-chat .obsb-model-menu::before { content: "服务器与模型"; }
 .obsb-chat .obsb-flyout button { justify-content: flex-start; text-align: left; width: 100%; min-width: 0; }
 .obsb-flyout .obsb-glyph { color: var(--text-muted); }
 .obsb-chat .obsb-flyout select { width: 100%; min-width: 0; max-width: 100%; margin: 0; font-size: 13px; }
-.obsb-chat .obsb-model-menu, .obsb-session-bar { display: grid; gap: 7px; grid-template-columns: minmax(0,1fr); }
-.obsb-chat .obsb-model-menu { padding: 10px; }
+.obsb-chat .obsb-model-menu {
+  display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr);
+  padding: 12px; border-radius: 14px;
+}
+.obsb-chat .obsb-menu-head {
+  font-size: 12px; font-weight: 600; color: var(--text-muted); padding: 0 2px; line-height: 1.3;
+}
+.obsb-chat .obsb-scope-section { display: grid; gap: 6px; }
+.obsb-chat .obsb-scope-label {
+  font-size: 11px; font-weight: 500; color: var(--text-muted); padding: 0 2px; line-height: 1.2;
+}
+.obsb-chat .obsb-scope-switch {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 3px;
+  border-radius: 10px; background: var(--background-secondary); border: 1px solid var(--obsb-line);
+}
+.obsb-chat .obsb-flyout button.obsb-scope-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 30px; min-height: 30px; padding: 0 8px; border-radius: 7px; border: 0;
+  background: transparent; color: var(--text-muted); font-size: 13px; font-weight: 500;
+  box-shadow: none; text-align: center; cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+.obsb-chat .obsb-flyout button.obsb-scope-btn:not(:disabled):not(.is-active):hover {
+  color: var(--text-normal); background: transparent;
+}
+.obsb-chat .obsb-flyout button.obsb-scope-btn.is-active {
+  background: var(--obsb-pop); color: var(--text-normal); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 0 0 1px var(--obsb-line);
+}
+.theme-dark .obsb-chat .obsb-flyout button.obsb-scope-btn.is-active {
+  background: color-mix(in srgb, var(--text-normal) 10%, var(--background-secondary));
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 1px var(--background-modifier-border-hover, var(--obsb-line));
+}
+.obsb-chat .obsb-flyout button.obsb-scope-btn .obsb-glyph svg { width: 14px; height: 14px; }
+.obsb-chat .obsb-flyout button.obsb-scope-btn.is-active .obsb-glyph { color: var(--interactive-accent); }
+.obsb-chat .obsb-flyout button.obsb-scope-btn:focus { outline: none; }
+.obsb-chat .obsb-flyout button.obsb-scope-btn:not(:disabled):focus-visible {
+  outline: 2px solid var(--interactive-accent); outline-offset: -2px;
+}
+.obsb-chat .obsb-flyout button.obsb-scope-btn:disabled { opacity: 0.55; cursor: default; }
+.obsb-chat .obsb-menu-divider { height: 1px; background: var(--obsb-line); margin: 0 -2px; }
+.obsb-chat .obsb-session-bar { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.obsb-chat .obsb-field {
+  display: grid; grid-template-columns: 42px minmax(0, 1fr); align-items: center; gap: 8px; min-width: 0;
+}
+.obsb-chat .obsb-field-label {
+  font-size: 12px; font-weight: 500; color: var(--text-muted); white-space: nowrap; padding-left: 2px;
+}
+.obsb-chat .obsb-model-menu select {
+  height: 32px; min-height: 32px; padding-inline: 10px 26px; border-radius: 8px;
+  border: 1px solid var(--obsb-line); background-color: var(--background-modifier-form-field);
+  color: var(--text-normal); font-size: 13px; box-shadow: none; outline: none;
+}
+.obsb-chat .obsb-model-menu select:hover:not(:disabled) {
+  border-color: var(--background-modifier-border-hover, var(--text-faint));
+}
+.obsb-chat .obsb-model-menu select:is(:focus, :focus-visible) {
+  border-color: var(--interactive-accent); outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--interactive-accent) 18%, transparent);
+}
+.obsb-chat .obsb-model-menu select:disabled { opacity: 0.6; cursor: default; }
+.obsb-chat .obsb-model-note {
+  font-size: 11px; line-height: 1.45; color: var(--text-muted);
+  padding: 2px 2px 0; overflow-wrap: anywhere;
+}
+.obsb-chat .obsb-model-note.is-warn { color: var(--text-warning, var(--text-error)); }
 .obsb-menu-note { font-size: 12px; padding: 5px 9px; color: var(--text-muted); }
 .obsb-chat .obsb-slash button { font-family: var(--font-monospace); justify-content: space-between; }
 .obsb-chat .obsb-slash button span { font: 12px var(--font-interface); color: var(--text-muted); }

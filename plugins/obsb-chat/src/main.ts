@@ -344,7 +344,17 @@ class ChatView extends ItemView {
   private modelLabel!: HTMLElement;
   private route!: HTMLElement;
   private remoteAgent!: HTMLSelectElement;
+  private localAgentSelect?: HTMLSelectElement;
+  private modelFields!: HTMLElement;
+  private modelNote!: HTMLElement;
+  private scopeServerBtn?: HTMLButtonElement;
+  private scopeLocalBtn?: HTMLButtonElement;
   private agents: Agent[] = [];
+  private localAgents: { agent: LocalAgent; version: string; models: string[] }[] = [];
+  private localLoaded = false;
+  private localAgentVersion = '';
+  private lastLocalAgent?: LocalAgent;
+  private modelNotice = '';
   private chatId?: string;
   private runningId?: string;
   private unsubscribe?: () => void;
@@ -448,11 +458,56 @@ class ChatView extends ItemView {
     this.modelPicker = icon(this.button(actions, '选择 Agent 和模型', () => {}), 'chevron-down');
     this.modelPicker.addClass('obsb-picker');
     this.modelLabel = this.modelPicker.createSpan({ cls: 'obsb-model-label' });
-    const picker = this.menus.add(this.modelPicker, 'obsb-bottom-menu obsb-model-menu');
+    const picker = this.menus.add(this.modelPicker, 'obsb-bottom-menu obsb-model-menu', () => {
+      this.modelNotice = '';
+      this.syncScopeUi();
+    });
     this.route = dock.createDiv('obsb-route');
     this.modeLabel = this.route.createDiv('obsb-location');
-    if (!Platform.isMobile) {
-      const mode = this.mode = picker.createEl('select', { cls: 'obsb-agent', attr: { 'aria-label': '运行位置与 Agent' } });
+    if (Platform.isMobile) {
+      picker.createDiv({ cls: 'obsb-menu-head', text: '服务器与模型' });
+    } else {
+      const scopeSection = picker.createDiv('obsb-scope-section');
+      scopeSection.createDiv({ cls: 'obsb-scope-label', text: '运行位置' });
+      const scopeSwitch = scopeSection.createDiv({ cls: 'obsb-scope-switch', attr: { role: 'radiogroup', 'aria-label': '运行位置' } });
+      const makeScopeBtn = (text: string, glyph: string, onSelect: () => void) => {
+        const btn = scopeSwitch.createEl('button', { cls: 'obsb-scope-btn', text, attr: { type: 'button', role: 'radio', 'aria-checked': 'false', 'data-keep-open': 'true' } });
+        icon(btn, glyph, false);
+        btn.addEventListener('click', onSelect);
+        return btn;
+      };
+      this.scopeServerBtn = makeScopeBtn('服务器', 'server', () => {
+        if (this.anyBusy) return;
+        this.modelNotice = '';
+        if (this.localAgent) void this.switchMode('server', true).catch(error => this.fail(error));
+        else this.syncScopeUi();
+      });
+      this.scopeLocalBtn = makeScopeBtn('本地', 'laptop', () => {
+        if (this.anyBusy) return;
+        if (!this.plugin.account.binding) {
+          this.modelNotice = '首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent';
+          this.status.setText(this.modelNotice);
+          this.syncScopeUi();
+          return;
+        }
+        if (this.localAgent) {
+          this.modelNotice = '';
+          this.syncScopeUi();
+          return;
+        }
+        if (!this.localAgents.length) {
+          this.modelNotice = '未检测到本地 CLI 工具，请检查 Node.js、Core 和 PATH 后刷新';
+          this.syncScopeUi();
+          return;
+        }
+        const target = this.lastLocalAgent && this.localAgents.some(item => item.agent === this.lastLocalAgent)
+          ? this.lastLocalAgent : this.localAgents[0].agent;
+        void this.switchMode(target, true).catch(error => this.fail(error));
+      });
+      picker.createDiv('obsb-menu-divider');
+      // Keep the native select synced for backward-compatible scripting/tests without duplicating UI.
+      const mode = this.mode = picker.createEl('select', { cls: 'obsb-agent', attr: { 'aria-label': '运行位置与 Agent', 'aria-hidden': 'true', tabindex: '-1' } });
+      mode.hidden = true;
       mode.createEl('option', { value: 'server', text: '服务器' });
       this.register(onCoreChange(() => {
         if (this.closed) return;
@@ -462,15 +517,27 @@ class ChatView extends ItemView {
       }));
       mode.addEventListener('change', () => { void this.switchMode(mode.value).catch(error => this.fail(error)); });
     }
-    const choices = picker.createDiv('obsb-session-bar');
+    const choices = this.modelFields = picker.createDiv('obsb-session-bar');
     choices.hidden = true;
-    this.remoteAgent = choices.createEl('select', { attr: { 'aria-label': '服务器 Agent' } });
+    const agentRow = choices.createDiv('obsb-field');
+    agentRow.createSpan({ cls: 'obsb-field-label', text: 'Agent' });
+    this.remoteAgent = agentRow.createEl('select', { attr: { 'aria-label': '服务器 Agent' } });
     this.remoteAgent.addEventListener('change', () => {
       const agent = this.remoteAgent.value;
       this.rememberSelection({ mode: 'server', serverAgent: agent });
       this.populateModels(this.selectedModels(), this.savedModel('server', agent));
     });
-    this.model = choices.createEl('select', { attr: { 'aria-label': '模型' } });
+    if (!Platform.isMobile) {
+      this.localAgentSelect = agentRow.createEl('select', { attr: { 'aria-label': '本地 Agent' } });
+      this.localAgentSelect.hidden = true;
+      this.localAgentSelect.addEventListener('change', () => {
+        const agent = this.localAgentSelect!.value;
+        if (agent) void this.switchMode(agent, true).catch(error => this.fail(error));
+      });
+    }
+    const modelRow = choices.createDiv('obsb-field');
+    modelRow.createSpan({ cls: 'obsb-field-label', text: '模型' });
+    this.model = modelRow.createEl('select', { attr: { 'aria-label': '模型' } });
     this.model.addEventListener('change', () => {
       if (this.localAgent) {
         this.rememberSelection({ mode: this.localAgent, model: { scope: 'local', agent: this.localAgent, value: this.model.value } });
@@ -480,6 +547,9 @@ class ChatView extends ItemView {
       this.selectionStatus();
       this.menus.close(true);
     });
+    this.modelNote = picker.createDiv('obsb-model-note');
+    this.modelNote.hidden = true;
+    this.syncScopeUi();
     this.status = this.route.createDiv('obsb-status');
     this.status.setAttribute('role', 'status');
     icon(this.button(attachments, '当前笔记', () => {
@@ -561,7 +631,7 @@ class ChatView extends ItemView {
     });
     if (!Platform.isMobile && this.plugin.account.binding) {
       const saved = this.savedSelection();
-      if (saved.mode !== 'server') this.localAgent = saved.mode;
+      if (saved.mode !== 'server') this.localAgent = this.lastLocalAgent = saved.mode;
     }
     await this.connect();
   }
@@ -580,11 +650,11 @@ class ChatView extends ItemView {
     const height = this.input.value ? this.input.scrollHeight : 0;
     this.input.style.height = (Platform.isMobile ? Math.max(44, Math.min(104, height)) : Math.max(40, height)) + 'px';
   }
-  private fill(text: string): void {
+  private fill(text: string, focus = true): void {
     this.input.value = text;
     this.slash.hidden = true;
     this.resizeInput();
-    this.input.focus();
+    if (focus) this.input.focus();
   }
   private editPrompt(text: string, context?: Context): void {
     if (this.input.value || this.context) {
@@ -634,9 +704,10 @@ class ChatView extends ItemView {
     this.suggestions.hidden = !this.login.hidden;
     this.updateJump();
   }
-  private clearMessages(): void {
+  private clearMessages(keepModelMenu = false): void {
     this.endProgress();
-    this.menus.close();
+    if (keepModelMenu) this.menus.closeExcept('obsb-model-menu');
+    else this.menus.close();
     this.slash.hidden = true;
     for (const session of this.sessions) {
       session.request?.abort();
@@ -831,12 +902,67 @@ class ChatView extends ItemView {
     this.modelPicker.disabled = this.submitting || (Platform.isMobile && !this.agentReady);
     this.sendButton.hidden = this.submitting;
     if (this.mode) this.mode.disabled = this.anyBusy;
+    if (this.scopeServerBtn) this.scopeServerBtn.disabled = this.anyBusy;
+    if (this.scopeLocalBtn) this.scopeLocalBtn.disabled = this.anyBusy;
     this.remoteAgent.disabled = !this.agentReady || this.submitting;
     this.model.disabled = !this.agentReady || this.submitting;
     this.sendButton.disabled = !this.agentReady || this.submitting;
     this.stopButton.disabled = !this.submitting || this.stopping;
     this.stopButton.hidden = !this.submitting;
     this.commands.disabled = !this.agentReady || this.submitting;
+    this.syncScopeUi();
+  }
+  private syncScopeUi(): void {
+    const isLocal = !!this.localAgent;
+    if (this.scopeServerBtn) {
+      this.scopeServerBtn.classList.toggle('is-active', !isLocal);
+      this.scopeServerBtn.setAttribute('aria-checked', String(!isLocal));
+    }
+    if (this.scopeLocalBtn) {
+      this.scopeLocalBtn.classList.toggle('is-active', isLocal);
+      this.scopeLocalBtn.setAttribute('aria-checked', String(isLocal));
+    }
+    this.remoteAgent.hidden = isLocal;
+    if (this.localAgentSelect) {
+      this.localAgentSelect.hidden = !isLocal;
+      const missing = this.localAgent && !this.localAgents.some(item => item.agent === this.localAgent) ? this.localAgent : '';
+      const sig = JSON.stringify([this.localAgents.map(item => [item.agent, item.version]), missing]);
+      if (this.localAgentSelect.dataset.sig !== sig) {
+        this.localAgentSelect.dataset.sig = sig;
+        this.localAgentSelect.empty();
+        for (const { agent, version } of this.localAgents) {
+          this.localAgentSelect.createEl('option', { value: agent, text: names[agent], attr: { title: version } });
+        }
+        if (missing) {
+          const option = this.localAgentSelect.createEl('option', { value: missing, text: names[missing] + '（不可用）' });
+          option.disabled = true;
+        }
+      }
+      if (this.localAgent) this.localAgentSelect.value = this.localAgent;
+      this.localAgentSelect.disabled = this.anyBusy || !this.localAgents.length;
+    }
+    if (this.modelNote) {
+      let note = this.modelNotice;
+      let warn = !!note;
+      if (!note) {
+        if (isLocal && this.localAgent) {
+          if (this.agentReady) {
+            const ver = this.localAgentVersion
+              ? ' · ' + (this.localAgentVersion.startsWith('v') ? this.localAgentVersion : 'v' + this.localAgentVersion)
+              : '';
+            note = '完全访问 · 可运行命令和修改文件' + ver;
+          } else if (this.localLoaded && !this.localAgents.some(item => item.agent === this.localAgent)) {
+            note = names[this.localAgent] + ' 不可用，请检查本机安装后刷新';
+            warn = true;
+          }
+        } else if (!this.plugin.account.loggedIn) {
+          note = '请先在「账号与设备」登录 OBSB 服务器';
+        }
+      }
+      this.modelNote.setText(note);
+      this.modelNote.hidden = !note;
+      this.modelNote.classList.toggle('is-warn', warn);
+    }
   }
   private selectedModels(): string[] {
     return this.agents.find(item => item.agent === this.remoteAgent.value)?.models ?? [];
@@ -889,27 +1015,34 @@ class ChatView extends ItemView {
     if (models.includes(previous)) this.model.value = previous;
     this.selectionStatus();
   }
-  private async switchMode(value: string): Promise<void> {
+  private async switchMode(value: string, keepModelMenu = false): Promise<void> {
     if (this.anyBusy || !this.mode || Platform.isMobile) return;
     if (value !== 'server' && !this.plugin.account.binding) {
       this.mode.value = 'server';
-      this.status.setText('首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent');
+      this.modelNotice = '首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent';
+      this.status.setText(this.modelNotice);
+      this.syncScopeUi();
       return;
     }
+    this.modelNotice = '';
     const wasLocal = !!this.localAgent;
     this.drafts.set(wasLocal ? 'local' : 'server', this.input.value);
     this.localAgent = Object.prototype.hasOwnProperty.call(names, value) ? value as LocalAgent : undefined;
+    if (this.localAgent) this.lastLocalAgent = this.localAgent;
+    this.mode.value = this.localAgent ?? 'server';
     this.rememberSelection({ mode: this.localAgent ?? 'server' });
     this.agentRequest?.abort();
     const local = !!this.localAgent;
     this.agentReady = false;
+    this.localAgentVersion = '';
     this.model.empty();
     if (!wasLocal || !local) {
       this.resetAgentChat();
-      this.clearMessages();
+      this.clearMessages(keepModelMenu);
       this.context = undefined; this.contextEl.empty();
-      this.fill(this.drafts.get(local ? 'local' : 'server') ?? '');
+      this.fill(this.drafts.get(local ? 'local' : 'server') ?? '', !keepModelMenu);
     }
+    this.syncScopeUi();
     await this.connect();
   }
   private async connectNas(epoch: number): Promise<void> {
@@ -919,8 +1052,9 @@ class ChatView extends ItemView {
     this.agentReady = false; this.controls();
     const account = this.plugin.account;
     if (!account.loggedIn) {
-      this.remoteAgent.empty(); this.model.empty(); this.model.parentElement!.hidden = true;
+      this.remoteAgent.empty(); this.model.empty(); this.modelFields.hidden = true;
       this.status.setText('点击「账号与设备」登录 OBSB 服务器');
+      this.syncScopeUi();
       return;
     }
     this.status.setText('正在连接 OBSB 服务器…');
@@ -958,7 +1092,7 @@ class ChatView extends ItemView {
       if (epoch === this.epoch && !this.closed) {
         this.agents = [];
         this.remoteAgent.empty(); this.model.empty();
-        this.model.parentElement!.hidden = true;
+        this.modelFields.hidden = true;
         this.fail(error);
       }
     } finally {
@@ -967,11 +1101,18 @@ class ChatView extends ItemView {
   }
   private async discoverLocal() {
     const mode = this.mode;
-    if (!mode || !this.plugin.account.binding) return [];
+    if (!mode || !this.plugin.account.binding) {
+      this.localAgents = [];
+      this.localLoaded = true;
+      this.syncScopeUi();
+      return [];
+    }
     this.discovery?.abort();
     const probe = this.discovery = new AbortController();
     const list = await this.plugin.local.discover(probe.signal).catch(() => []);
     if (probe.signal.aborted || this.closed) return [];
+    this.localAgents = list;
+    this.localLoaded = true;
     mode.empty();
     mode.createEl('option', { value: 'server', text: '服务器' });
     for (const {agent, version} of list) {
@@ -980,22 +1121,24 @@ class ChatView extends ItemView {
     mode.title = list.length ? '本地工具按安装状态显示，订阅由本机 CLI 管理' : '未检测到本地工具，请检查 Node.js、Core 和 PATH 后刷新';
     // Do not silently send an outstanding local draft to the server.
     if (this.localAgent) mode.value = this.localAgent;
+    this.syncScopeUi();
     return list;
   }
   async connect(): Promise<void> {
     if (this.anyBusy || this.closed) return;
     this.commands.hidden = this.remoteAgent.hidden = !this.nas;
-    this.model.parentElement!.hidden = false;
+    this.modelFields.hidden = false;
     this.slash.hidden = true;
     this.input.placeholder = this.nas ? '提问或描述任务，输入 / 查看命令' : '提问或描述任务…';
     const epoch = ++this.epoch;
     const local = this.discoverLocal();
     if (this.localAgent) {
       const agent = this.localAgent;
+      this.lastLocalAgent = agent;
       const preserve = this.model.options.length > 0;
       const previousModel = preserve ? this.model.value : '';
       this.agentRequest?.abort();
-      this.agentReady = false; this.controls();
+      this.agentReady = false; this.localAgentVersion = ''; this.controls();
       this.status.setText('正在检测本机 ' + names[agent] + '…');
       const found = (await local).find(item => item.agent === agent);
       if (this.closed || epoch !== this.epoch) return;
@@ -1005,6 +1148,7 @@ class ChatView extends ItemView {
         this.controls();
         return;
       }
+      this.localAgentVersion = found.version;
       this.populateModels(found.models, preserve ? previousModel : this.savedModel('local', agent));
       this.agentReady = true;
       this.selectionStatus();
