@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 
-export const SCHEDULES = new Set(['once', 'daily', 'weekdays', 'weekly', 'interval']);
+export const SCHEDULES = new Set(['once', 'daily', 'weekdays', 'weekly', 'monthly', 'interval']);
 export const MAX_REMINDERS_PER_USER = 100;
+export const MAX_INTERVAL_MINUTES = 525600;
 export const DEFAULT_TIMEZONE = 'Asia/Shanghai';
 
 export function validTimezone(tz) {
@@ -106,7 +107,18 @@ export function computeNextRun(reminder, afterMs) {
   const tz = normalizeTimezone(reminder.timezone);
   if (reminder.schedule === 'interval') {
     const mins = reminder.intervalMinutes;
-    if (!Number.isSafeInteger(mins) || mins < 1 || mins > 43200) return null;
+    if (!Number.isSafeInteger(mins) || mins < 1 || mins > MAX_INTERVAL_MINUTES) return null;
+    if (reminder.date && reminder.time) {
+      const d = parseDateStr(reminder.date);
+      const t = parseTimeStr(reminder.time);
+      if (d && t) {
+        const first = zonedTimeToMs(d.year, d.month, d.day, t.hour, t.minute, tz);
+        if (first > afterMs) return first;
+        const step = mins * 60000;
+        const cycles = Math.floor((afterMs - first) / step) + 1;
+        return first + cycles * step;
+      }
+    }
     return afterMs + mins * 60000;
   }
   const t = parseTimeStr(reminder.time);
@@ -117,6 +129,20 @@ export function computeNextRun(reminder, afterMs) {
     return zonedTimeToMs(d.year, d.month, d.day, t.hour, t.minute, tz);
   }
   const start = localParts(afterMs, tz);
+  if (reminder.schedule === 'monthly') {
+    const targetDay = reminder.dayOfMonth;
+    if (!Number.isInteger(targetDay) || targetDay < 1 || targetDay > 31) return null;
+    for (let offset = 0; offset <= 13; offset++) {
+      const totalMonth = (start.year * 12 + (start.month - 1)) + offset;
+      const year = Math.floor(totalMonth / 12);
+      const month = (totalMonth % 12) + 1;
+      const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+      const day = Math.min(targetDay, lastDay);
+      const candidate = zonedTimeToMs(year, month, day, t.hour, t.minute, tz);
+      if (candidate > afterMs) return candidate;
+    }
+    return null;
+  }
   const allowedDays = reminder.schedule === 'weekdays'
     ? new Set([1, 2, 3, 4, 5])
     : reminder.schedule === 'weekly'
@@ -152,14 +178,29 @@ export function validateReminderInput(input, { fallbackTimezone = DEFAULT_TIMEZO
   let time = '';
   let date = '';
   let weekdays = [];
+  let dayOfMonth = 0;
   let intervalMinutes = 0;
 
   if (schedule === 'interval') {
     const mins = Number(input.intervalMinutes);
-    if (!Number.isSafeInteger(mins) || mins < 1 || mins > 43200) {
-      return { error: '间隔时间需为 1 至 43200 分钟' };
+    if (!Number.isSafeInteger(mins) || mins < 1 || mins > MAX_INTERVAL_MINUTES) {
+      return { error: `间隔时间需为 1 至 ${MAX_INTERVAL_MINUTES} 分钟` };
     }
     intervalMinutes = mins;
+    if (input.date !== undefined && input.date !== '') {
+      if (typeof input.date !== 'string' || !parseDateStr(input.date)) {
+        return { error: '开始日期格式需为 YYYY-MM-DD' };
+      }
+      date = input.date;
+      if (input.time !== undefined && input.time !== '') {
+        if (typeof input.time !== 'string' || !parseTimeStr(input.time)) {
+          return { error: '时间格式需为 HH:mm' };
+        }
+        time = input.time;
+      } else {
+        time = '09:00';
+      }
+    }
   } else {
     if (typeof input.time !== 'string' || !parseTimeStr(input.time)) {
       return { error: '时间格式需为 HH:mm' };
@@ -179,11 +220,17 @@ export function validateReminderInput(input, { fallbackTimezone = DEFAULT_TIMEZO
         return { error: '星期值需为 0 至 6' };
       }
       weekdays = unique.sort((a, b) => a - b);
+    } else if (schedule === 'monthly') {
+      const dom = Number(input.dayOfMonth);
+      if (!Number.isInteger(dom) || dom < 1 || dom > 31) {
+        return { error: '每月日期需为 1 至 31' };
+      }
+      dayOfMonth = dom;
     }
   }
 
   const enabled = input.enabled === undefined ? true : Boolean(input.enabled);
-  const draft = { title, body, notePath, schedule, time, date, weekdays, intervalMinutes, timezone, enabled };
+  const draft = { title, body, notePath, schedule, time, date, weekdays, dayOfMonth, intervalMinutes, timezone, enabled };
   const nextRunAt = enabled ? computeNextRun(draft, now) : null;
   if (isCreate && enabled && schedule === 'once' && nextRunAt !== null && nextRunAt < now - 60000) {
     return { error: '一次性提醒时间不能早于当前时间' };
@@ -201,6 +248,7 @@ export function createReminderRecord(validated, now = Date.now()) {
     time: validated.time,
     date: validated.date,
     weekdays: validated.weekdays,
+    dayOfMonth: validated.dayOfMonth ?? 0,
     intervalMinutes: validated.intervalMinutes,
     timezone: validated.timezone,
     enabled: validated.enabled,
@@ -293,14 +341,14 @@ export function parseQuickReminder(raw, now = Date.now(), timezone = DEFAULT_TIM
 
   const cleanTitle = s => s.replace(/^[，,：:\s]*(?:提醒我|记得|去)?\s*/, '').trim();
 
-  // 1) Recurring interval: 每30分钟 站起来 / 每隔2小时 喝水
+  // 1) Recurring interval: 每30分钟 站起来 / 每隔2小时 喝水 / 每28天 大姨妈提醒
   const every = /^每(?:隔)?\s*(\d{1,4})\s*(分钟|分|小时|时|天|m|min|h|hr|d)\s+(.+)$/i.exec(text);
   if (every) {
     const n = Number(every[1]);
     const unit = every[2].toLowerCase();
     const mult = unit === '天' || unit === 'd' ? 1440 : unit === '小时' || unit === '时' || unit === 'h' || unit === 'hr' ? 60 : 1;
     const title = cleanTitle(every[3]);
-    if (n >= 1 && n * mult <= 43200 && title) {
+    if (n >= 1 && n * mult <= MAX_INTERVAL_MINUTES && title) {
       return { value: { title, schedule: 'interval', intervalMinutes: n * mult, timezone: tz } };
     }
   }
@@ -312,7 +360,7 @@ export function parseQuickReminder(raw, now = Date.now(), timezone = DEFAULT_TIM
     const unit = rel[2].toLowerCase();
     const mult = unit === '天' || unit === 'd' ? 1440 : unit === '小时' || unit === '时' || unit === 'h' || unit === 'hr' ? 60 : 1;
     const title = cleanTitle(rel[3]);
-    if (n >= 1 && n * mult <= 43200 && title) {
+    if (n >= 1 && n * mult <= MAX_INTERVAL_MINUTES && title) {
       const target = localParts(now + n * mult * 60000, tz);
       return {
         value: {
@@ -354,6 +402,19 @@ export function parseQuickReminder(raw, now = Date.now(), timezone = DEFAULT_TIM
     const title = cleanTitle(wk[3]);
     if (days.length && c && title) {
       return { value: { title, schedule: 'weekly', weekdays: days, time: `${pad2(c.hour)}:${pad2(c.minute)}`, timezone: tz } };
+    }
+  }
+
+  // 5b) Monthly: 每月26号 09:00 交房租 / 每月1日 写月报
+  const mo = /^每月\s*(\d{1,2})\s*[日号]?\s*(.+)$/.exec(text);
+  if (mo) {
+    const dayOfMonth = Number(mo[1]);
+    const restMo = mo[2].trim();
+    const c = parseClockExpr(restMo);
+    const title = c ? cleanTitle(c.rest) : cleanTitle(restMo);
+    const time = c ? `${pad2(c.hour)}:${pad2(c.minute)}` : '09:00';
+    if (dayOfMonth >= 1 && dayOfMonth <= 31 && title) {
+      return { value: { title, schedule: 'monthly', dayOfMonth, time, timezone: tz } };
     }
   }
 
@@ -430,6 +491,6 @@ export function parseQuickReminder(raw, now = Date.now(), timezone = DEFAULT_TIM
   }
 
   return {
-    error: '无法识别提醒时间。示例：明天 09:00 写周报、30分钟后 喝水、每天 08:30 晨间回顾、工作日 09:00 查邮件、每周一三五 07:30 跑步、每2小时 休息'
+    error: '无法识别提醒时间。示例：明天 09:00 写周报、30分钟后 喝水、每天 08:30 晨间回顾、工作日 09:00 查邮件、每周一三五 07:30 跑步、每月26号 09:00 交房租、每28天 大姨妈提醒'
   };
 }

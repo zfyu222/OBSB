@@ -26,7 +26,7 @@
 
 ## 自动化提醒
 
-登录设备通过 `GET /v1/reminders` 读取本人提醒列表及待处理提醒（`{ serverTime, reminders, due }`），通过 `POST /v1/reminders` 执行 `create`（支持结构化 `reminder` 或快捷中文/ISO 文本 `quick`）、`update`、`delete`、`toggle`、`ack`、`snooze` 和 `ack-all`。每账号最多 100 条提醒，支持一次性、每天、工作日、每周多选和分钟间隔重复。管理服务定时扫描并触发到期提醒（错过的重复提醒自动跳到下一次未来时间，避免重复刷屏；一次性提醒触发后自动停用，延后时重新启用）。跨设备同步确认与延后状态。更新已有预览环境时需同时更新 `reminders.mjs` 与 HTTPS 转发脚本，管理服务启动时自动建表。
+登录设备通过 `GET /v1/reminders` 读取本人提醒列表及待处理提醒（`{ serverTime, reminders, due }`），通过 `POST /v1/reminders` 执行 `create`（支持结构化 `reminder` 或快捷中文/ISO 文本 `quick`）、`update`、`delete`、`toggle`、`ack`、`snooze` 和 `ack-all`。每账号最多 100 条提醒，支持一次性、每天、工作日、每周多选、每月（1–31 号，月末自动顺延至当月最后一天）和分钟/小时/天间隔重复（最长 365 天，可选 `date`+`time` 指定首次触发时间）。管理服务定时扫描并触发到期提醒（错过的重复提醒自动跳到下一次未来时间，避免重复刷屏；一次性提醒触发后自动停用，延后时重新启用）。跨设备同步确认与延后状态。更新已有预览环境时需同时更新 `reminders.mjs` 与 HTTPS 转发脚本，管理服务启动时自动建表。
 
 ## 在群晖上试运行
 

@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-const { Reminders, Notice, ServerError, formatRemindersMarkdown, formatScheduleLabel } = await import('../.test-build/main.mjs');
+const {
+  Reminders,
+  Notice,
+  ServerError,
+  applyReminderActions,
+  buildReminderInstruction,
+  extractReminderActions,
+  formatRemindersMarkdown,
+  formatScheduleLabel,
+  needsReminderPrompt
+} = await import('../.test-build/main.mjs');
 
 function makeAccount(owner = 'u-1', url = 'https://obsb.example') {
   const listeners = new Set();
@@ -125,4 +135,37 @@ test('Reminders formatScheduleLabel and formatRemindersMarkdown render readable 
   assert.match(md, /晨间回顾/);
   assert.match(md, /Raw\/日志\.md/);
   assert.match(formatRemindersMarkdown([], [], now), /当前没有自动化提醒/);
+  assert.equal(formatScheduleLabel({ ...r, schedule: 'monthly', dayOfMonth: 26, time: '09:00' }), '每月 26 日 09:00');
+  assert.equal(formatScheduleLabel({ ...r, schedule: 'interval', intervalMinutes: 28 * 1440 }), '每 28 天');
+});
+
+test('Natural-language reminder bridge detects intent, parses obsb-reminder blocks, and executes actions', async () => {
+  assert.equal(needsReminderPrompt('帮我设置一个大姨妈自动提醒'), true);
+  assert.equal(needsReminderPrompt('每周五下午五点提醒我写周报'), true);
+  assert.equal(needsReminderPrompt('帮我总结这篇笔记'), false);
+
+  const instr = buildReminderInstruction([], Date.now());
+  assert.match(instr, /obsb-reminder/);
+
+  const raw = '好的，已为你按 28 天周期推算并设置。\n\n```obsb-reminder\n{"action":"create","title":"大姨妈提醒","schedule":"interval","intervalMinutes":40320,"date":"2027-01-23","time":"09:00"}\n```';
+  const { cleaned, actions } = extractReminderActions(raw);
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].title, '大姨妈提醒');
+  assert.doesNotMatch(cleaned, /obsb-reminder/);
+  assert.match(cleaned, /28 天周期/);
+
+  const app = makeApp();
+  const account = makeAccount();
+  account.setHandler(async payload => ({
+    serverTime: Date.now(),
+    reminders: [{ ...payload.reminder, id: 'r-new', enabled: true, nextRunAt: Date.now() + 86400000, dueAt: null, snoozedUntil: null, weekdays: [], createdAt: Date.now(), updatedAt: Date.now() }],
+    due: [],
+    created: { ...payload.reminder, id: 'r-new', enabled: true, nextRunAt: Date.now() + 86400000, dueAt: null, snoozedUntil: null, weekdays: [], createdAt: Date.now(), updatedAt: Date.now() }
+  }));
+  const manager = new Reminders(app, account);
+  const results = await applyReminderActions(manager, actions);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].ok, true);
+  assert.match(results[0].message, /大姨妈提醒/);
+  assert.match(results[0].message, /每 28 天/);
 });

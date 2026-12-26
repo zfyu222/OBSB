@@ -486,3 +486,14 @@ body.is-mobile:has(.workspace-leaf.mod-active .workspace-leaf-content[data-type=
 .is-mobile .obsb-reminders-form textarea {
   font-size: 16px;
 }
+.obsb-reminder-sync-note {
+  margin: -8px 0 16px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--background-modifier-border);
+  background: color-mix(in srgb, var(--interactive-accent) 8%, var(--background-secondary));
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+  font-size: var(--font-ui-small);
+}

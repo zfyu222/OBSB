@@ -851,3 +851,30 @@ test('自动化提醒端到端接口：快捷命令、增删改查、到点触�
   await d.plugin.reminders.delete(createdId);
   assert.equal(d.plugin.reminders.items.length, 0);
 });
+
+test('自然语言对话要求设置周期提醒时，AI 输出 obsb-reminder 指令会自动写入服务端并更新角标', async t => {
+  const { device, store, alice, runner } = await environment(t);
+  const d = await device();
+  await d.login();
+
+  let seenPrompt = '';
+  runner.turn = async data => {
+    seenPrompt = data.question;
+    return {
+      cursor: { session: 's1' },
+      cached: null,
+      resumed: false,
+      text: '已根据你的记录按 28 天周期推算下次时间。\n\n```obsb-reminder\n{"action":"create","title":"大姨妈提醒","schedule":"interval","intervalMinutes":40320,"date":"2027-01-23","time":"09:00","body":"每 28 天自动提醒"}\n```'
+    };
+  };
+
+  await d.send('帮我设置一个大姨妈自动提醒，每28天一次');
+  assert.match(seenPrompt, /obsb-reminder/);
+  assert.doesNotMatch(d.view.log.textContent, /obsb-reminder/);
+  assert.match(d.view.log.textContent, /已同步：已添加到自动化提醒：大姨妈提醒/);
+  const rows = store.reminders(alice.id);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].title, '大姨妈提醒');
+  assert.equal(rows[0].intervalMinutes, 40320);
+  assert.equal(rows[0].date, '2027-01-23');
+});

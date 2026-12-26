@@ -12,7 +12,17 @@ import { Preferences, shortcuts, type Shortcut } from './preferences';
 import { Bookmarks } from './bookmarks';
 import { PersonalSkills } from './skills';
 import { DeveloperMode } from './developer';
-import { Reminders, RemindersModal, formatRemindersMarkdown, formatScheduleLabel, formatTimestamp } from './reminders';
+import {
+  Reminders,
+  RemindersModal,
+  applyReminderActions,
+  buildReminderInstruction,
+  extractReminderActions,
+  formatRemindersMarkdown,
+  formatScheduleLabel,
+  formatTimestamp,
+  needsReminderPrompt
+} from './reminders';
 import { checkUpdates, installedUpdatedAt, installedVersion, installedVersions, isOptionalPlugin, optionalPluginEnabled, optionalPlugins, pendingVersion, releaseVersionMap, removePlugin, scheduleUpdates, validOptionalState, type OptionalPluginState } from './updates';
 import { chatUri, noteTarget } from './protocol';
 
@@ -1585,8 +1595,12 @@ class ChatView extends ItemView {
     const byline = text.startsWith('/') && !nightly ? 'OBSB' : label + (this.model.value ? ' · ' + this.model.value : '');
     const draft = this.input.value;
     const context = this.context;
-    const question = text + (context ? '\n\n当前库笔记：' + context.path +
+    const baseQuestion = text + (context ? '\n\n当前库笔记：' + context.path +
       (context.selection ? '\n选中文字：\n' + context.selection : '') : '');
+    const injectReminder = !text.startsWith('/') && this.plugin.account.loggedIn && needsReminderPrompt(text);
+    const question = injectReminder
+      ? baseQuestion + '\n\n' + buildReminderInstruction(this.plugin.reminders.items)
+      : baseQuestion;
     const request = this.agentRequest = new AbortController();
     const requestId = agent ? '' : crypto.randomUUID();
     if (!agent) this.runningId = requestId;
@@ -1597,7 +1611,7 @@ class ChatView extends ItemView {
     this.input.value = '';
     this.resizeInput(); this.slash.hidden = true; this.menus.close();
     this.context = undefined; this.contextEl.empty();
-    this.showQuestion(text, question, context);
+    this.showQuestion(text, baseQuestion, context);
     this.startProgress(text.startsWith('/') && !nightly ? '正在执行服务器命令…' : label + (nightly ? ' 正在整理服务器副本…' : agent ? ' 正在本地处理…' : ' 正在服务器处理…'), label);
     if (!Platform.isMobile) this.input.focus();
     const active = this.progress;
@@ -1655,22 +1669,36 @@ class ChatView extends ItemView {
         this.runningId = undefined;
         this.lastSelection = selection;
       }
-      const result = reply.text;
+      const rawResult = reply.text;
+      const parsedReminder = !text.startsWith('/') && this.plugin.account.loggedIn
+        ? extractReminderActions(rawResult)
+        : { cleaned: rawResult, actions: [] };
+      const result = parsedReminder.cleaned;
       if ('chatId' in reply) {
         if (other) other.chatId = reply.chatId;
         else this.chatId = reply.chatId;
         if (!text.startsWith('/')) {
           const target = other?.chat ?? this.chat;
-          target.history = [...target.history.slice(-5), { question: question.slice(0,6000), answer: result.slice(0,6000) }];
+          target.history = [...target.history.slice(-5), { question: baseQuestion.slice(0,6000), answer: result.slice(0,6000) }];
         }
       }
       else {
         this.chat.cursor = reply.cursor;
-        this.chat.history = [...this.chat.history.slice(-5), { question, answer: result }];
+        this.chat.history = [...this.chat.history.slice(-5), { question: baseQuestion, answer: result }];
         this.saveLocalRecord();
       }
       const elapsed = Math.floor((Date.now() - started) / 1000);
       await this.renderMessage('assistant', result, context?.path, byline + (elapsed > 0 ? ' · ' + elapsed + ' 秒' : ''), preview, log, rows);
+      if (parsedReminder.actions.length && !this.closed && epoch === this.epoch) {
+        const applied = await applyReminderActions(this.plugin.reminders, parsedReminder.actions);
+        const box = log.createDiv('obsb-reminder-sync-note');
+        for (const entry of applied) {
+          box.createDiv({ cls: entry.ok ? 'obsb-status' : 'obsb-error', text: (entry.ok ? '已同步：' : '') + entry.message });
+        }
+        const openBtn = this.button(box, '查看自动化提醒', () => this.plugin.openReminders());
+        openBtn.addClass('obsb-reminder-note');
+        if (log === this.log) log.scrollTop = log.scrollHeight;
+      }
       if (this.closed || epoch !== this.epoch || log !== this.log) return;
       const cache = reply.cached === null ? '缓存用量未知' : '缓存读取 ' + reply.cached + ' token';
       this.status.setText((agent ? '完全访问 · ' : '') + (reply.resumed ? '已续接会话 · ' : '') + cache);

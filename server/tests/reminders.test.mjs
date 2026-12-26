@@ -127,5 +127,33 @@ test('parseQuickReminder parses Chinese relative, recurring, weekday, explicit d
     parseQuickReminder('08:00 买牛奶', NOW, TZ).value,
     { title: '买牛奶', schedule: 'once', date: '2026-12-27', time: '08:00', timezone: TZ }
   );
+  // Monthly & >30-day cycle support.
+  assert.deepEqual(
+    parseQuickReminder('每月26号 09:00 交房租', NOW, TZ).value,
+    { title: '交房租', schedule: 'monthly', dayOfMonth: 26, time: '09:00', timezone: TZ }
+  );
+  assert.deepEqual(
+    parseQuickReminder('每28天 大姨妈提醒', NOW, TZ).value,
+    { title: '大姨妈提醒', schedule: 'interval', intervalMinutes: 28 * 1440, timezone: TZ }
+  );
   assert.match(parseQuickReminder('随便说一句话', NOW, TZ).error, /无法识别/);
+});
+
+test('monthly clamps day 31 in February and interval supports explicit start date/time', () => {
+  const jan31 = zonedTimeToMs(2027, 1, 31, 10, 0, TZ);
+  const febClamped = computeNextRun({ enabled: true, schedule: 'monthly', dayOfMonth: 31, time: '09:00', timezone: TZ }, jan31);
+  assert.equal(febClamped, zonedTimeToMs(2027, 2, 28, 9, 0, TZ));
+
+  const validated = validateReminderInput({
+    title: '大姨妈提醒',
+    schedule: 'interval',
+    intervalMinutes: 28 * 1440,
+    date: '2027-01-23',
+    time: '09:00',
+    timezone: TZ
+  }, { now: NOW });
+  assert.equal(validated.error, undefined);
+  assert.equal(validated.value.nextRunAt, zonedTimeToMs(2027, 1, 23, 9, 0, TZ));
+  const afterFirst = computeNextRun(validated.value, zonedTimeToMs(2027, 1, 23, 9, 1, TZ));
+  assert.equal(afterFirst, zonedTimeToMs(2027, 1, 23, 9, 0, TZ) + 28 * 86400000);
 });

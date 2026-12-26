@@ -1,7 +1,7 @@
 import { Modal, Notice, Platform, TFile, type App } from 'obsidian';
 import { ServerError, type ServerAccount } from './server';
 
-export type ReminderSchedule = 'once' | 'daily' | 'weekdays' | 'weekly' | 'interval';
+export type ReminderSchedule = 'once' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'interval';
 
 export interface Reminder {
   id: string;
@@ -12,6 +12,7 @@ export interface Reminder {
   time: string;
   date: string;
   weekdays: number[];
+  dayOfMonth?: number;
   intervalMinutes: number;
   timezone: string;
   enabled: boolean;
@@ -31,6 +32,7 @@ export interface ReminderInput {
   time?: string;
   date?: string;
   weekdays?: number[];
+  dayOfMonth?: number;
   intervalMinutes?: number;
   timezone?: string;
   enabled?: boolean;
@@ -48,6 +50,7 @@ export const SCHEDULE_LABELS: Record<ReminderSchedule, string> = {
   daily: '每天',
   weekdays: '工作日',
   weekly: '每周',
+  monthly: '每月',
   interval: '间隔重复'
 };
 
@@ -86,10 +89,138 @@ export function formatScheduleLabel(r: Reminder): string {
     const days = r.weekdays.map(d => '周' + (WEEKDAY_SHORT[d] ?? '')).join('、');
     return `${days} ${r.time}`;
   }
+  if (r.schedule === 'monthly') return `每月 ${r.dayOfMonth ?? 1} 日 ${r.time}`;
   const mins = r.intervalMinutes;
   if (mins >= 1440 && mins % 1440 === 0) return `每 ${mins / 1440} 天`;
   if (mins >= 60 && mins % 60 === 0) return `每 ${mins / 60} 小时`;
   return `每 ${mins} 分钟`;
+}
+
+const REMINDER_INTENT_RE = /(提醒|闹钟|定时|定期|周期|大姨妈|姨妈|经期|例假|生理期|月经|每(?:天|日|周|星期|礼拜|月|隔|\d+\s*(?:分钟|小时|天))|remind|alarm)/i;
+
+export function needsReminderPrompt(text: string): boolean {
+  return REMINDER_INTENT_RE.test(text);
+}
+
+export function buildReminderInstruction(items: Reminder[], now = Date.now()): string {
+  const tz = localTimezone();
+  const d = new Date(now);
+  const current = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}（${tz}，周${WEEKDAY_SHORT[d.getDay()]}）`;
+  const existing = items.length
+    ? items.slice(0, 20).map(r => `- id=${r.id}｜${r.title}｜${formatScheduleLabel(r)}｜${r.enabled ? '启用' : '暂停'}`).join('\n')
+    : '（当前暂无提醒）';
+  return [
+    '[OBSB 自动化提醒指令]',
+    `当前本地时间：${current}`,
+    '如果用户希望创建、修改、暂停、启用或删除自动化提醒（包括根据笔记推算经期/大姨妈等周期后设置的提醒），请在回答正文末尾附带一个或多个 fenced 代码块，语言标记固定为 obsb-reminder，内容必须是严格 JSON 对象（不要加注释）。系统会自动执行该指令并写入「自动化提醒」面板，不要只口头承诺或只写进笔记。',
+    '支持格式示例：',
+    '- 一次性：```obsb-reminder\n{"action":"create","title":"交报告","schedule":"once","date":"2026-12-28","time":"09:00","body":"可选备注","notePath":"可选库内相对路径.md"}\n```',
+    '- 按天/小时/分钟周期（如大姨妈每 28 天，可指定下次首次触发 date+time）：```obsb-reminder\n{"action":"create","title":"大姨妈提醒","schedule":"interval","intervalMinutes":40320,"date":"2027-01-23","time":"09:00","body":"根据笔记周期推算"}\n```',
+    '- 每天/工作日/每周/每月：schedule 取 "daily" | "weekdays" | "weekly"（加 weekdays 数组，0=周日..6=周六）| "monthly"（加 dayOfMonth 1..31），均需 time ("HH:mm")。',
+    '- 修改/启停/删除：{"action":"update","id":"已有id",...}、{"action":"toggle","id":"已有id","enabled":false}、{"action":"delete","id":"已有id"}。',
+    '只有当用户明确需要设置或变更提醒时才输出 obsb-reminder 代码块；若缺少关键时间或只是普通问答，请先向用户确认，不要擅自创建。',
+    `已有提醒：\n${existing}`,
+    '[/OBSB 自动化提醒指令]'
+  ].join('\n');
+}
+
+export function extractReminderActions(markdown: string): { cleaned: string; actions: Record<string, unknown>[] } {
+  const actions: Record<string, unknown>[] = [];
+  const blockRe = /```obsb-reminder\s*\r?\n([\s\S]*?)```/gi;
+  const cleaned = markdown.replace(blockRe, (_match, raw: string) => {
+    try {
+      const parsed = JSON.parse(raw.trim()) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            actions.push(item as Record<string, unknown>);
+          }
+        }
+      } else if (parsed && typeof parsed === 'object') {
+        actions.push(parsed as Record<string, unknown>);
+      }
+      return '';
+    } catch {
+      return _match;
+    }
+  }).replace(/\n{3,}/g, '\n\n').trim();
+  return { cleaned: cleaned || (actions.length ? '已处理提醒指令。' : markdown), actions };
+}
+
+export interface AppliedReminderResult {
+  ok: boolean;
+  message: string;
+}
+
+export async function applyReminderActions(
+  reminders: Reminders,
+  actions: Record<string, unknown>[]
+): Promise<AppliedReminderResult[]> {
+  const results: AppliedReminderResult[] = [];
+  for (const act of actions) {
+    const action = typeof act.action === 'string' ? act.action : 'create';
+    try {
+      if (action === 'create') {
+        if (typeof act.quick === 'string' && act.quick.trim()) {
+          const res = await reminders.createQuick(act.quick.trim(), typeof act.notePath === 'string' ? act.notePath : undefined);
+          const item = res.created;
+          results.push({
+            ok: true,
+            message: item ? `已添加到自动化提醒：${item.title}（${formatScheduleLabel(item)} · 下次 ${formatTimestamp(item.nextRunAt)}）` : '已添加到自动化提醒'
+          });
+        } else {
+          const input = toReminderInput(act);
+          const res = await reminders.create(input);
+          const item = res.created;
+          results.push({
+            ok: true,
+            message: item ? `已添加到自动化提醒：${item.title}（${formatScheduleLabel(item)} · 下次 ${formatTimestamp(item.nextRunAt)}）` : '已添加到自动化提醒'
+          });
+        }
+      } else if (action === 'update' && typeof act.id === 'string') {
+        const input = toReminderInput(act);
+        await reminders.update(act.id, input);
+        results.push({ ok: true, message: `已更新提醒：${input.title}` });
+      } else if (action === 'toggle' && typeof act.id === 'string') {
+        await reminders.toggle(act.id, Boolean(act.enabled));
+        results.push({ ok: true, message: act.enabled ? '已启用提醒' : '已暂停提醒' });
+      } else if (action === 'delete' && typeof act.id === 'string') {
+        await reminders.delete(act.id);
+        results.push({ ok: true, message: '已删除提醒' });
+      } else if (action === 'ack' && typeof act.id === 'string') {
+        await reminders.ack(act.id);
+        results.push({ ok: true, message: '已确认提醒' });
+      } else if (action === 'snooze' && typeof act.id === 'string') {
+        const mins = Number.isSafeInteger(act.minutes) ? Number(act.minutes) : 10;
+        await reminders.snooze(act.id, mins);
+        results.push({ ok: true, message: `已延后 ${mins} 分钟` });
+      } else {
+        results.push({ ok: false, message: `不支持的提醒操作：${action}` });
+      }
+    } catch (error) {
+      results.push({ ok: false, message: `提醒未写入：${error instanceof Error ? error.message : '操作失败'}` });
+    }
+  }
+  return results;
+}
+
+function toReminderInput(act: Record<string, unknown>): ReminderInput {
+  const source = (act.reminder && typeof act.reminder === 'object' && !Array.isArray(act.reminder))
+    ? act.reminder as Record<string, unknown>
+    : act;
+  return {
+    title: typeof source.title === 'string' ? source.title : '',
+    ...(typeof source.body === 'string' ? { body: source.body } : {}),
+    ...(typeof source.notePath === 'string' ? { notePath: source.notePath } : {}),
+    schedule: source.schedule as ReminderSchedule,
+    ...(typeof source.date === 'string' ? { date: source.date } : {}),
+    ...(typeof source.time === 'string' ? { time: source.time } : {}),
+    ...(Array.isArray(source.weekdays) ? { weekdays: source.weekdays.map(Number) } : {}),
+    ...(source.dayOfMonth !== undefined ? { dayOfMonth: Number(source.dayOfMonth) } : {}),
+    ...(source.intervalMinutes !== undefined ? { intervalMinutes: Number(source.intervalMinutes) } : {}),
+    ...(typeof source.timezone === 'string' ? { timezone: source.timezone } : {}),
+    ...(typeof source.enabled === 'boolean' ? { enabled: source.enabled } : {})
+  };
 }
 
 export function formatTimestamp(ms: number | null): string {
@@ -377,6 +508,8 @@ export class RemindersModal extends Modal {
   private errorText = '';
   private quickDraft = '';
   private formState!: ReminderInput;
+  private intervalValue = 1;
+  private intervalUnit: 1 | 60 | 1440 = 60;
   private busy = false;
   constructor(
     app: App,
@@ -391,20 +524,27 @@ export class RemindersModal extends Modal {
     const def = defaultDateTime();
     if (item) {
       this.editingId = item.id;
+      const mins = item.intervalMinutes || 60;
+      if (mins >= 1440 && mins % 1440 === 0) { this.intervalUnit = 1440; this.intervalValue = mins / 1440; }
+      else if (mins >= 60 && mins % 60 === 0) { this.intervalUnit = 60; this.intervalValue = mins / 60; }
+      else { this.intervalUnit = 1; this.intervalValue = mins; }
       this.formState = {
         title: item.title,
         body: item.body,
         notePath: item.notePath,
         schedule: item.schedule,
-        date: item.date || def.date,
+        date: item.schedule === 'interval' ? (item.date || '') : (item.date || def.date),
         time: item.time || def.time,
         weekdays: item.weekdays.length ? [...item.weekdays] : [1, 2, 3, 4, 5],
-        intervalMinutes: item.intervalMinutes || 60,
+        dayOfMonth: item.dayOfMonth || Number(def.date.slice(8, 10)),
+        intervalMinutes: mins,
         timezone: item.timezone || localTimezone(),
         enabled: item.enabled
       };
     } else {
       this.editingId = undefined;
+      this.intervalUnit = 1440;
+      this.intervalValue = 28;
       this.formState = {
         title: '',
         body: '',
@@ -413,7 +553,8 @@ export class RemindersModal extends Modal {
         date: def.date,
         time: def.time,
         weekdays: [1, 2, 3, 4, 5],
-        intervalMinutes: 60,
+        dayOfMonth: Number(def.date.slice(8, 10)),
+        intervalMinutes: 28 * 1440,
         timezone: localTimezone(),
         enabled: true
       };
@@ -567,7 +708,14 @@ export class RemindersModal extends Modal {
       if (value === this.formState.schedule) opt.selected = true;
     }
     schedSelect.addEventListener('change', () => {
-      this.formState.schedule = schedSelect.value as ReminderSchedule;
+      const next = schedSelect.value as ReminderSchedule;
+      this.formState.schedule = next;
+      if (next === 'interval') {
+        this.formState.intervalMinutes = this.intervalValue * this.intervalUnit;
+        if (!this.editingId) this.formState.date = '';
+      } else if (next === 'once' && !this.formState.date) {
+        this.formState.date = defaultDateTime().date;
+      }
       this.render();
     });
 
@@ -578,11 +726,39 @@ export class RemindersModal extends Modal {
       dateInput.addEventListener('input', () => { this.formState.date = dateInput.value; });
     }
 
+    if (this.formState.schedule === 'monthly') {
+      const domLabel = row.createEl('label', { text: '每月几号（1-31）' });
+      const domInput = domLabel.createEl('input', { type: 'number', attr: { min: '1', max: '31', step: '1' } });
+      domInput.value = String(this.formState.dayOfMonth ?? 1);
+      domInput.addEventListener('input', () => { this.formState.dayOfMonth = Number(domInput.value); });
+    }
+
     if (this.formState.schedule === 'interval') {
-      const intLabel = row.createEl('label', { text: '间隔（分钟）' });
-      const intInput = intLabel.createEl('input', { type: 'number', attr: { min: '1', max: '43200', step: '1' } });
-      intInput.value = String(this.formState.intervalMinutes ?? 60);
-      intInput.addEventListener('input', () => { this.formState.intervalMinutes = Number(intInput.value); });
+      const intLabel = row.createEl('label', { text: '每隔' });
+      const intInput = intLabel.createEl('input', { type: 'number', attr: { min: '1', max: '36500', step: '1' } });
+      intInput.value = String(this.intervalValue);
+      intInput.addEventListener('input', () => {
+        this.intervalValue = Number(intInput.value);
+        this.formState.intervalMinutes = this.intervalValue * this.intervalUnit;
+      });
+      const unitLabel = row.createEl('label', { text: '单位' });
+      const unitSelect = unitLabel.createEl('select');
+      for (const [val, label] of [['1440', '天'], ['60', '小时'], ['1', '分钟']] as const) {
+        const opt = unitSelect.createEl('option', { value: val, text: label });
+        if (Number(val) === this.intervalUnit) opt.selected = true;
+      }
+      unitSelect.addEventListener('change', () => {
+        this.intervalUnit = Number(unitSelect.value) as 1 | 60 | 1440;
+        this.formState.intervalMinutes = this.intervalValue * this.intervalUnit;
+      });
+      const startLabel = row.createEl('label', { text: '首次日期（可选）' });
+      const startInput = startLabel.createEl('input', { type: 'date' });
+      startInput.value = this.formState.date ?? '';
+      startInput.addEventListener('input', () => { this.formState.date = startInput.value; });
+      const timeLabel = row.createEl('label', { text: '时间（可选）' });
+      const timeInput = timeLabel.createEl('input', { type: 'time' });
+      timeInput.value = this.formState.time ?? '09:00';
+      timeInput.addEventListener('input', () => { this.formState.time = timeInput.value; });
     } else {
       const timeLabel = row.createEl('label', { text: '时间' });
       const timeInput = timeLabel.createEl('input', { type: 'time' });
@@ -642,7 +818,14 @@ export class RemindersModal extends Modal {
     form.addEventListener('submit', event => {
       event.preventDefault();
       const id = this.editingId;
-      const payload = { ...this.formState };
+      const payload: ReminderInput = { ...this.formState };
+      if (payload.schedule === 'interval') {
+        payload.intervalMinutes = this.intervalValue * this.intervalUnit;
+        if (!payload.date) {
+          delete payload.date;
+          delete payload.time;
+        }
+      }
       void this.runAction(async () => {
         if (id) await this.reminders.update(id, payload);
         else await this.reminders.create(payload);

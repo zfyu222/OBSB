@@ -10,7 +10,7 @@ export { provisionSync, setupFolders } from '../src/livesync.ts';
 export { Preferences } from '../src/preferences.ts';
 export { Bookmarks, mergeBookmarkLists, validBookmarkItems } from '../src/bookmarks.ts';
 export { PersonalSkills } from '../src/skills.ts';
-export { Reminders, formatRemindersMarkdown, formatScheduleLabel } from '../src/reminders.ts';
+export { Reminders, applyReminderActions, buildReminderInstruction, extractReminderActions, formatRemindersMarkdown, formatScheduleLabel, needsReminderPrompt } from '../src/reminders.ts';
 export { DeveloperMode } from '../src/developer.ts';
 export { appDataDir, managedCore, selectSource, installCore } from '../src/local.ts';
 export { ServerError } from '../src/server.ts';
