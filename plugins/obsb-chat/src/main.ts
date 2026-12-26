@@ -1545,7 +1545,10 @@ class ChatView extends ItemView {
   private async send(): Promise<void> {
     const text = this.input.value.trim();
     if (!text || this.submitting) return;
-    if (await this.handleReminderCommand(text)) return;
+    if (text === '/reminders' || text === '/remind' || /^\/remind\s+/.test(text)) {
+      await this.handleReminderCommand(text);
+      return;
+    }
     if (this.agentReady) await this.askAgent(text);
   }
   private interrupted(draft: string, context: Context | undefined, stopped: boolean, error: unknown, other?: Session): void {

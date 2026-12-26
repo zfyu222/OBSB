@@ -1,10 +1,10 @@
 import { setIcon } from 'obsidian';
 
 export const commands = [
-  ['remind', '创建提醒'], ['reminders', '查看提醒'],
   ['run-nightly', '完整记忆整理'], ['history', '查看历史版本'], ['references', '查看笔记引用'],
   ['restore-note', '恢复笔记'], ['revert-task', '撤销整理'], ['move', '移动笔记'],
-  ['delete', '删除笔记'], ['merge-remove', '合并后移除'], ['apply', '确认执行预览']
+  ['delete', '删除笔记'], ['merge-remove', '合并后移除'], ['apply', '确认执行预览'],
+  ['remind', '创建提醒'], ['reminders', '查看提醒']
 ];
 
 // Keep the native button and its accessible name, including in narrow sidebars.

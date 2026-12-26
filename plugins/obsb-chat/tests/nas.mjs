@@ -785,6 +785,7 @@ test('自动化提醒端到端接口：快捷命令、增删改查、到点触�
   const bob = await store.add('bob', 'user');
   const anon = await fetch(url + '/v1/reminders');
   assert.equal(anon.status, 401);
+  await anon.text();
 
   const d = await device();
   await d.login();
@@ -819,6 +820,7 @@ test('自动化提醒端到端接口：快捷命令、增删改查、到点触�
     body: JSON.stringify({ action: 'delete', id: createdId })
   });
   assert.equal(bobDelete.status, 404);
+  await bobDelete.text();
 
   // Snooze clears due alert and re-enables the one-time reminder.
   await d.plugin.reminders.snooze(createdId, 15);
