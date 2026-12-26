@@ -4,9 +4,14 @@
   --obsb-pop: var(--background-primary);
   --obsb-line: var(--background-modifier-border);
   display: flex; flex-direction: column; gap: 8px; position: relative; isolation: isolate;
-  height: 100%; min-width: 0; min-height: 0; box-sizing: border-box; overflow: hidden;
-  padding: 6px var(--obsb-space) calc(8px + max(env(safe-area-inset-bottom, 0px), var(--obsb-bottom-obstruction, 0px))) !important;
+  height: 100%; min-width: 0; min-height: 0; box-sizing: border-box; overflow: hidden !important;
+  overscroll-behavior: none;
+  padding: calc(6px + var(--obsb-top-obstruction, 0px)) var(--obsb-space) calc(8px + max(env(safe-area-inset-bottom, 0px), var(--obsb-bottom-obstruction, 0px))) !important;
   container: obsb-panel / size;
+}
+.workspace-leaf-content[data-type="obsb-chat"] > .view-content.obsb-chat {
+  overflow: hidden !important;
+  overscroll-behavior: none;
 }
 .obsb-chat *, .obsb-chat *::before { box-sizing: border-box; }
 .obsb-chat > [hidden], .obsb-chat .obsb-flyout [hidden], .obsb-chat .obsb-dock [hidden], .obsb-chat .obsb-timeline [hidden] { display: none !important; }

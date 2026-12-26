@@ -37,7 +37,7 @@ function loadSelection(app: App): SavedSelection {
   }
   return { mode, serverAgent, models };
 }
-interface Settings { capture: CaptureState }
+interface Settings { capture: CaptureState; openChatOnMobileStartup?: boolean }
 type Context = { path: string; selection?: string };
 
 export default class ObsbChatPlugin extends Plugin {
@@ -207,7 +207,10 @@ export default class ObsbChatPlugin extends Plugin {
       new Notice(this.bookmarks.status);
     } });
     const data = await this.loadData();
-    this.settings = { capture: { draft: '', ...data?.capture } };
+    this.settings = {
+      capture: { draft: '', ...data?.capture },
+      ...(typeof data?.openChatOnMobileStartup === 'boolean' ? { openChatOnMobileStartup: data.openChatOnMobileStartup } : {})
+    };
     // Remove retired plaintext connection fields without discarding pending captures.
     if (data && ['password', 'serverUrl', 'lastSession', 'serverVault'].some(key => Object.prototype.hasOwnProperty.call(data, key))) {
       await this.save();
@@ -229,6 +232,15 @@ export default class ObsbChatPlugin extends Plugin {
     this.addRibbonIcon('messages-square', '打开 AI 管家', () => { void this.openChat(); });
     this.addCommand({ id: 'open-chat', name: '打开 AI 管家', callback: () => { void this.openChat(); } });
     if (Platform.isMobile) this.initializePullAction();
+    if (Platform.isMobile && !reloading && this.settings.openChatOnMobileStartup !== false) {
+      this.app.workspace.onLayoutReady?.(() => {
+        if (this.unloaded || this.captureQueued || this.captureModal || this.chatQueued) return;
+        if (this.settings.openChatOnMobileStartup === false) return;
+        void this.openChat().catch(error => {
+          console.warn('OBSB 启动时未能自动打开 AI 管家', error);
+        });
+      });
+    }
     this.addCommand({ id: 'ask-selection', name: '将选中文字附给 AI', editorCallback: (editor, view) => {
       if (view.file && editor.getSelection()) void this.openChat({ path: view.file.path, selection: editor.getSelection() });
       else new Notice('请先选中一段笔记文字');
@@ -1794,6 +1806,16 @@ class ChatSettings extends PluginSettingTab {
     new Setting(this.containerEl).setName('试用记录框').addButton(button => button.setButtonText('一键记录').onClick(() => this.plugin.openCapture()));
     this.containerEl.createEl('h2', { text: '一键打开 AI 管家' });
     this.containerEl.createEl('p', { text: '复制链接后配置名为“OBSB AI 管家”的桌面快捷方式，点击直接打开当前聊天。冷启动需等待 Obsidian 加载。' });
+    if (Platform.isMobile) {
+      new Setting(this.containerEl).setName('启动时默认打开 AI 管家')
+        .setDesc('仅对本手机生效；插件自动更新重载或通过「一键记录」链接启动时不跳转。')
+        .addToggle(toggle => toggle
+          .setValue(this.plugin.settings.openChatOnMobileStartup !== false)
+          .onChange(async value => {
+            this.plugin.settings.openChatOnMobileStartup = value;
+            await this.plugin.save();
+          }));
+    }
     new Setting(this.containerEl).setName('桌面链接').addText(text => {
       text.setValue(chatUri(this.app.vault.getName())); text.inputEl.readOnly = true;
     }).addButton(button => button.setButtonText('复制').onClick(() => this.plugin.copyChatLink()));

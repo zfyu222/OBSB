@@ -910,6 +910,98 @@ test('mobile composer clears floating navbar and keyboard without double-countin
   }
 });
 
+test('mobile layout clamps excessive bottom insets, clears overlapping view-header, and resets outer scrollTop', async () => {
+  const { avoidChatOverlays } = await import('../.test-build/main.mjs');
+  const leaf = document.createElement('div');
+  leaf.className = 'workspace-leaf-content';
+  leaf.setAttribute('data-type', 'obsb-chat');
+  const header = document.createElement('div');
+  header.className = 'view-header';
+  const root = document.createElement('div');
+  root.className = 'view-content obsb-chat';
+  leaf.append(header, root);
+  document.body.append(leaf);
+
+  const originalRaf = window.requestAnimationFrame;
+  const originalCancel = window.cancelAnimationFrame;
+  const originalViewport = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+  const callbacks = new Map(); let serial = 0;
+  window.requestAnimationFrame = callback => { callbacks.set(++serial, callback); return serial; };
+  window.cancelAnimationFrame = id => callbacks.delete(id);
+  const viewport = new window.EventTarget(); viewport.height = 800; viewport.offsetTop = -40;
+  Object.defineProperty(window, 'visualViewport', { configurable: true, value: viewport });
+
+  let headerTop = 40; let headerBottom = 96;
+  root.getBoundingClientRect = () => ({ top: 0, bottom: 800, left: 0, right: 400, width: 400, height: 800 });
+  header.getBoundingClientRect = () => ({ top: headerTop, bottom: headerBottom, left: 0, right: 400, width: 400, height: headerBottom - headerTop });
+  const flush = async () => { await tick(); for (const [id, callback] of [...callbacks]) { callbacks.delete(id); callback(); } };
+  const dispose = avoidChatOverlays(root);
+  try {
+    // Floating header overlaps top of view-content; negative offsetTop must not shrink bottom.
+    assert.equal(root.style.getPropertyValue('--obsb-top-obstruction'), '96px');
+    assert.equal(root.style.getPropertyValue('--obsb-bottom-obstruction'), '0px');
+
+    // Non-overlapping header adds zero extra top padding.
+    headerTop = -56; headerBottom = 0;
+    window.dispatchEvent(new window.Event('resize')); await flush();
+    assert.equal(root.style.getPropertyValue('--obsb-top-obstruction'), '0px');
+
+    // Extreme/stale inset cannot collapse the chat to zero height.
+    headerTop = 40; headerBottom = 96;
+    viewport.offsetTop = 0; viewport.height = 80;
+    viewport.dispatchEvent(new window.Event('resize')); await flush();
+    assert.equal(root.style.getPropertyValue('--obsb-top-obstruction'), '96px');
+    assert.equal(root.style.getPropertyValue('--obsb-bottom-obstruction'), `${800 - 96 - 180}px`);
+
+    // Outer view-content scrollTop is forced back to 0 on focus/scroll.
+    root.scrollTop = 240;
+    root.dispatchEvent(new window.Event('scroll')); await flush();
+    assert.equal(root.scrollTop, 0);
+
+    // Cleanup removes both custom properties.
+    dispose();
+    assert.equal(root.style.getPropertyValue('--obsb-top-obstruction'), '');
+    assert.equal(root.style.getPropertyValue('--obsb-bottom-obstruction'), '');
+  } finally {
+    dispose(); leaf.remove();
+    window.requestAnimationFrame = originalRaf; window.cancelAnimationFrame = originalCancel;
+    if (originalViewport) Object.defineProperty(window, 'visualViewport', originalViewport); else delete window.visualViewport;
+  }
+});
+
+test('mobile startup opens chat by default, skips auto-update reloads and capture launches, and honors local opt-out', async () => {
+  const originalMobile = Platform.isMobile;
+  Platform.isMobile = true;
+  try {
+    const runCase = async ({ data = {}, reloading = false, capture = false } = {}) => {
+      let ready;
+      let opened = 0;
+      const app = {
+        obsbReloading: reloading,
+        workspace: {
+          rootSplit: {},
+          onLayoutReady: cb => { ready = cb; },
+          getLeavesOfType: () => [],
+          getLeaf: () => ({ setViewState: async () => {}, view: {} }),
+          revealLeaf: async () => { opened++; }
+        }
+      };
+      const plugin = new Plugin(app);
+      plugin.loadData = async () => data;
+      await plugin.onload();
+      if (capture) plugin.captureQueued = true;
+      ready?.();
+      await tick(); await tick();
+      plugin.onunload();
+      return opened;
+    };
+    assert.equal(await runCase(), 1);
+    assert.equal(await runCase({ reloading: true }), 0);
+    assert.equal(await runCase({ capture: true }), 0);
+    assert.equal(await runCase({ data: { openChatOnMobileStartup: false } }), 0);
+  } finally { Platform.isMobile = originalMobile; }
+});
+
 test('Obsidian button styles cannot reveal hidden history controls', async () => {
   const style = document.createElement('style');
   style.textContent = 'button { display: inline-flex; }\n' + await readFile(new URL('../styles.css', import.meta.url), 'utf8');
