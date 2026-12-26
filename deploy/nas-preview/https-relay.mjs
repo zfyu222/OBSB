@@ -4,7 +4,7 @@ import { isIPv4 } from 'node:net';
 // For a same-host TLS proxy whose existing upstream is a specific NAS address.
 const { RELAY_IP: ip, RELAY_HOST: host } = process.env;
 if (!isIPv4(ip) || ip === '0.0.0.0' || !host) throw new Error('Set RELAY_IP and RELAY_HOST');
-const routes = /^(GET \/admin\/(accounts|agents)|POST \/admin\/(login|accounts|logout|password)|GET \/v1\/(me|agents|devices|livesync|preferences|bookmarks|plugins|skills|nightly)|POST \/v1\/(login|turn|stop|preferences|bookmarks|plugins|skills|livesync)|DELETE \/v1\/devices\/[0-9a-f-]{36})$/;
+const routes = /^(GET \/admin\/(accounts|agents)|POST \/admin\/(login|accounts|logout|password)|GET \/v1\/(me|agents|devices|livesync|preferences|bookmarks|plugins|reminders|skills|nightly)|POST \/v1\/(login|turn|stop|preferences|bookmarks|plugins|reminders|skills|livesync)|DELETE \/v1\/devices\/[0-9a-f-]{36})$/;
 const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');

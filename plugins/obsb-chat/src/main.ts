@@ -12,6 +12,7 @@ import { Preferences, shortcuts, type Shortcut } from './preferences';
 import { Bookmarks } from './bookmarks';
 import { PersonalSkills } from './skills';
 import { DeveloperMode } from './developer';
+import { Reminders, RemindersModal, formatRemindersMarkdown, formatScheduleLabel, formatTimestamp } from './reminders';
 import { checkUpdates, installedUpdatedAt, installedVersion, installedVersions, isOptionalPlugin, optionalPluginEnabled, optionalPlugins, pendingVersion, releaseVersionMap, removePlugin, scheduleUpdates, validOptionalState, type OptionalPluginState } from './updates';
 import { chatUri, noteTarget } from './protocol';
 
@@ -46,9 +47,13 @@ export default class ObsbChatPlugin extends Plugin {
   preferences!: Preferences;
   bookmarks!: Bookmarks;
   personal!: PersonalSkills;
+  reminders!: Reminders;
   developer!: DeveloperMode;
   private retrySync?: () => Promise<void>;
   openAccount(): void { new AccountModal(this.app, this.account, this.developer, this.retrySync).open(); }
+  openReminders(): void {
+    new RemindersModal(this.app, this.reminders, this.account, () => this.currentNote()?.file.path ?? '').open();
+  }
   settings: Settings = { capture: { draft: '' } };
   private captureModal?: CaptureModal;
   private captureQueued = false;
@@ -134,6 +139,7 @@ export default class ObsbChatPlugin extends Plugin {
     this.preferences = new Preferences(this.app, this.account);
     this.bookmarks = new Bookmarks(this.app, this.account);
     this.personal = new PersonalSkills(this.app, this.account);
+    this.reminders = new Reminders(this.app, this.account, () => this.openReminders());
     restoreCore(this.app);
     this.developer = new DeveloperMode(this.app, this.account);
     this.developer.restore();
@@ -167,6 +173,7 @@ export default class ObsbChatPlugin extends Plugin {
       this.register(this.preferences.start());
       this.register(this.bookmarks.start());
       this.register(this.personal.start());
+      this.register(this.reminders.start());
       if (reloading) void sync();
       const runUpdate = async (force = false, notify = true) => {
         if (this.updating) return;
@@ -205,6 +212,11 @@ export default class ObsbChatPlugin extends Plugin {
     this.addCommand({ id: 'sync-bookmarks', name: '同步书签', callback: async () => {
       await this.bookmarks.sync();
       new Notice(this.bookmarks.status);
+    } });
+    this.addCommand({ id: 'manage-reminders', name: '管理自动化提醒', callback: () => this.openReminders() });
+    this.addCommand({ id: 'check-reminders', name: '检查自动化提醒', callback: async () => {
+      await this.reminders.refresh(true);
+      new Notice(this.reminders.status);
     } });
     const data = await this.loadData();
     this.settings = {
@@ -346,6 +358,9 @@ class ChatView extends ItemView {
   private menus!: ChatMenus;
   private title!: HTMLElement;
   private recent!: HTMLButtonElement;
+  private remindersButton!: HTMLButtonElement;
+  private remindersBadge!: HTMLElement;
+  private unsubscribeReminders?: () => void;
   private jump!: HTMLButtonElement;
   private slash!: HTMLElement;
   private welcome!: HTMLElement;
@@ -430,9 +445,13 @@ class ChatView extends ItemView {
     this.newButton = icon(this.button(toolbar, '新对话', () => this.newChat()), 'square-pen');
     this.recent = icon(this.button(toolbar, '最近对话', () => {}), 'history');
     this.menus.add(this.recent, 'obsb-top-menu obsb-recent', panel => this.showRecent(panel));
+    this.remindersButton = icon(this.button(toolbar, '自动化提醒', () => this.plugin.openReminders()), 'bell');
+    this.remindersBadge = this.remindersButton.createSpan({ cls: 'obsb-badge' });
+    this.remindersBadge.hidden = true;
     const more = icon(this.button(toolbar, '更多操作', () => {}), 'ellipsis');
     const options = this.menus.add(more, 'obsb-top-menu');
     this.refreshButton = icon(this.button(options, '刷新', () => this.connect()), 'refresh-cw', false);
+    icon(this.button(options, '自动化提醒', () => this.plugin.openReminders()), 'bell', false);
     icon(this.button(options, '账号与设备', () => this.plugin.openAccount()), 'user-round', false);
     icon(this.button(options, '设置', () => this.plugin.openSettings()), 'settings', false);
     const close = icon(this.button(toolbar, '关闭 AI 管家', () => { close.disabled = true; this.leaf.detach(); }), 'x');
@@ -671,6 +690,18 @@ class ChatView extends ItemView {
       this.agentReady = false;
       if (!this.submitting) void this.connect().catch(error => this.fail(error));
     });
+    this.unsubscribeReminders?.();
+    const updateRemindersBadge = () => {
+      const count = this.plugin.reminders.dueCount;
+      this.remindersBadge.hidden = count === 0;
+      this.remindersBadge.setText(count > 99 ? '99+' : String(count));
+      this.remindersButton.classList.toggle('obsb-unread', count > 0);
+      const label = count > 0 ? `自动化提醒（${count} 条待处理）` : '自动化提醒';
+      this.remindersButton.setAttribute('aria-label', label);
+      this.remindersButton.title = label;
+    };
+    this.unsubscribeReminders = this.plugin.reminders.subscribe(updateRemindersBadge);
+    updateRemindersBadge();
     if (!Platform.isMobile && this.plugin.account.binding) {
       const saved = this.savedSelection();
       if (saved.mode !== 'server') this.localAgent = this.lastLocalAgent = saved.mode;
@@ -679,6 +710,7 @@ class ChatView extends ItemView {
   }
   async onClose(): Promise<void> {
     this.unsubscribe?.();
+    this.unsubscribeReminders?.();
     this.discovery?.abort();
     if (this.runningId) void this.plugin.account.stop(this.runningId).catch(() => {});
     this.layoutCleanup?.(); this.layoutCleanup = undefined; this.closed = true; this.epoch++;
@@ -706,14 +738,17 @@ class ChatView extends ItemView {
     if (context) this.attach(context);
   }
   private chooseCommand(name: string): void {
-    this.fill('/' + name + (name === 'run-nightly' ? '' : ' '));
+    this.fill('/' + name + (name === 'run-nightly' || name === 'reminders' ? '' : ' '));
   }
   private showCommands(): void {
     const prefix = this.input.value;
     this.slash.hidden = true;
-    if (!this.nas || !this.agentReady || this.submitting || !/^\/[a-z-]*$/.test(prefix)) return;
+    if (this.submitting || !/^\/[a-z-]*$/.test(prefix)) return;
+    const reminderOnly = !this.nas || !this.agentReady;
+    if (reminderOnly && !this.plugin.account.loggedIn) return;
     this.slash.empty();
     for (const [name, label] of commands) {
+      if (reminderOnly && name !== 'remind' && name !== 'reminders') continue;
       if (!('/' + name).startsWith(prefix) || prefix === '/' + name) continue;
       const entry = this.button(this.slash, '/' + name, () => this.chooseCommand(name));
       entry.createSpan({ text: label });
@@ -1459,9 +1494,59 @@ class ChatView extends ItemView {
       void this.app.workspace.openLinkText(target, source, true).catch(error => this.fail(error));
     }, { capture: true });
   }
+  private async handleReminderCommand(text: string): Promise<boolean> {
+    const isList = text === '/reminders';
+    const isCreate = text === '/remind' || /^\/remind\s+/.test(text);
+    if (!isList && !isCreate) return false;
+    if (!this.plugin.account.loggedIn) {
+      throw new Error('请先在「账号与设备」中登录 OBSB 服务器后再管理自动化提醒');
+    }
+    const arg = isCreate ? text.slice('/remind'.length).trim() : '';
+    if (isCreate && !arg) {
+      this.input.value = '';
+      this.resizeInput();
+      this.slash.hidden = true;
+      this.menus.close();
+      this.plugin.openReminders();
+      return true;
+    }
+    const context = this.context;
+    this.input.value = '';
+    this.resizeInput();
+    this.slash.hidden = true;
+    this.menus.close();
+    this.context = undefined;
+    this.contextEl.empty();
+    this.showQuestion(text, text, context);
+    try {
+      if (isList) {
+        const res = await this.plugin.reminders.refresh(true);
+        const body = res
+          ? formatRemindersMarkdown(res.reminders, res.due)
+          : formatRemindersMarkdown(this.plugin.reminders.items, this.plugin.reminders.due);
+        await this.renderMessage('assistant', body, undefined, 'OBSB 提醒');
+        this.status.setText(this.plugin.reminders.status);
+      } else {
+        const res = await this.plugin.reminders.createQuick(arg, context?.path);
+        const item = res.created;
+        const msg = item
+          ? `已创建提醒：**${item.title}**\n\n- 重复：${formatScheduleLabel(item)}\n- 下次提醒：${formatTimestamp(item.nextRunAt)}${item.notePath ? `\n- 关联笔记：\`${item.notePath}\`` : ''}\n\n点击右上角铃铛按钮可编辑、延后或删除。`
+          : '已创建提醒。';
+        await this.renderMessage('assistant', msg, item?.notePath || undefined, 'OBSB 提醒');
+        this.status.setText(this.plugin.reminders.status);
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '提醒操作失败';
+      await this.renderMessage('assistant', `无法完成提醒操作：${msg}`, undefined, 'OBSB 提醒');
+      this.status.setText(msg);
+    }
+    return true;
+  }
   private async send(): Promise<void> {
     const text = this.input.value.trim();
-    if (text && !this.submitting && this.agentReady) await this.askAgent(text);
+    if (!text || this.submitting) return;
+    if (await this.handleReminderCommand(text)) return;
+    if (this.agentReady) await this.askAgent(text);
   }
   private interrupted(draft: string, context: Context | undefined, stopped: boolean, error: unknown, other?: Session): void {
     const outcome = stopped ? '已停止' : error instanceof ServerError && error.status === 504
@@ -1653,7 +1738,8 @@ class ChatSettings extends PluginSettingTab {
   private unsubscribe?: () => void;
   private unsubscribeBookmarks?: () => void;
   private unsubscribeSkills?: () => void;
-  hide(): void { this.unsubscribe?.(); this.unsubscribeBookmarks?.(); this.unsubscribeSkills?.(); }
+  private unsubscribeReminders?: () => void;
+  hide(): void { this.unsubscribe?.(); this.unsubscribeBookmarks?.(); this.unsubscribeSkills?.(); this.unsubscribeReminders?.(); }
   display(): void {
     this.renderSettings(true);
   }
@@ -1690,6 +1776,36 @@ class ChatSettings extends PluginSettingTab {
     this.unsubscribeBookmarks?.();
     this.unsubscribeBookmarks = bookmarks.subscribe(drawBookmarks);
     drawBookmarks();
+    this.containerEl.createEl('h3', { text: '自动化提醒' });
+    this.containerEl.createEl('p', { text: '提醒保存在 OBSB 服务器并跨设备同步。到点后在插件内弹出提示并高亮铃铛图标；桌面端可同时启用系统通知。' });
+    const reminders = this.plugin.reminders;
+    const reminderState = new Setting(this.containerEl).setName('提醒同步')
+      .addButton(button => button.setButtonText('管理提醒').onClick(() => this.plugin.openReminders()))
+      .addButton(button => button.setButtonText('立即检查').onClick(async () => {
+        await reminders.refresh(true);
+        new Notice(reminders.status);
+      }));
+    const drawReminders = () => { reminderState.setDesc(reminders.status); };
+    this.unsubscribeReminders?.();
+    this.unsubscribeReminders = reminders.subscribe(drawReminders);
+    drawReminders();
+    if (!Platform.isMobile && typeof Notification !== 'undefined') {
+      const notifySetting = new Setting(this.containerEl).setName('桌面系统通知')
+        .setDesc(Notification.permission === 'granted'
+          ? '已授权，提醒到点时将发送系统弹窗通知。'
+          : Notification.permission === 'denied'
+            ? '系统通知权限已被拒绝，请在系统设置中重新开启。'
+            : '开启后可在提醒到点时发送桌面通知。')
+        .addToggle(toggle => toggle.setValue(reminders.desktopNotify).onChange(value => {
+          reminders.desktopNotify = value;
+        }));
+      if (Notification.permission === 'default') {
+        notifySetting.addButton(button => button.setButtonText('请求权限').onClick(async () => {
+          try { await Notification.requestPermission(); } catch { /* ignore */ }
+          if (this.containerEl.isConnected) this.renderSettings(false);
+        }));
+      }
+    }
     this.containerEl.createEl('h3', { text: '个人 Skills' });
     this.unsubscribeSkills?.();
     if (Platform.isMobile) {

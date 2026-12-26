@@ -779,3 +779,73 @@ test('手机切后台断网和半开轮询不中断服务器回答，切回前�
   await assert.rejects(d.send('服务端重启场景'), /服务器未找到当前任务/);
   assert.equal(d.view.sendButton.disabled, false);
 });
+
+test('自动化提醒端到端接口：快捷命令、增删改查、到点触发、延后确认与多用户隔离', async t => {
+  const { device, store, alice, url } = await environment(t);
+  const bob = await store.add('bob', 'user');
+  const anon = await fetch(url + '/v1/reminders');
+  assert.equal(anon.status, 401);
+
+  const d = await device();
+  await d.login();
+
+  // /remind via ChatView creates a reminder without calling CLI agents.
+  await d.send('/remind 30分钟后 喝水');
+  assert.match(d.view.log.textContent, /已创建提醒：.*喝水/);
+  assert.equal(d.plugin.reminders.items.length, 1);
+  const createdId = d.plugin.reminders.items[0].id;
+
+  // /reminders lists active reminders directly in chat.
+  await d.send('/reminders');
+  assert.match(d.view.log.textContent, /计划中（1）/);
+
+  // Force the reminder due on the server and verify flush + badge update.
+  const stored = store.reminder(alice.id, createdId);
+  store.saveReminder(alice.id, { ...stored, nextRunAt: Date.now() - 1000 });
+  const refreshed = await d.plugin.reminders.refresh(true);
+  assert.equal(refreshed.due.length, 1);
+  assert.equal(d.plugin.reminders.dueCount, 1);
+  assert.equal(d.view.contentEl.querySelector('.obsb-badge')?.textContent, '1');
+
+  // Bob cannot see or modify Alice's reminder.
+  const bobLogin = await store.login(bob.name, bob.password, 'bob-phone');
+  const bobList = await fetch(url + '/v1/reminders', {
+    headers: { Authorization: 'Bearer ' + bobLogin.token }
+  }).then(r => r.json());
+  assert.equal(bobList.reminders.length, 0);
+  const bobDelete = await fetch(url + '/v1/reminders', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + bobLogin.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'delete', id: createdId })
+  });
+  assert.equal(bobDelete.status, 404);
+
+  // Snooze clears due alert and re-enables the one-time reminder.
+  await d.plugin.reminders.snooze(createdId, 15);
+  assert.equal(d.plugin.reminders.dueCount, 0);
+  assert.equal(d.plugin.reminders.items[0].enabled, true);
+  assert.ok(d.plugin.reminders.items[0].snoozedUntil > Date.now());
+
+  // Re-trigger via snoozedUntil and acknowledge.
+  const snoozed = store.reminder(alice.id, createdId);
+  store.saveReminder(alice.id, { ...snoozed, snoozedUntil: Date.now() - 1000 });
+  await d.plugin.reminders.refresh(true);
+  assert.equal(d.plugin.reminders.dueCount, 1);
+  await d.plugin.reminders.ack(createdId);
+  assert.equal(d.plugin.reminders.dueCount, 0);
+
+  // Update & delete.
+  await d.plugin.reminders.update(createdId, {
+    title: '每天喝水',
+    schedule: 'daily',
+    time: '09:30',
+    timezone: 'Asia/Shanghai',
+    enabled: true
+  });
+  assert.equal(d.plugin.reminders.items[0].title, '每天喝水');
+  assert.equal(d.plugin.reminders.items[0].schedule, 'daily');
+  await d.plugin.reminders.toggle(createdId, false);
+  assert.equal(d.plugin.reminders.items[0].enabled, false);
+  await d.plugin.reminders.delete(createdId);
+  assert.equal(d.plugin.reminders.items.length, 0);
+});

@@ -7,6 +7,15 @@ import { signup } from './signup.mjs';
 import { liveSync } from './livesync.mjs';
 import { runNightly, nightlyText } from './nightly.mjs';
 import { installer, releaseStore } from './releases.mjs';
+import {
+  DEFAULT_TIMEZONE,
+  MAX_REMINDERS_PER_USER,
+  computeNextRun,
+  createReminderRecord,
+  normalizeTimezone,
+  parseQuickReminder,
+  validateReminderInput
+} from './reminders.mjs';
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -112,8 +121,14 @@ export function createApi(store, runner, syncPort, syncHost, install) {
     check(logins < 2 && attempts < 20, 429, '请稍后再试');
     logins++; attempts++;
   }
+  let lastReminderTick = 0;
   const expire = setInterval(() => {
     sync.check();
+    const tickNow = Date.now();
+    if (tickNow - lastReminderTick >= 15000) {
+      lastReminderTick = tickNow;
+      try { store.flushDueReminders(tickNow); } catch { /* retry on next tick */ }
+    }
     for (const [key, session] of sessions) if (session.expires <= Date.now() || !store.isAdmin(session.owner)) sessions.delete(key);
     for (const [device, job] of previews) if (job.until < Date.now()) previews.delete(device);
     for (const [device, job] of nightly) {
@@ -401,6 +416,109 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
       const sorted = [...enabled].sort();
       check(store.savePlugins(id, revision, sorted), 409, '插件选择已变更，请重新同步');
       return send(res, 200, { revision: revision + 1, enabled: sorted });
+    }
+    const listReminders = now => {
+      store.flushDueReminders(now, id);
+      const reminders = store.reminders(id);
+      const due = reminders.filter(item => item.dueAt !== null).sort((a, b) => a.dueAt - b.dueAt);
+      return { serverTime: now, reminders, due };
+    };
+    if (route === 'GET /v1/reminders') return send(res, 200, listReminders(Date.now()));
+    if (route === 'POST /v1/reminders') {
+      const data = await body(req, ['action', 'id', 'reminder', 'quick', 'notePath', 'body', 'timezone', 'enabled', 'minutes']);
+      check(store.auth(token), 401, '请重新登录');
+      const now = Date.now();
+      store.flushDueReminders(now, id);
+      const { action } = data;
+      check(['create', 'update', 'delete', 'toggle', 'ack', 'snooze', 'ack-all'].includes(action));
+      if (action === 'ack-all') {
+        for (const item of store.reminders(id)) {
+          if (item.dueAt !== null) {
+            store.saveReminder(id, { ...item, dueAt: null, updatedAt: now });
+          }
+        }
+        return send(res, 200, listReminders(now));
+      }
+      if (action === 'create') {
+        check(store.reminderCount(id) < MAX_REMINDERS_PER_USER, 409, `最多创建 ${MAX_REMINDERS_PER_USER} 条提醒`);
+        const tz = normalizeTimezone(data.timezone ?? DEFAULT_TIMEZONE);
+        let candidate = data.reminder;
+        if (typeof data.quick === 'string') {
+          const parsed = parseQuickReminder(data.quick, now, tz);
+          check(!parsed.error, 400, parsed.error);
+          candidate = {
+            ...parsed.value,
+            ...(typeof data.body === 'string' ? { body: data.body } : {}),
+            ...(typeof data.notePath === 'string' ? { notePath: data.notePath } : {})
+          };
+        }
+        const validated = validateReminderInput(candidate, { fallbackTimezone: tz, now, isCreate: true });
+        check(!validated.error, 400, validated.error);
+        const created = createReminderRecord(validated.value, now);
+        store.saveReminder(id, created);
+        return send(res, 201, { ...listReminders(now), created });
+      }
+      check(validId(data.id), 400, '提醒编号无效');
+      const existing = store.reminder(id, data.id);
+      check(existing, 404, '提醒不存在或已删除');
+      if (action === 'delete') {
+        store.deleteReminder(id, data.id);
+        return send(res, 200, listReminders(now));
+      }
+      if (action === 'ack') {
+        store.saveReminder(id, { ...existing, dueAt: null, snoozedUntil: null, updatedAt: now });
+        return send(res, 200, listReminders(now));
+      }
+      if (action === 'snooze') {
+        const minutes = data.minutes === undefined ? 10 : Number(data.minutes);
+        check(Number.isSafeInteger(minutes) && minutes >= 1 && minutes <= 1440, 400, '延后时间需为 1 至 1440 分钟');
+        store.saveReminder(id, {
+          ...existing,
+          enabled: true,
+          dueAt: null,
+          snoozedUntil: now + minutes * 60000,
+          updatedAt: now
+        });
+        return send(res, 200, listReminders(now));
+      }
+      if (action === 'toggle') {
+        check(typeof data.enabled === 'boolean');
+        let nextRunAt = null;
+        if (data.enabled) {
+          nextRunAt = computeNextRun({ ...existing, enabled: true }, now);
+          if (existing.schedule === 'once' && (nextRunAt === null || nextRunAt < now - 60000)) {
+            check(false, 400, '该一次性提醒已过期，请先编辑时间');
+          }
+        }
+        store.saveReminder(id, {
+          ...existing,
+          enabled: data.enabled,
+          nextRunAt,
+          snoozedUntil: null,
+          ...(data.enabled ? {} : { dueAt: null }),
+          updatedAt: now
+        });
+        return send(res, 200, listReminders(now));
+      }
+      // action === 'update'
+      const validated = validateReminderInput(data.reminder, {
+        fallbackTimezone: existing.timezone,
+        now,
+        isCreate: false
+      });
+      check(!validated.error, 400, validated.error);
+      if (validated.value.enabled && validated.value.schedule === 'once' &&
+          validated.value.nextRunAt !== null && validated.value.nextRunAt < now - 60000) {
+        check(false, 400, '一次性提醒时间不能早于当前时间');
+      }
+      store.saveReminder(id, {
+        ...existing,
+        ...validated.value,
+        dueAt: null,
+        snoozedUntil: null,
+        updatedAt: now
+      });
+      return send(res, 200, listReminders(now));
     }
     if (route === 'GET /v1/releases') {
       const { packages } = await releases.status();

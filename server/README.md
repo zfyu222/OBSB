@@ -24,6 +24,10 @@
 
 登录设备通过 `GET /v1/plugins` 读取本人已启用的可选插件列表（当前支持 `obsb-tasks`；`obsidian-enhancing-mindmap`、`obsb-chat` 和 `obsidian-livesync` 为必选）。首次返回 `{ "revision": 0, "enabled": null }`。写入时向同一路径 POST `{ "revision": <当前版本>, "enabled": [...] }`，通过 SQLite 条件写入递增版本并按账号同步到所有设备。必选、未知或重复插件返回 400，撤权返回 401，过期版本返回 409。更新已有预览环境时同时更新 HTTPS 转发脚本，管理服务启动时自动建表。
 
+## 自动化提醒
+
+登录设备通过 `GET /v1/reminders` 读取本人提醒列表及待处理提醒（`{ serverTime, reminders, due }`），通过 `POST /v1/reminders` 执行 `create`（支持结构化 `reminder` 或快捷中文/ISO 文本 `quick`）、`update`、`delete`、`toggle`、`ack`、`snooze` 和 `ack-all`。每账号最多 100 条提醒，支持一次性、每天、工作日、每周多选和分钟间隔重复。管理服务定时扫描并触发到期提醒（错过的重复提醒自动跳到下一次未来时间，避免重复刷屏；一次性提醒触发后自动停用，延后时重新启用）。跨设备同步确认与延后状态。更新已有预览环境时需同时更新 `reminders.mjs` 与 HTTPS 转发脚本，管理服务启动时自动建表。
+
 ## 在群晖上试运行
 
 可选用 [NAS 独立测试包](../deploy/nas-preview/README.md)。在开发机上运行 `node deploy/nas-preview/build.mjs` 生成可离线导入的 x86_64 镜像和脚本。NAS 只需要现有 Docker 环境。测试版自带独立数据卷、三种 CLI 和管理员命令，不读取现有知识库。管理容器需要 Docker 套接字，只在受信测试环境使用。以下是直接使用宿主机 Node.js 的另一种部署方式。

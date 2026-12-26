@@ -88,8 +88,8 @@ try {
   }
   await mkdir(join(dir, 'server/admin'), { recursive: true });
   await mkdir(join(dir, 'server/tests'), { recursive: true });
-  for (const file of ['admin/index.html', 'admin/app.js', 'admin/style.css', 'main.mjs', 'docker.mjs', 'workspaces.mjs', 'drafts.mjs', 'signup.mjs', 'http.mjs', 'store.mjs', 'skills.mjs', 'livesync.mjs', 'provision-sync.mjs', 'releases.mjs', 'nightly.mjs',
-    'tests/api.test.mjs', 'tests/livesync.test.mjs', 'tests/releases.test.mjs', 'tests/nightly.test.mjs', 'tests/nightly-pilot.mjs', 'tests/pilot.mjs']) {
+  for (const file of ['admin/index.html', 'admin/app.js', 'admin/style.css', 'main.mjs', 'docker.mjs', 'workspaces.mjs', 'drafts.mjs', 'signup.mjs', 'http.mjs', 'store.mjs', 'skills.mjs', 'livesync.mjs', 'provision-sync.mjs', 'releases.mjs', 'nightly.mjs', 'reminders.mjs',
+    'tests/api.test.mjs', 'tests/livesync.test.mjs', 'tests/releases.test.mjs', 'tests/nightly.test.mjs', 'tests/reminders.test.mjs', 'tests/nightly-pilot.mjs', 'tests/pilot.mjs']) {
     await copyFile(join(base, 'server', file), join(dir, 'server', file));
   }
   for (const file of ['tools/nightly_orchestrator.py', 'tools/managed_nightly.py', 'tools/account_archive.py',

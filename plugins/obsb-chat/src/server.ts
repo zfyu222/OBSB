@@ -380,6 +380,9 @@ export class ServerAccount {
   plugins(change?: { revision: number; enabled: string[] }) {
     return this.call<{ revision: number; enabled: string[] | null }>('plugins', change);
   }
+  reminders(change?: Record<string, unknown>) {
+    return this.call<{ serverTime: number; reminders: unknown[]; due: unknown[]; created?: unknown }>('reminders', change);
+  }
 }
 
 export class AccountModal extends Modal {

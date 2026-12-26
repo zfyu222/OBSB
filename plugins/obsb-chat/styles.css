@@ -306,3 +306,183 @@ body.is-mobile:has(.workspace-leaf.mod-active .workspace-leaf-content[data-type=
   background: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
   vertical-align: middle;
 }
+.obsb-chat .obsb-toolbar .obsb-badge {
+  position: absolute;
+  top: -1px;
+  right: -2px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--text-error, #d93025);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  text-align: center;
+  pointer-events: none;
+}
+.obsb-chat .obsb-toolbar button:has(.obsb-badge:not([hidden])).obsb-unread::after {
+  display: none;
+}
+.obsb-reminders-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.obsb-reminders-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.obsb-reminders-head h3 {
+  margin: 0;
+}
+.obsb-reminders-head-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.obsb-reminders-error {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text-error, #d93025) 10%, transparent);
+  font-size: var(--font-ui-small);
+}
+.obsb-reminders-quick {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.obsb-reminders-quick input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.obsb-reminders-form {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+}
+.obsb-reminders-form-title {
+  font-weight: 600;
+  font-size: var(--font-ui-medium, 14px);
+}
+.obsb-reminders-form label {
+  display: grid;
+  gap: 4px;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+}
+.obsb-reminders-form input,
+.obsb-reminders-form select,
+.obsb-reminders-form textarea {
+  width: 100%;
+  min-width: 0;
+  color: var(--text-normal);
+}
+.obsb-reminders-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+.obsb-reminders-weekdays {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.obsb-reminders-weekdays button {
+  min-width: 30px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.obsb-reminders-weekdays button.is-active {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+.obsb-reminders-note-row {
+  display: flex;
+  gap: 6px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+.obsb-reminders-note-row label {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.obsb-reminders-section {
+  margin: 8px 0 2px;
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.obsb-reminders-list {
+  display: grid;
+  gap: 8px;
+}
+.obsb-reminder-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+}
+.obsb-reminder-card.is-due {
+  border-color: var(--text-error, #d93025);
+  background: color-mix(in srgb, var(--text-error, #d93025) 6%, var(--background-primary));
+}
+.obsb-reminder-card.is-paused {
+  opacity: 0.65;
+}
+.obsb-reminder-main {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.obsb-reminder-title {
+  font-weight: 600;
+  font-size: var(--font-ui-medium, 14px);
+  overflow-wrap: anywhere;
+}
+.obsb-reminder-meta {
+  font-size: var(--font-ui-smaller, 12px);
+  color: var(--text-muted);
+}
+.obsb-reminder-body {
+  font-size: var(--font-ui-small);
+  color: var(--text-normal);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.obsb-reminder-note {
+  justify-self: start;
+  padding: 2px 6px;
+  font-size: var(--font-ui-smaller, 12px);
+  color: var(--text-accent);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  cursor: pointer;
+}
+.obsb-reminder-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.obsb-danger-text {
+  color: var(--text-error);
+}
+.is-mobile .obsb-reminders-quick input,
+.is-mobile .obsb-reminders-form input,
+.is-mobile .obsb-reminders-form textarea {
+  font-size: 16px;
+}

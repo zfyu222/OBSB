@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { skillFiles } from './skills.mjs';
+import { processDueReminder } from './reminders.mjs';
 
 export function personalSkills(root, owner) {
   return skillFiles(paths(root, owner).skills, { fs, path, crypto });
@@ -47,7 +48,8 @@ export function openStore(directory) {
     'CREATE TABLE IF NOT EXISTS sync_origins(owner TEXT PRIMARY KEY REFERENCES users(id),source TEXT NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS usage_totals(owner TEXT REFERENCES users(id),agent TEXT,model TEXT,metric TEXT,total INTEGER NOT NULL,PRIMARY KEY(owner,agent,model,metric));' +
     'CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id),label TEXT NOT NULL,digest TEXT UNIQUE NOT NULL,expires INTEGER NOT NULL);' +
-    'CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,state TEXT NOT NULL,updated INTEGER NOT NULL);');
+    'CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,state TEXT NOT NULL,updated INTEGER NOT NULL);' +
+    'CREATE TABLE IF NOT EXISTS reminders(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,data TEXT NOT NULL,next_run INTEGER,snoozed_until INTEGER,updated INTEGER NOT NULL);');
   // Preserve legacy IDs and cursors before retiring device-scoped storage.
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -57,7 +59,10 @@ export function openStore(directory) {
         INSERT INTO chats SELECT c.id,(SELECT owner FROM devices WHERE id=c.device),c.state,c.rowid FROM device_chats c;
         DROP TABLE device_chats;`);
     }
-    db.exec('CREATE INDEX IF NOT EXISTS chats_by_owner ON chats(owner,updated DESC); COMMIT');
+    db.exec('CREATE INDEX IF NOT EXISTS chats_by_owner ON chats(owner,updated DESC);' +
+      'CREATE INDEX IF NOT EXISTS reminders_by_owner ON reminders(owner,updated DESC);' +
+      'CREATE INDEX IF NOT EXISTS reminders_by_next ON reminders(next_run) WHERE next_run IS NOT NULL;' +
+      'CREATE INDEX IF NOT EXISTS reminders_by_snooze ON reminders(snoozed_until) WHERE snoozed_until IS NOT NULL; COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     db.close();
@@ -106,7 +111,7 @@ export function openStore(directory) {
         if (state === 'purged') {
           // Only the OBSB identity and application state. Vaults and backups are keyed by
           // immutable UUID and must never be assigned to a replacement with the same name.
-          for (const table of ['pending_sync', 'administrators', 'preferences', 'bookmarks', 'user_plugins', 'sync_origins', 'usage_totals', 'account_holds']) {
+          for (const table of ['pending_sync', 'administrators', 'preferences', 'bookmarks', 'user_plugins', 'reminders', 'sync_origins', 'usage_totals', 'account_holds']) {
             db.prepare('DELETE FROM ' + table + ' WHERE owner=?').run(id);
           }
           db.prepare('DELETE FROM users WHERE id=?').run(id);
@@ -275,6 +280,52 @@ export function openStore(directory) {
         ? db.prepare('INSERT OR IGNORE INTO user_plugins VALUES(?,1,?)').run(owner, json)
         : db.prepare('UPDATE user_plugins SET revision=revision+1,plugins=? WHERE owner=? AND revision=?').run(json, owner, revision);
       return result.changes === 1;
+    },
+    reminders(owner) {
+      return db.prepare('SELECT data FROM reminders WHERE owner=? ORDER BY updated DESC').all(owner)
+        .map(row => JSON.parse(row.data))
+        .sort((a, b) => {
+          const aDue = a.dueAt !== null ? 0 : 1;
+          const bDue = b.dueAt !== null ? 0 : 1;
+          if (aDue !== bDue) return aDue - bDue;
+          if (a.dueAt !== null && b.dueAt !== null) return a.dueAt - b.dueAt;
+          const aEn = a.enabled ? 0 : 1;
+          const bEn = b.enabled ? 0 : 1;
+          if (aEn !== bEn) return aEn - bEn;
+          const aNext = a.snoozedUntil ?? a.nextRunAt ?? Infinity;
+          const bNext = b.snoozedUntil ?? b.nextRunAt ?? Infinity;
+          if (aNext !== bNext) return aNext - bNext;
+          return b.updatedAt - a.updatedAt;
+        });
+    },
+    reminderCount(owner) {
+      return db.prepare('SELECT count(*) AS count FROM reminders WHERE owner=?').get(owner).count;
+    },
+    reminder(owner, id) {
+      const row = db.prepare('SELECT data FROM reminders WHERE owner=? AND id=?').get(owner, id);
+      return row ? JSON.parse(row.data) : null;
+    },
+    saveReminder(owner, item) {
+      const nextRun = item.enabled && item.nextRunAt !== null ? item.nextRunAt : null;
+      const snoozed = item.enabled && item.snoozedUntil !== null ? item.snoozedUntil : null;
+      db.prepare('INSERT INTO reminders VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,next_run=excluded.next_run,snoozed_until=excluded.snoozed_until,updated=excluded.updated WHERE owner=excluded.owner')
+        .run(item.id, owner, JSON.stringify(item), nextRun, snoozed, item.updatedAt);
+    },
+    deleteReminder: (owner, id) => db.prepare('DELETE FROM reminders WHERE owner=? AND id=?').run(owner, id).changes === 1,
+    flushDueReminders(now = Date.now(), owner = undefined) {
+      const rows = owner
+        ? db.prepare('SELECT id,owner,data FROM reminders WHERE owner=? AND ((next_run IS NOT NULL AND next_run<=?) OR (snoozed_until IS NOT NULL AND snoozed_until<=?))').all(owner, now, now)
+        : db.prepare('SELECT id,owner,data FROM reminders WHERE (next_run IS NOT NULL AND next_run<=?) OR (snoozed_until IS NOT NULL AND snoozed_until<=?)').all(now, now);
+      let fired = 0;
+      const update = db.prepare('UPDATE reminders SET data=?,next_run=?,snoozed_until=?,updated=? WHERE id=? AND owner=?');
+      for (const row of rows) {
+        const next = processDueReminder(JSON.parse(row.data), now);
+        if (!next) continue;
+        const nextRun = next.enabled && next.nextRunAt !== null ? next.nextRunAt : null;
+        const snoozed = next.enabled && next.snoozedUntil !== null ? next.snoozedUntil : null;
+        if (update.run(JSON.stringify(next), nextRun, snoozed, next.updatedAt, row.id, row.owner).changes === 1) fired++;
+      }
+      return fired;
     },
     deviceOwner: device => db.prepare('SELECT owner FROM devices WHERE id=? AND expires>?').get(device, Date.now())?.owner,
     devices: id => db.prepare('SELECT id,label,expires FROM devices WHERE owner=? AND expires>?').all(id, Date.now()),
