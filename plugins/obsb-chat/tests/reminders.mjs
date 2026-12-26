@@ -7,6 +7,7 @@ const {
   applyReminderActions,
   buildReminderInstruction,
   extractReminderActions,
+  formatCountdown,
   formatRemindersMarkdown,
   formatScheduleLabel,
   needsReminderPrompt
@@ -137,6 +138,10 @@ test('Reminders formatScheduleLabel and formatRemindersMarkdown render readable 
   assert.match(formatRemindersMarkdown([], [], now), /当前没有自动化提醒/);
   assert.equal(formatScheduleLabel({ ...r, schedule: 'monthly', dayOfMonth: 26, time: '09:00' }), '每月 26 日 09:00');
   assert.equal(formatScheduleLabel({ ...r, schedule: 'interval', intervalMinutes: 28 * 1440 }), '每 28 天');
+  assert.equal(formatCountdown(now + 30000, now), '即将触发');
+  assert.equal(formatCountdown(now + 25 * 60000, now), '25 分钟后');
+  assert.equal(formatCountdown(now + 2 * 3600000 + 15 * 60000, now), '2 小时 15 分后');
+  assert.equal(formatCountdown(now + 25 * 86400000, now), '25 天后');
 });
 
 test('Natural-language reminder bridge detects intent, parses obsb-reminder blocks, and executes actions', async () => {

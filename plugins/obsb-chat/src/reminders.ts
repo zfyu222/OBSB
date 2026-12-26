@@ -1,4 +1,4 @@
-import { Modal, Notice, Platform, TFile, type App } from 'obsidian';
+import { Modal, Notice, Platform, TFile, setIcon, type App } from 'obsidian';
 import { ServerError, type ServerAccount } from './server';
 
 export type ReminderSchedule = 'once' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'interval';
@@ -244,6 +244,19 @@ export function formatDueAgo(dueAt: number, now = Date.now()): string {
   const diffHour = Math.floor(diffMin / 60);
   if (diffHour < 24) return `${diffHour} 小时前到点`;
   return `${Math.floor(diffHour / 24)} 天前到点`;
+}
+
+export function formatCountdown(targetMs: number | null, now = Date.now()): string {
+  if (targetMs === null || !Number.isFinite(targetMs)) return '';
+  const diffMs = targetMs - now;
+  if (diffMs <= 60000) return '即将触发';
+  const totalMins = Math.ceil(diffMs / 60000);
+  if (totalMins < 60) return `${totalMins} 分钟后`;
+  const totalHours = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  if (totalHours < 24) return totalHours < 6 && remMins > 0 ? `${totalHours} 小时 ${remMins} 分后` : `${totalHours} 小时后`;
+  const days = Math.round(diffMs / 86400000);
+  return `${Math.max(1, days)} 天后`;
 }
 
 function validSnapshot(data: unknown): data is ReminderSnapshot {
@@ -505,6 +518,7 @@ export class RemindersModal extends Modal {
   private unsubscribe?: () => void;
   private formOpen = false;
   private editingId?: string;
+  private filter: 'all' | 'active' | 'paused' = 'all';
   private errorText = '';
   private quickDraft = '';
   private formState!: ReminderInput;
@@ -519,6 +533,26 @@ export class RemindersModal extends Modal {
   ) {
     super(app);
     this.resetForm();
+  }
+  private iconButton(
+    parent: HTMLElement,
+    iconName: string,
+    label: string,
+    cls = '',
+    onClick?: () => void
+  ): HTMLButtonElement {
+    const btn = parent.createEl('button', {
+      cls: ('obsb-rm-icon-btn ' + cls).trim(),
+      attr: { type: 'button', 'aria-label': label, title: label }
+    });
+    const glyph = btn.createSpan({ cls: 'obsb-rm-glyph', attr: { 'aria-hidden': 'true' } });
+    setIcon(glyph, iconName);
+    if (onClick) btn.addEventListener('click', onClick);
+    return btn;
+  }
+  private chipIcon(parent: HTMLElement, iconName: string): void {
+    const glyph = parent.createSpan({ cls: 'obsb-rm-chip-ico', attr: { 'aria-hidden': 'true' } });
+    setIcon(glyph, iconName);
   }
   private resetForm(item?: Reminder): void {
     const def = defaultDateTime();
@@ -561,6 +595,7 @@ export class RemindersModal extends Modal {
     }
   }
   onOpen(): void {
+    this.modalEl?.addClass('obsb-reminders-dialog');
     this.contentEl.addClass('obsb-reminders-modal');
     this.unsubscribe = this.reminders.subscribe(() => {
       if (!this.busy) this.render();
@@ -601,57 +636,86 @@ export class RemindersModal extends Modal {
     root.empty();
 
     const header = root.createDiv('obsb-reminders-head');
-    header.createEl('h3', { text: '自动化提醒' });
+    const titleGroup = header.createDiv('obsb-reminders-title-group');
+    const titleIcon = titleGroup.createSpan({ cls: 'obsb-reminders-title-ico', attr: { 'aria-hidden': 'true' } });
+    setIcon(titleIcon, 'bell');
+    const titleCopy = titleGroup.createDiv('obsb-reminders-title-copy');
+    titleCopy.createEl('h3', { text: '自动化提醒' });
+    titleCopy.createDiv({
+      cls: 'obsb-reminders-subtitle',
+      text: this.account.loggedIn ? this.reminders.status : '未登录 OBSB 服务器'
+    });
+
     const headActions = header.createDiv('obsb-reminders-head-actions');
     if (this.reminders.due.length > 1) {
-      const ackAllBtn = headActions.createEl('button', { text: '全部已知晓' });
+      const ackAllBtn = headActions.createEl('button', {
+        cls: 'obsb-rm-pill-btn',
+        text: '全部已知晓',
+        attr: { type: 'button' }
+      });
       ackAllBtn.disabled = this.busy;
       ackAllBtn.addEventListener('click', () => {
         void this.runAction(() => this.reminders.ackAll(), '已确认全部待处理提醒');
       });
     }
-    const refreshBtn = headActions.createEl('button', { text: '刷新' });
-    refreshBtn.disabled = this.busy || !this.account.loggedIn;
-    refreshBtn.addEventListener('click', () => {
-      void this.runAction(() => this.reminders.refresh(true));
-    });
+    if (this.account.loggedIn) {
+      const detailBtn = headActions.createEl('button', {
+        cls: 'obsb-rm-pill-btn' + (this.formOpen ? ' is-active' : ''),
+        attr: { type: 'button' }
+      });
+      this.chipIcon(detailBtn, this.formOpen && !this.editingId ? 'x' : 'sliders-horizontal');
+      detailBtn.createSpan({ text: this.formOpen && !this.editingId ? '收起表单' : '详细设置' });
+      detailBtn.disabled = this.busy;
+      detailBtn.addEventListener('click', () => {
+        if (this.formOpen && !this.editingId) this.formOpen = false;
+        else { this.resetForm(); this.formOpen = true; }
+        this.errorText = '';
+        this.render();
+      });
+
+      const refreshBtn = this.iconButton(
+        headActions,
+        'refresh-cw',
+        '刷新提醒',
+        this.busy ? 'is-spinning' : '',
+        () => { void this.runAction(() => this.reminders.refresh(true)); }
+      );
+      refreshBtn.disabled = this.busy;
+    }
 
     if (!this.account.loggedIn) {
-      root.createEl('p', { cls: 'obsb-status', text: '请先在「账号与设备」中登录 OBSB 服务器，提醒将在所有设备间同步。' });
+      const empty = root.createDiv('obsb-reminders-empty');
+      this.chipIcon(empty, 'log-in');
+      empty.createDiv({ text: '请先在「账号与设备」中登录 OBSB 服务器，提醒将在所有设备间自动同步。' });
       return;
     }
 
-    root.createEl('p', { cls: 'obsb-status', text: this.reminders.status });
     if (this.errorText) {
       const err = root.createDiv({ cls: 'obsb-error obsb-reminders-error', text: this.errorText });
       err.setAttribute('role', 'alert');
     }
 
-    // Quick add bar
+    // Sleek unified quick-add bar
     const quickForm = root.createEl('form', { cls: 'obsb-reminders-quick' });
+    const quickIco = quickForm.createSpan({ cls: 'obsb-rm-quick-ico', attr: { 'aria-hidden': 'true' } });
+    setIcon(quickIco, 'plus');
     const quickInput = quickForm.createEl('input', {
       type: 'text',
+      cls: 'obsb-rm-quick-input',
       attr: {
-        placeholder: '快速添加：明天 09:00 写周报 / 30分钟后 喝水 / 每天 08:30 回顾',
+        placeholder: '快速添加：明天 09:00 写周报、每28天 提醒、每月26号 交房租…',
         'aria-label': '快速添加提醒'
       }
     });
     quickInput.value = this.quickDraft;
     quickInput.disabled = this.busy;
     quickInput.addEventListener('input', () => { this.quickDraft = quickInput.value; });
-    const addBtn = quickForm.createEl('button', { text: '添加', cls: 'mod-cta', attr: { type: 'submit' } });
+    const addBtn = quickForm.createEl('button', {
+      text: '添加',
+      cls: 'mod-cta obsb-rm-quick-submit',
+      attr: { type: 'submit' }
+    });
     addBtn.disabled = this.busy;
-    const toggleFormBtn = quickForm.createEl('button', {
-      text: this.formOpen && !this.editingId ? '收起' : '详细设置',
-      attr: { type: 'button' }
-    });
-    toggleFormBtn.disabled = this.busy;
-    toggleFormBtn.addEventListener('click', () => {
-      if (this.formOpen && !this.editingId) this.formOpen = false;
-      else { this.resetForm(); this.formOpen = true; }
-      this.errorText = '';
-      this.render();
-    });
     quickForm.addEventListener('submit', event => {
       event.preventDefault();
       const text = this.quickDraft.trim();
@@ -669,7 +733,10 @@ export class RemindersModal extends Modal {
 
     // Due section
     if (this.reminders.due.length) {
-      root.createEl('h4', { cls: 'obsb-reminders-section', text: `待处理（${this.reminders.due.length}）` });
+      const dueHead = root.createDiv('obsb-reminders-section-head');
+      const dueTitle = dueHead.createDiv('obsb-reminders-section is-due');
+      dueTitle.appendText('待处理');
+      dueTitle.createSpan({ cls: 'obsb-rm-count is-due', text: String(this.reminders.due.length) });
       const dueList = root.createDiv('obsb-reminders-list');
       for (const item of this.reminders.due) {
         this.renderItem(dueList, item, true);
@@ -678,22 +745,65 @@ export class RemindersModal extends Modal {
 
     // All reminders section
     const others = this.reminders.items.filter(r => r.dueAt === null);
-    root.createEl('h4', { cls: 'obsb-reminders-section', text: `全部提醒（${others.length}）` });
-    if (!others.length) {
-      root.createEl('p', {
-        cls: 'obsb-status',
-        text: this.reminders.due.length ? '其余没有计划中的提醒。' : '暂无提醒，使用上方输入框快速创建第一条提醒。'
+    const activeCount = others.filter(r => r.enabled).length;
+    const pausedCount = others.length - activeCount;
+    const hasMixed = activeCount > 0 && pausedCount > 0;
+    if (!hasMixed && this.filter !== 'all') this.filter = 'all';
+    const visible = this.filter === 'active'
+      ? others.filter(r => r.enabled)
+      : this.filter === 'paused'
+        ? others.filter(r => !r.enabled)
+        : others;
+
+    const secHead = root.createDiv('obsb-reminders-section-head');
+    const secTitle = secHead.createDiv('obsb-reminders-section');
+    secTitle.appendText(this.reminders.due.length ? '计划中' : '全部提醒');
+    secTitle.createSpan({ cls: 'obsb-rm-count', text: String(others.length) });
+
+    if (hasMixed) {
+      const filters = secHead.createDiv('obsb-rm-filters');
+      for (const [key, label] of [
+        ['all', `全部 ${others.length}`],
+        ['active', `进行中 ${activeCount}`],
+        ['paused', `已暂停 ${pausedCount}`]
+      ] as const) {
+        const fBtn = filters.createEl('button', {
+          text: label,
+          cls: 'obsb-rm-filter-btn' + (this.filter === key ? ' is-active' : ''),
+          attr: { type: 'button' }
+        });
+        fBtn.addEventListener('click', () => {
+          this.filter = key;
+          this.render();
+        });
+      }
+    }
+
+    if (!visible.length) {
+      const empty = root.createDiv('obsb-reminders-empty');
+      this.chipIcon(empty, 'bell-off');
+      empty.createDiv({
+        text: this.reminders.due.length
+          ? '其余没有计划中的提醒。'
+          : '暂无提醒。可在上方快速输入，或直接对 AI 管家说「每周五下午5点提醒我写周报」。'
       });
     } else {
       const list = root.createDiv('obsb-reminders-list');
-      for (const item of others) {
+      for (const item of visible) {
         this.renderItem(list, item, false);
       }
     }
   }
   private renderForm(root: HTMLElement): void {
     const form = root.createEl('form', { cls: 'obsb-reminders-form' });
-    form.createEl('div', { cls: 'obsb-reminders-form-title', text: this.editingId ? '编辑提醒' : '新建提醒' });
+    const formHead = form.createDiv('obsb-reminders-form-head');
+    formHead.createDiv({ cls: 'obsb-reminders-form-title', text: this.editingId ? '编辑提醒' : '新建提醒' });
+    this.iconButton(formHead, 'x', '关闭表单', '', () => {
+      this.formOpen = false;
+      this.editingId = undefined;
+      this.errorText = '';
+      this.render();
+    });
 
     const titleLabel = form.createEl('label', { text: '标题' });
     const titleInput = titleLabel.createEl('input', { type: 'text', attr: { placeholder: '要提醒的事情', required: 'true' } });
@@ -768,12 +878,12 @@ export class RemindersModal extends Modal {
 
     if (this.formState.schedule === 'weekly') {
       const wkWrap = form.createDiv('obsb-reminders-weekdays');
-      wkWrap.createSpan({ text: '星期：', cls: 'obsb-status' });
+      wkWrap.createSpan({ text: '星期', cls: 'obsb-reminders-wk-label' });
       const selected = new Set(this.formState.weekdays ?? []);
       for (const d of [1, 2, 3, 4, 5, 6, 0]) {
         const btn = wkWrap.createEl('button', {
           text: WEEKDAY_SHORT[d],
-          cls: selected.has(d) ? 'is-active' : '',
+          cls: 'obsb-rm-wk-btn' + (selected.has(d) ? ' is-active' : ''),
           attr: { type: 'button', 'aria-pressed': String(selected.has(d)) }
         });
         btn.addEventListener('click', () => {
@@ -787,7 +897,7 @@ export class RemindersModal extends Modal {
     }
 
     const bodyLabel = form.createEl('label', { text: '备注（可选）' });
-    const bodyInput = bodyLabel.createEl('textarea', { attr: { rows: '2', placeholder: '补充细节' } });
+    const bodyInput = bodyLabel.createEl('textarea', { attr: { rows: '2', placeholder: '补充细节或行动提示' } });
     bodyInput.value = this.formState.body ?? '';
     bodyInput.addEventListener('input', () => { this.formState.body = bodyInput.value; });
 
@@ -798,22 +908,30 @@ export class RemindersModal extends Modal {
     noteInput.addEventListener('input', () => { this.formState.notePath = noteInput.value; });
     const currentPath = this.getCurrentNotePath();
     if (currentPath) {
-      const attachBtn = noteWrap.createEl('button', { text: '附当前笔记', attr: { type: 'button' } });
+      const attachBtn = noteWrap.createEl('button', {
+        cls: 'obsb-rm-pill-btn',
+        text: '附当前笔记',
+        attr: { type: 'button' }
+      });
       attachBtn.addEventListener('click', () => {
         this.formState.notePath = currentPath;
         noteInput.value = currentPath;
       });
     }
 
-    const actions = form.createDiv('obsb-actions');
-    const cancel = actions.createEl('button', { text: '取消', attr: { type: 'button' } });
+    const actions = form.createDiv('obsb-reminders-form-actions');
+    const cancel = actions.createEl('button', { cls: 'obsb-rm-pill-btn', text: '取消', attr: { type: 'button' } });
     cancel.addEventListener('click', () => {
       this.formOpen = false;
       this.editingId = undefined;
       this.errorText = '';
       this.render();
     });
-    const save = actions.createEl('button', { text: this.editingId ? '保存修改' : '创建提醒', cls: 'mod-cta', attr: { type: 'submit' } });
+    const save = actions.createEl('button', {
+      text: this.editingId ? '保存修改' : '创建提醒',
+      cls: 'mod-cta obsb-rm-primary-btn',
+      attr: { type: 'submit' }
+    });
     save.disabled = this.busy;
     form.addEventListener('submit', event => {
       event.preventDefault();
@@ -836,47 +954,116 @@ export class RemindersModal extends Modal {
     });
   }
   private renderItem(container: HTMLElement, item: Reminder, isDue: boolean): void {
-    const card = container.createDiv({ cls: 'obsb-reminder-card' + (isDue ? ' is-due' : '') + (!item.enabled && !isDue ? ' is-paused' : '') });
-    const main = card.createDiv('obsb-reminder-main');
-    main.createDiv({ cls: 'obsb-reminder-title', text: item.title });
-    const metaParts = [formatScheduleLabel(item)];
-    if (isDue && item.dueAt !== null) metaParts.push(formatDueAgo(item.dueAt));
-    else if (item.enabled && item.snoozedUntil !== null) metaParts.push(`已延后至 ${formatTimestamp(item.snoozedUntil)}`);
-    else if (item.enabled && item.nextRunAt !== null) metaParts.push(`下次 ${formatTimestamp(item.nextRunAt)}`);
-    else if (!item.enabled) metaParts.push(item.schedule === 'once' && item.lastTriggeredAt ? '已完成' : '已暂停');
-    main.createDiv({ cls: 'obsb-reminder-meta', text: metaParts.join(' · ') });
-    if (item.body) main.createDiv({ cls: 'obsb-reminder-body', text: item.body });
-    if (item.notePath) {
-      const link = main.createEl('button', { cls: 'obsb-reminder-note', text: `打开：${item.notePath}` });
-      link.addEventListener('click', () => this.openNote(item.notePath));
+    const card = container.createDiv({
+      cls: 'obsb-reminder-card' + (isDue ? ' is-due' : '') + (!item.enabled && !isDue ? ' is-paused' : '')
+    });
+
+    // Top row: status dot + title on left, subtle ghost icon actions on right
+    const top = card.createDiv('obsb-reminder-top');
+    const titleWrap = top.createDiv('obsb-reminder-title-wrap');
+    titleWrap.createSpan({
+      cls: 'obsb-reminder-dot' + (isDue ? ' is-due' : item.enabled ? ' is-active' : ' is-paused'),
+      attr: { 'aria-hidden': 'true' }
+    });
+    titleWrap.createDiv({ cls: 'obsb-reminder-title', text: item.title });
+
+    if (!isDue) {
+      const actions = top.createDiv('obsb-reminder-icon-actions');
+      const toggleBtn = this.iconButton(
+        actions,
+        item.enabled ? 'pause' : 'play',
+        item.enabled ? '暂停提醒' : '启用提醒',
+        '',
+        () => { void this.runAction(() => this.reminders.toggle(item.id, !item.enabled)); }
+      );
+      toggleBtn.disabled = this.busy;
+      const editBtn = this.iconButton(
+        actions,
+        'pencil',
+        '编辑提醒',
+        '',
+        () => {
+          this.resetForm(item);
+          this.formOpen = true;
+          this.errorText = '';
+          this.render();
+        }
+      );
+      editBtn.disabled = this.busy;
+      const delBtn = this.iconButton(
+        actions,
+        'trash-2',
+        '删除提醒',
+        'obsb-danger-btn',
+        () => { void this.runAction(() => this.reminders.delete(item.id), '已删除提醒'); }
+      );
+      delBtn.disabled = this.busy;
     }
 
-    const actions = card.createDiv('obsb-reminder-actions');
+    // Meta badge row: schedule chip + next run / countdown chip
+    const metaRow = card.createDiv('obsb-reminder-meta-row');
+    const schedChip = metaRow.createSpan({ cls: 'obsb-rm-chip obsb-rm-chip-schedule' });
+    this.chipIcon(schedChip, item.schedule === 'once' ? 'calendar' : 'repeat');
+    schedChip.createSpan({ text: formatScheduleLabel(item) });
+
+    if (isDue && item.dueAt !== null) {
+      const dueChip = metaRow.createSpan({ cls: 'obsb-rm-chip is-due' });
+      this.chipIcon(dueChip, 'bell-ring');
+      dueChip.createSpan({ text: formatDueAgo(item.dueAt) });
+    } else if (item.enabled && (item.snoozedUntil !== null || item.nextRunAt !== null)) {
+      const target = item.snoozedUntil ?? item.nextRunAt;
+      const countdown = formatCountdown(target);
+      const nextChip = metaRow.createSpan({ cls: 'obsb-rm-chip obsb-rm-chip-next' });
+      this.chipIcon(nextChip, 'clock');
+      const label = item.snoozedUntil !== null
+        ? `延后至 ${formatTimestamp(item.snoozedUntil)}`
+        : `${countdown ? countdown + ' · ' : ''}${formatTimestamp(item.nextRunAt)}`;
+      nextChip.createSpan({ text: label });
+    } else if (!item.enabled) {
+      const stateChip = metaRow.createSpan({ cls: 'obsb-rm-chip is-muted' });
+      stateChip.createSpan({ text: item.schedule === 'once' && item.lastTriggeredAt ? '已完成' : '已暂停' });
+    }
+
+    if (item.body) {
+      card.createDiv({ cls: 'obsb-reminder-body', text: item.body });
+    }
+
+    if (item.notePath) {
+      const noteBtn = card.createEl('button', {
+        cls: 'obsb-reminder-note',
+        attr: { type: 'button', title: '打开关联笔记：' + item.notePath }
+      });
+      this.chipIcon(noteBtn, 'file-text');
+      noteBtn.createSpan({ cls: 'obsb-reminder-note-path', text: item.notePath });
+      noteBtn.addEventListener('click', () => this.openNote(item.notePath));
+    }
+
     if (isDue) {
-      const ackBtn = actions.createEl('button', { text: '知道了', cls: 'mod-cta' });
+      const dueActions = card.createDiv('obsb-reminder-due-actions');
+      const ackBtn = dueActions.createEl('button', {
+        cls: 'mod-cta obsb-rm-primary-btn',
+        attr: { type: 'button' }
+      });
+      this.chipIcon(ackBtn, 'check');
+      ackBtn.createSpan({ text: '知道了' });
       ackBtn.disabled = this.busy;
       ackBtn.addEventListener('click', () => void this.runAction(() => this.reminders.ack(item.id)));
-      const s10 = actions.createEl('button', { text: '+10分' });
+
+      const s10 = dueActions.createEl('button', {
+        cls: 'obsb-rm-pill-btn',
+        text: '+10 分钟',
+        attr: { type: 'button' }
+      });
       s10.disabled = this.busy;
       s10.addEventListener('click', () => void this.runAction(() => this.reminders.snooze(item.id, 10), '已延后 10 分钟'));
-      const s60 = actions.createEl('button', { text: '+1小时' });
+
+      const s60 = dueActions.createEl('button', {
+        cls: 'obsb-rm-pill-btn',
+        text: '+1 小时',
+        attr: { type: 'button' }
+      });
       s60.disabled = this.busy;
       s60.addEventListener('click', () => void this.runAction(() => this.reminders.snooze(item.id, 60), '已延后 1 小时'));
-    } else {
-      const toggleBtn = actions.createEl('button', { text: item.enabled ? '暂停' : '启用' });
-      toggleBtn.disabled = this.busy;
-      toggleBtn.addEventListener('click', () => void this.runAction(() => this.reminders.toggle(item.id, !item.enabled)));
-      const editBtn = actions.createEl('button', { text: '编辑' });
-      editBtn.disabled = this.busy;
-      editBtn.addEventListener('click', () => {
-        this.resetForm(item);
-        this.formOpen = true;
-        this.errorText = '';
-        this.render();
-      });
-      const delBtn = actions.createEl('button', { text: '删除', cls: 'obsb-danger-text' });
-      delBtn.disabled = this.busy;
-      delBtn.addEventListener('click', () => void this.runAction(() => this.reminders.delete(item.id), '已删除提醒'));
     }
   }
 }
