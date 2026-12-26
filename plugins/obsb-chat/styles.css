@@ -176,19 +176,21 @@
   @keyframes obsb-spin { to { transform: rotate(360deg); } }
 }
 .obsb-chat .obsb-model-split {
-  display: grid; grid-template-columns: 48px minmax(0, 1fr); flex: 1; min-height: 150px; max-height: 270px; overflow: hidden;
+  display: flex; align-items: stretch; flex: 1 1 auto; min-height: 0; max-height: 270px; overflow: hidden;
 }
 .obsb-chat .obsb-model-split.is-empty {
-  grid-template-columns: minmax(0, 1fr); min-height: 96px;
+  min-height: 96px;
 }
 .obsb-chat .obsb-model-empty {
-  display: flex; align-items: center; justify-content: center; flex: 1;
+  display: flex; align-items: center; justify-content: center; flex: 1; min-height: 96px;
   padding: 18px 16px; font-size: 12px; line-height: 1.55; color: var(--text-muted); text-align: center;
   overflow-wrap: anywhere;
 }
 .obsb-chat .obsb-agent-rail {
   display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 5px;
+  flex: none; width: 48px; min-height: 0; max-height: 100%;
   border-right: 1px solid var(--obsb-line); overflow-y: auto; overscroll-behavior: contain;
+  touch-action: pan-y; -webkit-overflow-scrolling: touch;
 }
 .obsb-chat .obsb-flyout button.obsb-rail-btn {
   position: relative; display: inline-flex; align-items: center; justify-content: center;
@@ -207,7 +209,9 @@
 .obsb-chat .obsb-agent-mono { font-size: 11px; font-weight: 700; letter-spacing: -0.02em; color: var(--text-muted); }
 .obsb-chat .obsb-model-list {
   display: flex; flex-direction: column; gap: 1px; padding: 5px;
-  overflow-y: auto; overscroll-behavior: contain; min-width: 0;
+  flex: 1 1 auto; min-width: 0; min-height: 0; max-height: 100%;
+  overflow-y: auto; overscroll-behavior: contain;
+  touch-action: pan-y; -webkit-overflow-scrolling: touch;
 }
 .obsb-chat .obsb-model-agent-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: none;
@@ -263,7 +267,7 @@
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-left: auto;
 }
 .is-mobile .obsb-chat .obsb-flyout button.obsb-rail-btn { width: 40px; height: 40px; min-height: 40px; }
-.is-mobile .obsb-chat .obsb-model-split { grid-template-columns: 52px minmax(0, 1fr); }
+.is-mobile .obsb-chat .obsb-agent-rail { width: 52px; }
 .is-mobile .obsb-chat .obsb-flyout button.obsb-model-option { min-height: 38px; font-size: 14px; }
 .is-mobile .obsb-chat .obsb-model-searchbar input.obsb-model-search { font-size: 16px; }
 .obsb-menu-note { font-size: 12px; padding: 5px 9px; color: var(--text-muted); }

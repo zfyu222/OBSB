@@ -1377,6 +1377,62 @@ test('Orca 风格运行位置与模型选择器：左侧 Agent 图标栏、右�
   }
 });
 
+test('本地模式启动时也探测服务器 Agent，切回服务器页签不再误报暂无可用 Agent，且长模型列表支持滚动', async () => {
+  const store = new Map([['obsb-chat-selection-v1', { mode: 'codebuddy' }]]);
+  const app = {
+    workspace: { openLinkText: async () => {}, getActiveFile: () => null },
+    metadataCache: { getFirstLinkpathDest: () => null },
+    loadLocalStorage: k => store.get(k),
+    saveLocalStorage: (k, v) => store.set(k, v)
+  };
+  const plugin = new Plugin(app);
+  await plugin.onload();
+  const view = plugin.factory({ app });
+  let serverFail = false;
+  Object.defineProperty(plugin.account, 'loggedIn', { configurable: true, get: () => true });
+  plugin.account.binding = { owner: 'offline', name: 'demo', url: 'https://example.org' };
+  plugin.account.me = async () => ({});
+  plugin.account.agents = async () => {
+    if (serverFail) throw new Error('无法连接 OBSB 服务器，请检查网络和地址');
+    return [{ agent: 'codebuddy', version: '2.191.3', ready: true, models: Array.from({ length: 16 }, (_, i) => `model-${i + 1}`) }];
+  };
+  plugin.personal.sync = async () => {};
+  plugin.local = { discover: localDiscover };
+  try {
+    await view.onOpen();
+    await tick();
+    assert.equal(view.mode.value, 'codebuddy');
+    view.modelPicker.click();
+    await tick();
+    const menu = view.contentEl.querySelector('.obsb-model-menu');
+    const serverBtn = menu.querySelectorAll('.obsb-scope-btn')[0];
+    const list = menu.querySelector('.obsb-model-list');
+    serverBtn.click();
+    await tick();
+    assert.equal(list.querySelector('.obsb-model-agent-head span').textContent, 'CodeBuddy');
+    assert.equal(list.querySelectorAll('button.obsb-model-option').length, 17);
+
+    // 服务器探测失败时展示具体错误，而不是泛泛提示暂无可用 Agent；恢复后点击刷新可重新加载
+    serverFail = true;
+    menu.querySelector('.obsb-model-refresh').click();
+    await tick();
+    assert.match(list.textContent, /无法连接 OBSB 服务器/);
+    serverFail = false;
+    menu.querySelector('.obsb-model-refresh').click();
+    await tick();
+    assert.equal(list.querySelectorAll('button.obsb-model-option').length, 17);
+
+    // 样式约束：主从容器允许收缩，模型列表与图标栏均配置独立纵向滚动
+    const css = await readFile(new URL('../styles.css', import.meta.url), 'utf8');
+    assert.match(css, /\.obsb-chat \.obsb-model-split\s*\{[^}]*display:\s*flex;[^}]*min-height:\s*0;[^}]*max-height:/);
+    assert.match(css, /\.obsb-chat \.obsb-model-list\s*\{[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;/);
+    assert.match(css, /\.obsb-chat \.obsb-agent-rail\s*\{[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;/);
+  } finally {
+    await view.onClose();
+    view.unload();
+  }
+});
+
 test('跨平台 Core 目录解析支持 Windows LOCALAPPDATA、macOS Application Support 与 Linux XDG', async () => {
   const { appDataDir, managedCore, installCore, selectSource } = await import('../.test-build/main.mjs');
   const posix = await import('node:path/posix');

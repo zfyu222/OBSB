@@ -395,6 +395,10 @@ class ChatView extends ItemView {
   private browseAgent = '';
   private modelHighlight = -1;
   private agents: Agent[] = [];
+  private serverLoaded = false;
+  private serverError = '';
+  private serverDiscovery?: Promise<Agent[]>;
+  private serverDiscoveryEpoch = 0;
   private localAgents: { agent: LocalAgent; version: string; models: string[] }[] = [];
   private localLoaded = false;
   private localError = '';
@@ -513,7 +517,13 @@ class ChatView extends ItemView {
       this.modelSearch.value = '';
       this.modelHighlight = -1;
       this.renderModelMenu();
-      if (!Platform.isMobile) queueMicrotask(() => this.modelSearch.focus());
+      if (this.localAgent && this.plugin.account.loggedIn && !this.agents.length && (!this.serverLoaded || this.serverError)) {
+        void this.discoverServer(true);
+      }
+      queueMicrotask(() => {
+        if (!Platform.isMobile) this.modelSearch.focus();
+        this.modelList.querySelector<HTMLElement>('button.obsb-model-option.is-selected')?.scrollIntoView?.({ block: 'nearest' });
+      });
     });
     picker.setAttribute('data-custom-focus', 'true');
     picker.setAttribute('data-custom-keys', 'true');
@@ -532,8 +542,12 @@ class ChatView extends ItemView {
     this.modelRefreshBtn = icon(this.button(searchBar, '刷新 Agent 与模型', async () => {
       if (this.anyBusy) return;
       this.modelRefreshBtn.classList.add('is-spinning');
-      try { await this.connect(); }
-      finally {
+      try {
+        await Promise.all([
+          this.connect(),
+          this.localAgent && this.plugin.account.loggedIn ? this.discoverServer(true) : Promise.resolve()
+        ]);
+      } finally {
         this.modelRefreshBtn.classList.remove('is-spinning');
         this.renderModelMenu();
       }
@@ -560,6 +574,10 @@ class ChatView extends ItemView {
           this.modelHighlight = -1;
           this.ensureBrowseAgent();
           this.renderModelMenu();
+          this.modelList.scrollTop = 0;
+          if (scope === 'server' && this.plugin.account.loggedIn && !this.agents.length && (!this.serverLoaded || this.serverError)) {
+            void this.discoverServer(true);
+          }
         });
         return btn;
       };
@@ -690,12 +708,20 @@ class ChatView extends ItemView {
     this.registerDomEvent(window, 'online', () => { if (!this.localAgent) void this.connect().catch(error => this.fail(error)); });
     this.unsubscribe = this.plugin.account.subscribe(() => {
       this.drafts.delete('server');
-      if (this.closed || this.localAgent) return;
+      this.agents = []; this.serverLoaded = false; this.serverError = '';
+      this.serverDiscoveryEpoch++; this.serverDiscovery = undefined;
+      if (this.closed || this.localAgent) {
+        if (!this.closed) {
+          if (this.plugin.account.loggedIn && this.modelPanel && !this.modelPanel.hidden) void this.discoverServer(true);
+          else this.syncScopeUi();
+        }
+        return;
+      }
       this.epoch++;
       this.agentRequest?.abort();
       this.clearMessages();
       this.input.value = ''; this.resizeInput(); this.context = undefined; this.contextEl.empty();
-      this.agents = []; this.chatId = undefined; this.lastSelection = '';
+      this.chatId = undefined; this.lastSelection = '';
       this.runningId = undefined;
       this.agentReady = false;
       if (!this.submitting) void this.connect().catch(error => this.fail(error));
@@ -1128,6 +1154,7 @@ class ChatView extends ItemView {
         this.modelSearch.value = '';
         this.modelHighlight = -1;
         this.renderModelMenu();
+        this.modelList.scrollTop = 0;
       });
     }
 
@@ -1175,6 +1202,12 @@ class ChatView extends ItemView {
       if (!count) this.modelList.createDiv({ cls: 'obsb-model-empty', text: '没有匹配的模型或 Agent' });
     } else if (this.browseScope === 'server' && !this.plugin.account.loggedIn) {
       this.modelList.createDiv({ cls: 'obsb-model-empty', text: '请先在「账号与设备」登录 OBSB 服务器' });
+    } else if (this.browseScope === 'server' && !entries.length) {
+      const fallback = this.serverError || '暂无可用 Agent';
+      this.modelList.createDiv({
+        cls: 'obsb-model-empty',
+        text: this.serverLoaded ? fallback : '正在获取服务器 Agent…'
+      });
     } else if (this.browseScope === 'local' && !this.plugin.account.binding) {
       this.modelList.createDiv({ cls: 'obsb-model-empty', text: '首次使用请先在「账号与设备」登录 OBSB，之后可离线使用本地 Agent' });
     } else if (this.browseScope === 'local' && !entries.length) {
@@ -1306,19 +1339,25 @@ class ChatView extends ItemView {
     this.agentReady = false; this.controls();
     const account = this.plugin.account;
     if (!account.loggedIn) {
+      this.agents = []; this.serverLoaded = true; this.serverError = '';
+      this.serverDiscoveryEpoch++; this.serverDiscovery = undefined;
       this.remoteAgent.empty(); this.model.empty(); this.modelFields.hidden = true;
       this.status.setText('点击「账号与设备」登录 OBSB 服务器');
       this.syncScopeUi();
       return;
     }
+    this.serverLoaded = false; this.serverError = '';
+    this.serverDiscoveryEpoch++; this.serverDiscovery = undefined;
     this.status.setText('正在连接 OBSB 服务器…');
     try {
       await account.me();
       if (epoch !== this.epoch || this.closed) return;
       const list = await account.agents();
       if (epoch !== this.epoch || this.closed) return;
-      if (!list.length) throw new Error('服务器暂未配置可用的 Agent');
       this.agents = list;
+      this.serverLoaded = true;
+      this.serverError = '';
+      if (!list.length) throw new Error('服务器暂未配置可用的 Agent');
       const saved = this.savedSelection();
       this.remoteAgent.empty();
       for (const item of list) {
@@ -1348,6 +1387,8 @@ class ChatView extends ItemView {
     } catch (error) {
       if (epoch === this.epoch && !this.closed) {
         this.agents = [];
+        this.serverLoaded = true;
+        this.serverError = error instanceof Error ? error.message : String(error ?? '');
         this.remoteAgent.empty(); this.model.empty();
         this.modelFields.hidden = true;
         this.fail(error);
@@ -1355,6 +1396,45 @@ class ChatView extends ItemView {
     } finally {
       if (epoch === this.epoch && !this.closed) this.controls();
     }
+  }
+  private async discoverServer(force = false): Promise<Agent[]> {
+    const account = this.plugin.account;
+    if (!account.loggedIn) {
+      this.agents = [];
+      this.serverError = '';
+      this.serverLoaded = true;
+      this.syncScopeUi();
+      return [];
+    }
+    if (!force && this.serverDiscovery) return this.serverDiscovery;
+    const seq = ++this.serverDiscoveryEpoch;
+    if (force) {
+      this.serverLoaded = false;
+      this.serverError = '';
+      this.syncScopeUi();
+    }
+    const task = (async () => {
+      try {
+        const list = await account.agents();
+        if (this.closed || seq !== this.serverDiscoveryEpoch) return this.agents;
+        this.agents = list;
+        this.serverError = '';
+        this.serverLoaded = true;
+        this.syncScopeUi();
+        return list;
+      } catch (error) {
+        if (this.closed || seq !== this.serverDiscoveryEpoch) return this.agents;
+        this.agents = [];
+        this.serverError = error instanceof Error ? error.message : String(error ?? '');
+        this.serverLoaded = true;
+        this.syncScopeUi();
+        return [];
+      } finally {
+        if (seq === this.serverDiscoveryEpoch) this.serverDiscovery = undefined;
+      }
+    })();
+    this.serverDiscovery = task;
+    return task;
   }
   private async discoverLocal() {
     const mode = this.mode;
@@ -1396,6 +1476,7 @@ class ChatView extends ItemView {
     const epoch = ++this.epoch;
     const local = this.discoverLocal();
     if (this.localAgent) {
+      if (!this.plugin.account.loggedIn) { this.agents = []; this.serverError = ''; this.serverLoaded = true; }
       const agent = this.localAgent;
       this.lastLocalAgent = agent;
       const preserve = this.model.options.length > 0;
