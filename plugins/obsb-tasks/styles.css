@@ -959,7 +959,15 @@
 .obsb-readonly-item dt { font-size: 11px; color: var(--text-muted); margin-bottom: 2px; }
 .obsb-readonly-item dd { margin: 0; font-size: 12.5px; font-weight: 500; color: var(--text-normal); overflow-wrap: anywhere; }
 
-/* Property save status & recovery footer */
+/* Property alert banner & save status footer */
+.obsb-prop-alert {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px; border-radius: 10px;
+  background: color-mix(in srgb, var(--text-error) 10%, var(--background-primary));
+  border: 1px solid color-mix(in srgb, var(--text-error) 35%, transparent);
+}
+.obsb-prop-alert[hidden] { display: none; }
+.obsb-prop-alert .obsb-task-error { margin: 0; line-height: 1.45; }
 .obsb-prop-footer {
   display: flex; flex-direction: column; gap: 6px; padding: 2px 2px 0;
 }

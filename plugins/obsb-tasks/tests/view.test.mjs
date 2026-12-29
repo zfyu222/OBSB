@@ -503,8 +503,13 @@ test('invalid type conversion restores original kind and permits navigation with
   // Move below a task, then attempt a forbidden area conversion.
   const parent = field(view, 'parent'); inputValue(parent, view.board.nodes.find(n => n.title === '任务2').id); await tick();
   inputValue(field(view, 'title'), '保留未保存名称', false);
+  const noticesBefore = Notice.messages.length;
   inputValue(field(view, 'kind'), 'area'); await tick();
-  assert.match(view.contentEl.querySelector('.obsb-task-properties').textContent, /任务下不能挂领域/);
+  const alertBox = view.contentEl.querySelector('.obsb-prop-alert');
+  assert.equal(alertBox.hidden, false);
+  assert.match(alertBox.textContent, /任务下不能挂领域.*父节点「任务2」仍是任务/);
+  assert.equal(Notice.messages.length, noticesBefore + 1);
+  assert.match(Notice.messages.at(-1), /任务下不能挂领域.*父节点「任务2」仍是任务/);
   assert.equal((await plugin.store.load()).nodes.find(n => n.id === task.id).kind, 'task');
   assert.equal(field(view, 'kind').value, 'task'); assert.equal(field(view, 'title').value, '保留未保存名称');
   const notices = Notice.messages.length;

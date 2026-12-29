@@ -73,10 +73,21 @@ export function inspector(
   preview: () => void,
   discard: () => void,
   changeKind?: (kind: TaskNode['kind']) => Promise<void>,
-  previewContainer?: HTMLElement
+  previewContainer?: HTMLElement,
+  onReject?: (error: unknown) => void
 ): void {
   const form = append(parent, 'form'); form.className = 'obsb-task-properties';
   form.addEventListener('submit', e => { e.preventDefault(); void draft.flush().catch(() => {}); });
+  // Top alert banner: stays visible next to Basic Info when kind/status/parent validation fails.
+  const alertBox = append(form, 'div'); alertBox.className = 'obsb-prop-alert'; alertBox.hidden = true;
+  const error = append(alertBox, 'p'); error.className = 'obsb-task-error'; error.setAttribute('role', 'alert');
+  const recoveryActions = append(alertBox, 'div'); recoveryActions.className = 'obsb-prop-recovery-actions';
+  const retry = append(recoveryActions, 'button', '重试保存'); retry.type = 'button'; retry.hidden = true; retry.className = 'obsb-prop-btn-primary';
+  retry.addEventListener('click', () => { void draft.flush().catch(() => {}); });
+  const copy = append(recoveryActions, 'button', '复制未保存内容'); copy.type = 'button'; copy.hidden = true;
+  copy.addEventListener('click', () => { void navigator.clipboard.writeText(JSON.stringify(draft.value, null, 2)).catch(e => { error.textContent = String(e); }); });
+  const reload = append(recoveryActions, 'button', '重新加载（放弃草稿）'); reload.type = 'button'; reload.hidden = true; reload.className = 'obsb-prop-btn-danger';
+  reload.addEventListener('click', discard);
   const card = (heading?: string): HTMLElement => {
     const section = append(form, 'section');
     section.className = 'obsb-panel-card';
@@ -120,7 +131,7 @@ export function inspector(
         controls.forEach(control => { control.disabled = true; });
         if (key === 'kind') syncSelects();
         try { await change(input.value); await draft.flush(); }
-        catch (error) { if (!draft.error) draft.reject(error); input.value = String(draft.value[key]); }
+        catch (error) { if (!draft.error) draft.reject(error); input.value = String(draft.value[key]); onReject?.(error); }
         finally {
           controls.forEach((control, i) => { control.disabled = disabled[i]; });
           syncSelects();
@@ -173,7 +184,17 @@ export function inspector(
     parentEnhanced.sync();
   };
   populate(); search.addEventListener('input', populate);
-  parentSelect.addEventListener('change', () => { draft.patch({ parent: parentSelect.value || null }); void draft.flush().catch(() => {}); });
+  parentSelect.addEventListener('change', () => {
+    void (async () => {
+      try { draft.patch({ parent: parentSelect.value || null }); await draft.flush(); }
+      catch (err) {
+        if (!draft.error) draft.reject(err);
+        parentSelect.value = draft.value.parent ?? '';
+        parentEnhanced.sync();
+        onReject?.(err);
+      }
+    })();
+  });
 
   // Card 4: 注释
   const notesCard = card('注释');
@@ -190,25 +211,19 @@ export function inspector(
     previewWrap.append(previewContainer);
   }
 
-  // Footer: 保存状态与恢复操作
+  // Footer: 保存状态
   const footer = append(form, 'div');
   footer.className = 'obsb-prop-footer';
   const state = append(footer, 'p'); state.className = 'obsb-task-save-state'; state.setAttribute('role', 'status');
-  const error = append(footer, 'p'); error.className = 'obsb-task-error'; error.setAttribute('role', 'alert');
-  const recoveryActions = append(footer, 'div'); recoveryActions.className = 'obsb-prop-recovery-actions';
-  const retry = append(recoveryActions, 'button', '重试保存'); retry.type = 'button'; retry.hidden = true; retry.className = 'obsb-prop-btn-primary';
-  retry.addEventListener('click', () => { void draft.flush().catch(() => {}); });
-  const copy = append(recoveryActions, 'button', '复制未保存内容'); copy.type = 'button'; copy.hidden = true;
-  copy.addEventListener('click', () => { void navigator.clipboard.writeText(JSON.stringify(draft.value, null, 2)).catch(e => { error.textContent = String(e); }); });
-  const reload = append(recoveryActions, 'button', '重新加载（放弃草稿）'); reload.type = 'button'; reload.hidden = true; reload.className = 'obsb-prop-btn-danger';
-  reload.addEventListener('click', discard);
   let lastKind = draft.value.kind;
   draft.changed = () => {
     taskFields.hidden = draft.value.kind !== 'task';
     state.dataset.state = draft.busy ? 'busy' : draft.rejected ? 'rejected' : draft.error ? 'error' : draft.dirty ? 'dirty' : 'saved';
     state.textContent = draft.busy ? '保存中…' : draft.rejected ? '此次修改未应用，可以继续操作；其他未保存内容仍保留' : draft.error ? '保存失败，草稿仍保留；可修正或复制后重新加载' : draft.dirty ? '修改后离开输入框自动保存' : '已保存';
+    alertBox.hidden = !draft.error;
     error.textContent = draft.error; retry.hidden = copy.hidden = reload.hidden = !draft.error;
     if (draft.rejected) retry.hidden = !draft.dirty;
+    recoveryActions.hidden = retry.hidden && copy.hidden && reload.hidden;
     // Preserve focus/caret while normalizing auto-generated completion timestamps.
     for (const [key, input] of fields) if (document.activeElement !== input) {
       const value = draft.value[key]; input.value = key === 'completed' ? localDateTime(draft.value.completed) : key === 'tags' ? draft.value.tags.join(', ') : key === 'estimate' || key === 'actual' ? String(Number(value) / 60) : String(value);

@@ -180,7 +180,7 @@ test('batch kind conversion validates final hierarchy in either direction and ne
   const areas = changeKinds(original, [child.id, parent.id], 'area');
   assert.ok(areas.nodes.every(n => n.kind === 'area')); assert.deepEqual(original, snapshot);
   const tasks = changeKinds(areas, [parent.id, child.id], 'task'); assert.ok(tasks.nodes.every(n => n.kind === 'task'));
-  assert.throws(() => changeKinds(original, [child.id], 'area'), /任务下不能挂领域/);
-  assert.throws(() => changeKinds(areas, [parent.id], 'task'), /任务下不能挂领域/);
+  assert.throws(() => changeKinds(original, [child.id], 'area'), err => err instanceof Error && err.message.includes(`任务下不能挂领域：父节点「${parent.title}」仍是任务`));
+  assert.throws(() => changeKinds(areas, [parent.id], 'task'), err => err instanceof Error && err.message.includes(`任务下不能挂领域：子节点「${child.title}」仍是领域`));
   assert.deepEqual(original, snapshot); assert.equal(tasks.nodes[1].parent, parent.id); assert.equal(tasks.nodes[1].notes, child.notes);
 });

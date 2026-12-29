@@ -107,7 +107,19 @@ export function changeKinds(board: Board, ids: string[], kind: Kind): Board {
   if (!selected.size || [...selected].some(id => !before.byId.has(id))) throw new Error('选中节点已变化，请重新选择');
   const nodes = board.nodes.map(n => selected.has(n.id) ? { ...n, kind, updated: time,
     completed: kind === 'task' ? n.status === 'done' ? n.completed || time : '' : n.completed } : n);
-  const next = { ...board, revision: uid(), nodes }, tree = validate(next);
+  const next = { ...board, revision: uid(), nodes };
+  const nextById = new Map(nodes.map(n => [n.id, n]));
+  for (const n of nodes) {
+    if (n.kind !== 'area' || n.parent === null) continue;
+    const parent = nextById.get(n.parent);
+    if (parent?.kind === 'task') {
+      if (kind === 'area') {
+        throw new Error(`任务下不能挂领域：父节点「${parent.title}」仍是任务，请先将上级转为领域（或按住 Ctrl 多选一并转换），或移至领域下后再转换`);
+      }
+      throw new Error(`任务下不能挂领域：子节点「${n.title}」仍是领域，请先将子领域转为任务（或按住 Ctrl 多选一并转换），或移出后再转换`);
+    }
+  }
+  const tree = validate(next);
   // Validate the final graph together, rather than rejecting a temporary
   // task-parent/area-child state halfway through a parent-child conversion.
   const unfinished = new Set<string>();

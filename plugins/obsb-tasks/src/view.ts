@@ -1445,7 +1445,7 @@ export class TaskView extends ItemView {
           await this.commit(board => changeKinds(board, ids, kind));
           if (!this.closed) { this.prepare(); this.draw(); await this.detail(); }
         });
-      }, previewBody);
+      }, previewBody, report);
       return;
     }
 
