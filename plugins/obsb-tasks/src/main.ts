@@ -102,12 +102,15 @@ export default class TaskPlugin extends Plugin {
 export class ConfirmModal extends Modal {
   constructor(plugin: TaskPlugin, private title: string, private message: string, private action: () => Promise<void>) { super(plugin.app); }
   onOpen(): void {
+    this.contentEl.classList.add('obsb-task-modal');
     el(this.contentEl, 'h3', this.title); el(this.contentEl, 'p', this.message);
-    const run = button(this.contentEl, '确认', async () => {
+    const actions = el(this.contentEl, 'div', '', 'obsb-modal-actions');
+    const run = button(actions, '确认', async () => {
       run.disabled = true;
       try { await this.action(); this.close(); } finally { run.disabled = false; }
     });
-    button(this.contentEl, '取消', () => this.close());
+    run.classList.add('mod-cta');
+    button(actions, '取消', () => this.close());
   }
   onClose(): void { this.contentEl.replaceChildren(); }
 }

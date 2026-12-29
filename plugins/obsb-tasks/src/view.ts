@@ -8,6 +8,7 @@ import { GraphGeometry, GraphNode, layoutGraph } from './graph-layout';
 import { Camera } from './graph-viewport';
 import { TaskHistory } from './task-history';
 import { iconButton, IconName, svgIcon } from './icons';
+import { closeActiveDropdown, EnhancedSelect, enhanceSelect } from './dropdown';
 
 type Source = 'current' | 'archive' | 'sleep';
 const ROW = 64;
@@ -96,6 +97,8 @@ export class TaskView extends ItemView {
   private zoomPopover?: HTMLElement;
   private shortcutsPopover?: HTMLElement;
   private popoverCleanup?: () => void;
+  private dropdowns: EnhancedSelect[] = [];
+  private mapDropdowns: EnhancedSelect[] = [];
   private keyListenerAttached = false;
   private branches: TaskNode[] = [];
   constructor(leaf: WorkspaceLeaf, public plugin: TaskPlugin) { super(leaf); }
@@ -136,6 +139,10 @@ export class TaskView extends ItemView {
       this.keyListenerAttached = false;
     }
     this.destroyPopovers();
+    for (const item of this.mapDropdowns) item.destroy();
+    this.mapDropdowns = [];
+    for (const item of this.dropdowns) item.destroy();
+    this.dropdowns = [];
     if (this.titleLayoutFrame) cancelAnimationFrame(this.titleLayoutFrame);
     this.titleLayoutFrame = 0;
     try { await this.flush(); } catch (e) {
@@ -147,6 +154,7 @@ export class TaskView extends ItemView {
     this.markdown?.unload(); this.detailEpoch++; this.renderEpoch++;
   }
   private destroyPopovers(): void {
+    closeActiveDropdown();
     this.popoverCleanup?.();
     this.popoverCleanup = undefined;
     this.zoomPopover?.remove();
@@ -496,6 +504,10 @@ export class TaskView extends ItemView {
   }
   private render(): void {
     this.destroyPopovers();
+    for (const item of this.mapDropdowns) item.destroy();
+    this.mapDropdowns = [];
+    for (const item of this.dropdowns) item.destroy();
+    this.dropdowns = [];
     this.graph?.destroy(); this.graph = undefined;
     this.markdown?.unload(); this.detailEpoch++; this.renderEpoch++;
     this.contentEl.replaceChildren(); this.contentEl.classList.add('obsb-tasks');
@@ -619,10 +631,12 @@ export class TaskView extends ItemView {
     const status = el(this.filterBar, 'select'); status.className = 'obsb-filter-select'; status.setAttribute('aria-label', '状态');
     for (const [value, title] of Object.entries({ '': '所有状态（含已完成）', ...STATUS })) { const o = el(status, 'option', title); o.value = value; }
     status.value = this.status; status.addEventListener('change', () => { this.status = status.value; this.syncFilterBar(); this.draw(); });
+    this.dropdowns.push(enhanceSelect(status, { triggerClass: 'obsb-filter-select-trigger', dot: v => v || 'all' }));
 
     const sort = el(this.filterBar, 'select'); sort.className = 'obsb-filter-select'; sort.setAttribute('aria-label', '列表排序');
     for (const [value, title] of [['manual', '原顺序'], ['deadline', '截止日期'], ['importance', '重要程度']]) { const o = el(sort, 'option', title); o.value = value; }
     sort.value = this.sorting; sort.addEventListener('change', () => { this.sorting = sort.value; this.draw(); });
+    this.dropdowns.push(enhanceSelect(sort, { triggerClass: 'obsb-filter-select-trigger' }));
 
     el(this.filterBar, 'span', '', 'obsb-toolbar-sep').setAttribute('aria-hidden', 'true');
 
@@ -692,6 +706,8 @@ export class TaskView extends ItemView {
   }
   private draw(): void {
     this.destroyPopovers();
+    for (const item of this.mapDropdowns) item.destroy();
+    this.mapDropdowns = [];
     const priorViewport = this.stage.querySelector<HTMLElement>('.obsb-task-viewport');
     if (priorViewport && !this.graph) this.listScroll = priorViewport.scrollTop;
     const editing = this.stage.querySelector<HTMLInputElement>('.obsb-task-inline-title');
@@ -946,6 +962,7 @@ export class TaskView extends ItemView {
     for (const [value, title] of [['mindmap', '双侧导图'], ['right', '向右展开']]) { const o = el(layout, 'option', title); o.value = value; }
     layout.value = this.direction;
     layout.addEventListener('change', () => { this.direction = layout.value as typeof this.direction; this.camera.initialized = false; this.draw(); });
+    this.mapDropdowns.push(enhanceSelect(layout, { placement: 'top', triggerClass: 'obsb-capsule-select-trigger' }));
 
     this.iconBtn(capsule, 'focus', '聚焦', () => this.run(async () => {
       await this.flush(); if (this.selected) { this.focusId = this.selected; this.camera.initialized = false; this.draw(); }
@@ -1032,6 +1049,7 @@ export class TaskView extends ItemView {
         if (this.mode === 'map') item('重命名', 'pencil', () => this.beginTitle());
       }
     }
+    (menu as unknown as { dom?: HTMLElement }).dom?.classList?.add('obsb-task-menu');
     menu.showAtMouseEvent(event);
   }
 

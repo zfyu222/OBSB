@@ -823,3 +823,68 @@ test('modern list rows update status dot, badges and meta live on inspector edit
     assert.match(row().querySelector('.obsb-row-meta').textContent, /已完成/);
   } finally { await view.onClose(); view.contentEl.remove(); }
 });
+
+test('custom dropdown menus replace native popups, support keyboard/dots/sync, and clean up on close', async () => {
+  const { view, area } = await setup();
+  try {
+    find(view.contentEl, '切换列表').click(); await tick();
+    const statusTrigger = view.contentEl.querySelector('.obsb-filterbar button[aria-label="状态"]');
+    assert.ok(statusTrigger);
+    assert.match(statusTrigger.textContent, /所有状态/);
+    assert.ok(statusTrigger.querySelector('.obsb-select-dot[data-dot="all"]'));
+    statusTrigger.click(); await tick();
+    let popover = document.body.querySelector('.obsb-select-popover');
+    assert.ok(popover, 'dropdown popover mounts in document.body');
+    assert.ok(popover.querySelector('.obsb-select-dot[data-dot="done"]'));
+    assert.equal(popover.querySelector('[data-value=""]').getAttribute('aria-selected'), 'true');
+    popover.querySelector('[data-value="done"]').click(); await tick();
+    assert.equal(document.body.querySelector('.obsb-select-popover'), null);
+    assert.equal(statusTrigger.textContent, '已完成');
+    assert.equal(view.contentEl.querySelectorAll('.obsb-task-row').length, 1);
+
+    // Keyboard navigation & Escape
+    statusTrigger.click(); await tick();
+    popover = document.body.querySelector('.obsb-select-popover');
+    assert.ok(popover);
+    key(document, 'Escape'); await tick();
+    assert.equal(document.body.querySelector('.obsb-select-popover'), null);
+    statusTrigger.click(); await tick();
+    key(document, 'Home');
+    key(document, 'Enter'); await tick();
+    assert.match(statusTrigger.textContent, /所有状态/);
+    assert.equal(view.contentEl.querySelectorAll('.obsb-task-row').length, 2);
+
+    // Capsule layout dropdown
+    find(view.contentEl, '切换导图').click(); await tick();
+    const layoutTrigger = view.contentEl.querySelector('.obsb-floating-capsule button[aria-label="导图布局"]');
+    assert.ok(layoutTrigger);
+    assert.equal(layoutTrigger.textContent, '双侧导图');
+    layoutTrigger.click(); await tick();
+    popover = document.body.querySelector('.obsb-select-popover');
+    assert.ok(popover);
+    assert.equal(popover.dataset.side, 'top');
+    popover.querySelector('[data-value="right"]').click(); await tick();
+    assert.equal(view.contentEl.querySelector('.obsb-floating-capsule button[aria-label="导图布局"]').textContent, '向右展开');
+
+    // Inspector dropdowns stay synced on parent search and invalid kind rejection
+    const task1 = view.board.nodes.find(n => n.title === '任务1');
+    const task2 = view.board.nodes.find(n => n.title === '任务2');
+    await view.select(task1.id);
+    await view.move([task1.id], task2.id, 'child');
+    const kindTrigger = view.contentEl.querySelector('[data-select-field="kind"]');
+    assert.equal(kindTrigger.textContent, '任务');
+    kindTrigger.click(); await tick();
+    popover = document.body.querySelector('.obsb-select-popover');
+    popover.querySelector('[data-value="area"]').click(); await tick();
+    assert.equal(kindTrigger.textContent, '任务', 'rejected kind conversion syncs trigger label back');
+    const parentTrigger = view.contentEl.querySelector('[data-select-field="parent"]');
+    assert.ok(parentTrigger.textContent.includes('任务2'));
+    const parentSearch = view.contentEl.querySelector('[aria-label="查找父节点"]');
+    inputValue(parentSearch, area.title, false);
+    parentTrigger.click(); await tick();
+    popover = document.body.querySelector('.obsb-select-popover');
+    assert.ok(popover.textContent.includes(area.title));
+    // Leave open to verify onClose cleanup removes the portal
+  } finally { await view.onClose(); view.contentEl.remove(); }
+  assert.equal(document.body.querySelector('.obsb-select-popover'), null, 'onClose removes open portal popover');
+});

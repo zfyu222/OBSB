@@ -1,4 +1,5 @@
 import { Board, TaskNode, Tree } from './model';
+import { EnhancedSelect, enhanceSelect } from './dropdown';
 
 /** A selected node's draft survives validation errors and is flushed before navigation.
  * One save at a time; input received during a write becomes the next write, not lost data.
@@ -88,6 +89,8 @@ export function inspector(
     return row;
   };
   const fields = new Map<string, HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>();
+  const enhancedSelects: EnhancedSelect[] = [];
+  const syncSelects = (): void => { for (const item of enhancedSelects) item.sync(); };
   const text = (container: HTMLElement, name: string, key: string, value: string, change: (v: string) => void, type = 'text', ariaLabel = name): HTMLInputElement => {
     const label = append(container, 'label', name), input = append(label, 'input'); input.type = type; input.value = value;
     input.dataset.field = key; input.setAttribute('aria-label', ariaLabel); fields.set(key, input);
@@ -96,19 +99,32 @@ export function inspector(
     input.addEventListener('compositionstart', () => draft.composition(true));
     input.addEventListener('compositionend', () => draft.composition(false)); return input;
   };
-  const select = (container: HTMLElement, name: string, key: string, values: Record<string, string>, change: (v: string) => void | Promise<void>): HTMLSelectElement => {
+  const select = (
+    container: HTMLElement,
+    name: string,
+    key: string,
+    values: Record<string, string>,
+    change: (v: string) => void | Promise<void>,
+    dot?: (v: string) => string | undefined
+  ): HTMLSelectElement => {
     const label = append(container, 'label', name), input = append(label, 'select'); input.dataset.field = key; input.setAttribute('aria-label', name);
     fields.set(key, input);
     for (const [value, title] of Object.entries(values)) { const option = append(input, 'option', title); option.value = value; }
     input.value = String(draft.value[key]);
+    const enhanced = enhanceSelect(input, { dot, triggerClass: 'obsb-prop-select-trigger' });
+    enhancedSelects.push(enhanced);
     input.addEventListener('change', () => {
       void (async () => {
         const controls = key === 'kind' ? [...form.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement>('input,select,textarea,button')] : [];
         const disabled = controls.map(control => control.disabled);
         controls.forEach(control => { control.disabled = true; });
+        if (key === 'kind') syncSelects();
         try { await change(input.value); await draft.flush(); }
         catch (error) { if (!draft.error) draft.reject(error); input.value = String(draft.value[key]); }
-        finally { controls.forEach((control, i) => { control.disabled = disabled[i]; }); }
+        finally {
+          controls.forEach((control, i) => { control.disabled = disabled[i]; });
+          syncSelects();
+        }
       })();
     }); return input;
   };
@@ -118,13 +134,13 @@ export function inspector(
   const titleInput = text(basicCard, '名称', 'title', draft.value.title, title => draft.patch({ title }));
   titleInput.required = true;
   titleInput.classList.add('obsb-prop-title-input');
-  select(basicCard, '节点类型', 'kind', { task: '任务', area: '领域' }, kind => changeKind ? changeKind(kind as TaskNode['kind']) : draft.patch({ kind: kind as TaskNode['kind'] }));
+  select(basicCard, '节点类型', 'kind', { task: '任务', area: '领域' }, kind => changeKind ? changeKind(kind as TaskNode['kind']) : draft.patch({ kind: kind as TaskNode['kind'] }), v => v);
 
   // Card 2: 任务排期与进度（领域模式下整体 hidden）
   const taskFields = card('任务排期与进度');
   const statusGrid = grid(taskFields);
-  select(statusGrid, '状态', 'status', statuses, status => draft.patch({ status: status as TaskNode['status'] }));
-  select(statusGrid, '重要程度', 'importance', importance, value => draft.patch({ importance: value as TaskNode['importance'] }));
+  select(statusGrid, '状态', 'status', statuses, status => draft.patch({ status: status as TaskNode['status'] }), v => v);
+  select(statusGrid, '重要程度', 'importance', importance, value => draft.patch({ importance: value as TaskNode['importance'] }), v => v);
   const dateGrid = grid(taskFields);
   text(dateGrid, '截止日期', 'deadline', draft.value.deadline, deadline => draft.patch({ deadline }), 'date');
   text(dateGrid, '计划执行日期', 'planned', draft.value.planned, planned => draft.patch({ planned }), 'date');
@@ -145,6 +161,8 @@ export function inspector(
   const tree = new Tree(board.nodes), forbidden = new Set([draft.value.id, ...tree.descendants(draft.value.id).map(n => n.id)]);
   const searchLabel = append(orgCard, 'label', '查找父节点'), search = append(searchLabel, 'input'); search.type = 'search'; search.placeholder = '搜索名称'; search.setAttribute('aria-label', '查找父节点');
   const parentLabel = append(orgCard, 'label', '父节点'), parentSelect = append(parentLabel, 'select'); parentSelect.dataset.field = 'parent'; parentSelect.setAttribute('aria-label', '父节点');
+  const parentEnhanced = enhanceSelect(parentSelect, { triggerClass: 'obsb-prop-select-trigger' });
+  enhancedSelects.push(parentEnhanced);
   const populate = (): void => {
     parentSelect.replaceChildren(); const root = append(parentSelect, 'option', 'root（不属于领域）'); root.value = '';
     const matches = board.nodes.filter(n => !forbidden.has(n.id) && (draft.value.kind === 'task' || n.kind === 'area') && n.title.toLocaleLowerCase().includes(search.value.toLocaleLowerCase())).slice(0, 100);
@@ -152,6 +170,7 @@ export function inspector(
     if (old && !matches.some(n => n.id === old.id)) matches.unshift(old);
     for (const n of matches) { const option = append(parentSelect, 'option', `${n.kind === 'area' ? '领域' : '任务'} · ${n.title}`); option.value = n.id; }
     parentSelect.value = draft.value.parent ?? '';
+    parentEnhanced.sync();
   };
   populate(); search.addEventListener('input', populate);
   parentSelect.addEventListener('change', () => { draft.patch({ parent: parentSelect.value || null }); void draft.flush().catch(() => {}); });
@@ -195,6 +214,7 @@ export function inspector(
       const value = draft.value[key]; input.value = key === 'completed' ? localDateTime(draft.value.completed) : key === 'tags' ? draft.value.tags.join(', ') : key === 'estimate' || key === 'actual' ? String(Number(value) / 60) : String(value);
     }
     if (lastKind !== draft.value.kind) { lastKind = draft.value.kind; populate(); }
+    syncSelects();
     if (!draft.dirty && !draft.busy && !draft.error) preview();
   };
   draft.changed();
