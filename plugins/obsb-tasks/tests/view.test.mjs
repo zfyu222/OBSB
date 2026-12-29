@@ -970,3 +970,71 @@ test('hierarchical list renders tree connectors, collapse state, live area count
     assert.match(rows()[0].querySelector('.obsb-row-meta').textContent, /路径 领域 A \/ 子领域 A1 \/ 父任务/);
   } finally { await view.onClose(); view.contentEl.remove(); }
 });
+
+test('context menu converts single or multi-selected nodes between task and area, with undo and clear rejection notice', async () => {
+  const { view, plugin, area } = await setup();
+  const openMenu = id => {
+    const card = view.stage.querySelector(`[data-node-id="${id}"]`);
+    assert.ok(card);
+    const event = new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    card.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, true);
+    return Menu.last;
+  };
+  try {
+    const task1 = view.nodes.find(n => n.title === '任务1');
+    const task2 = view.nodes.find(n => n.title === '任务2');
+
+    // Single task menu shows only 转为领域; converting and undoing works.
+    let items = openMenu(task1.id);
+    assert.ok(items.has('转为领域'));
+    assert.equal(items.has('转为任务'), false);
+    items.get('转为领域').run(); await view.actions; await tick();
+    assert.equal((await plugin.store.load()).nodes.find(n => n.id === task1.id).kind, 'area');
+
+    // Now task1 is an area: menu shows only 转为任务; converting back works.
+    items = openMenu(task1.id);
+    assert.ok(items.has('转为任务'));
+    assert.equal(items.has('转为领域'), false);
+    items.get('转为任务').run(); await view.actions; await tick();
+    assert.equal((await plugin.store.load()).nodes.find(n => n.id === task1.id).kind, 'task');
+
+    // Move task2 under task1; converting task2 alone to area fails with clear notice & top alert.
+    await view.move([task2.id], task1.id, 'child');
+    const noticesBefore = Notice.messages.length;
+    openMenu(task2.id).get('转为领域').run(); await view.actions; await tick();
+    assert.equal((await plugin.store.load()).nodes.find(n => n.id === task2.id).kind, 'task');
+    assert.equal(Notice.messages.length, noticesBefore + 1);
+    assert.match(Notice.messages.at(-1), /任务下不能挂领域.*父节点「任务1」仍是任务/);
+    const alertBox = view.contentEl.querySelector('.obsb-prop-alert');
+    assert.equal(alertBox.hidden, false);
+    assert.match(alertBox.textContent, /父节点「任务1」仍是任务/);
+    assert.equal(view.draft.dirty, false);
+
+    // Multi-select parent & child tasks: convert together via context menu and undo atomically.
+    await view.selectMany([task1.id, task2.id], task2.id);
+    items = openMenu(task2.id);
+    assert.ok(items.has('转为领域'));
+    assert.equal(items.has('转为任务'), false);
+    items.get('转为领域').run(); await view.actions; await tick();
+    let saved = await plugin.store.load();
+    assert.equal(saved.nodes.find(n => n.id === task1.id).kind, 'area');
+    assert.equal(saved.nodes.find(n => n.id === task2.id).kind, 'area');
+    await view.undo();
+    saved = await plugin.store.load();
+    assert.equal(saved.nodes.find(n => n.id === task1.id).kind, 'task');
+    assert.equal(saved.nodes.find(n => n.id === task2.id).kind, 'task');
+
+    // Mixed selection (area + task) offers both conversion items.
+    await view.selectMany([area.id, task1.id], task1.id);
+    items = openMenu(task1.id);
+    assert.ok(items.has('转为领域'));
+    assert.ok(items.has('转为任务'));
+
+    // List mode supports right-click conversion as well.
+    view.mode = 'list'; view.draw();
+    await view.select(task1.id);
+    openMenu(task1.id).get('转为领域').run(); await view.actions; await tick();
+    assert.equal((await plugin.store.load()).nodes.find(n => n.id === task1.id).kind, 'area');
+  } finally { await view.onClose(); view.contentEl.remove(); }
+});

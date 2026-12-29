@@ -1332,11 +1332,28 @@ export class TaskView extends ItemView {
       if (node) {
         item('添加同级节点', 'list-plus', () => this.createRelative(false));
         if (node.kind === 'task') item(node.status === 'done' ? '重新打开任务' : '标记完成', 'check-square', () => this.toggleComplete(node.id));
+        const selectedNodes = ids.map(key => this.tree.byId.get(key)).filter((n): n is TaskNode => !!n);
+        const convert = async (kind: Kind): Promise<void> => {
+          try { await this.convertKinds(ids, kind); }
+          catch (error) {
+            if (this.draft && !this.draft.error) this.draft.reject(error);
+            throw error;
+          }
+        };
+        if (selectedNodes.some(n => n.kind === 'task')) item('转为领域', 'folder', () => convert('area'));
+        if (selectedNodes.some(n => n.kind === 'area')) item('转为任务', 'list-todo', () => convert('task'));
         if (this.mode === 'map') item('重命名', 'pencil', () => this.beginTitle());
       }
     }
     (menu as unknown as { dom?: HTMLElement }).dom?.classList?.add('obsb-task-menu');
     menu.showAtMouseEvent(event);
+  }
+
+  private async convertKinds(ids: string[], kind: Kind): Promise<void> {
+    changeKinds(this.board, ids, kind);
+    await this.finishTitle();
+    await this.commit(board => changeKinds(board, ids, kind));
+    if (!this.closed) { this.prepare(); this.draw(); await this.detail(); }
   }
 
   private async paste(parent: string | null): Promise<void> {
@@ -1440,10 +1457,7 @@ export class TaskView extends ItemView {
           if (this.draft !== draft) return;
           // Check before flushing: a rejected conversion must not poison the
           // draft or prevent saving unrelated name/notes edits and navigating.
-          changeKinds(this.board, ids, kind);
-          await this.finishTitle();
-          await this.commit(board => changeKinds(board, ids, kind));
-          if (!this.closed) { this.prepare(); this.draw(); await this.detail(); }
+          await this.convertKinds(ids, kind);
         });
       }, previewBody, report);
       return;
