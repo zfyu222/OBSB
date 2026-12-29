@@ -790,15 +790,23 @@ test('自动化提醒端到端接口：快捷命令、增删改查、到点触�
   const d = await device();
   await d.login();
 
+  // Both accounts automatically receive the default 09:00 and 21:00 task reminders on the server.
+  const aliceSeeded = store.reminders(alice.id);
+  assert.equal(aliceSeeded.length, 2);
+  assert.deepEqual(aliceSeeded.map(r => r.time).sort(), ['09:00', '21:00']);
+  const aliceSeedCount = aliceSeeded.length;
+
   // /remind via ChatView creates a reminder without calling CLI agents.
   await d.send('/remind 30分钟后 喝水');
   assert.match(d.view.log.textContent, /已创建提醒：.*喝水/);
-  assert.equal(d.plugin.reminders.items.length, 1);
-  const createdId = d.plugin.reminders.items[0].id;
+  assert.equal(d.plugin.reminders.items.length, aliceSeedCount + 1);
+  const createdId = d.plugin.reminders.items.find(r => r.title === '喝水').id;
 
   // /reminders lists active reminders directly in chat.
   await d.send('/reminders');
-  assert.match(d.view.log.textContent, /计划中（1）/);
+  assert.match(d.view.log.textContent, /Raw\/任务管理\/当前任务\.md/);
+  assert.equal(d.plugin.reminders.items.length, 3);
+  assert.match(d.plugin.reminders.status, /共 3 条提醒/);
 
   // Force the reminder due on the server and verify flush + badge update.
   const stored = store.reminder(alice.id, createdId);
@@ -808,12 +816,13 @@ test('自动化提醒端到端接口：快捷命令、增删改查、到点触�
   assert.equal(d.plugin.reminders.dueCount, 1);
   assert.equal(d.view.contentEl.querySelector('.obsb-badge')?.textContent, '1');
 
-  // Bob cannot see or modify Alice's reminder.
+  // Bob has his own 2 default reminders and cannot see or modify Alice's reminder.
   const bobLogin = await store.login(bob.name, bob.password, 'bob-phone');
   const bobList = await fetch(url + '/v1/reminders', {
     headers: { Authorization: 'Bearer ' + bobLogin.token }
   }).then(r => r.json());
-  assert.equal(bobList.reminders.length, 0);
+  assert.equal(bobList.reminders.length, 2);
+  assert.ok(!bobList.reminders.some(r => r.id === createdId));
   const bobDelete = await fetch(url + '/v1/reminders', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + bobLogin.token, 'Content-Type': 'application/json' },
@@ -825,8 +834,9 @@ test('自动化提醒端到端接口：快捷命令、增删改查、到点触�
   // Snooze clears due alert and re-enables the one-time reminder.
   await d.plugin.reminders.snooze(createdId, 15);
   assert.equal(d.plugin.reminders.dueCount, 0);
-  assert.equal(d.plugin.reminders.items[0].enabled, true);
-  assert.ok(d.plugin.reminders.items[0].snoozedUntil > Date.now());
+  const updatedCreated = d.plugin.reminders.items.find(r => r.id === createdId);
+  assert.equal(updatedCreated.enabled, true);
+  assert.ok(updatedCreated.snoozedUntil > Date.now());
 
   // Re-trigger via snoozedUntil and acknowledge.
   const snoozed = store.reminder(alice.id, createdId);
@@ -844,12 +854,13 @@ test('自动化提醒端到端接口：快捷命令、增删改查、到点触�
     timezone: 'Asia/Shanghai',
     enabled: true
   });
-  assert.equal(d.plugin.reminders.items[0].title, '每天喝水');
-  assert.equal(d.plugin.reminders.items[0].schedule, 'daily');
+  const renamed = d.plugin.reminders.items.find(r => r.id === createdId);
+  assert.equal(renamed.title, '每天喝水');
+  assert.equal(renamed.schedule, 'daily');
   await d.plugin.reminders.toggle(createdId, false);
-  assert.equal(d.plugin.reminders.items[0].enabled, false);
+  assert.equal(d.plugin.reminders.items.find(r => r.id === createdId).enabled, false);
   await d.plugin.reminders.delete(createdId);
-  assert.equal(d.plugin.reminders.items.length, 0);
+  assert.equal(d.plugin.reminders.items.length, aliceSeedCount);
 });
 
 test('自然语言对话要求设置周期提醒时，AI 输出 obsb-reminder 指令会自动写入服务端并更新角标', async t => {
@@ -873,8 +884,9 @@ test('自然语言对话要求设置周期提醒时，AI 输出 obsb-reminder �
   assert.doesNotMatch(d.view.log.textContent, /obsb-reminder/);
   assert.match(d.view.log.textContent, /已同步：已添加到自动化提醒：大姨妈提醒/);
   const rows = store.reminders(alice.id);
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].title, '大姨妈提醒');
-  assert.equal(rows[0].intervalMinutes, 40320);
-  assert.equal(rows[0].date, '2027-01-23');
+  assert.equal(rows.length, 3);
+  const periodRow = rows.find(r => r.title === '大姨妈提醒');
+  assert.ok(periodRow);
+  assert.equal(periodRow.intervalMinutes, 40320);
+  assert.equal(periodRow.date, '2027-01-23');
 });

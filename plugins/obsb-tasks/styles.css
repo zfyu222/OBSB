@@ -1,5 +1,11 @@
-/* OBSB Tasks 0.4.0 — Modern workspace UI inspired by Enhancing Mindmap (Tencent-Docs style).
+/* OBSB Tasks 0.4.1 — Modern workspace UI inspired by Enhancing Mindmap (Tencent-Docs style).
  * Layout/gesture conventions adapted from Enhancing Mindmap (MIT; bundled notice in main.js). */
+
+/* Hide duplicate in-view LiveSync status overlay inside task views (global status bar already shows sync state) */
+.obsb-tasks .livesync-status,
+.workspace-leaf-content[data-type="obsb-tasks-view"] .livesync-status {
+  display: none !important;
+}
 
 .obsb-tasks,
 .obsb-tasks * { box-sizing: border-box; }

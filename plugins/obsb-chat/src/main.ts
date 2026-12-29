@@ -23,6 +23,7 @@ import {
   formatTimestamp,
   needsReminderPrompt
 } from './reminders';
+import { TASK_CURRENT_PATH } from './task-digest';
 import { checkUpdates, installedUpdatedAt, installedVersion, installedVersions, isOptionalPlugin, optionalPluginEnabled, optionalPlugins, pendingVersion, releaseVersionMap, removePlugin, scheduleUpdates, validOptionalState, type OptionalPluginState } from './updates';
 import { chatUri, noteTarget } from './protocol';
 
@@ -184,6 +185,16 @@ export default class ObsbChatPlugin extends Plugin {
       this.register(this.bookmarks.start());
       this.register(this.personal.start());
       this.register(this.reminders.start());
+      let taskDigestTimer: number | undefined;
+      const onTaskFileEvent = (file: { path?: string }) => {
+        if (file?.path !== TASK_CURRENT_PATH) return;
+        window.clearTimeout(taskDigestTimer);
+        taskDigestTimer = window.setTimeout(() => { void this.reminders.refreshTaskDigest(); }, 250);
+      };
+      this.registerEvent(this.app.vault.on('modify', onTaskFileEvent));
+      this.registerEvent(this.app.vault.on('create', onTaskFileEvent));
+      this.registerEvent(this.app.vault.on('delete', onTaskFileEvent));
+      this.register(() => window.clearTimeout(taskDigestTimer));
       if (reloading) void sync();
       const runUpdate = async (force = false, notify = true) => {
         if (this.updating) return;
@@ -1612,9 +1623,10 @@ class ChatView extends ItemView {
     try {
       if (isList) {
         const res = await this.plugin.reminders.refresh(true);
+        const digest = await this.plugin.reminders.refreshTaskDigest();
         const body = res
-          ? formatRemindersMarkdown(res.reminders, res.due)
-          : formatRemindersMarkdown(this.plugin.reminders.items, this.plugin.reminders.due);
+          ? formatRemindersMarkdown(res.reminders, res.due, Date.now(), digest)
+          : formatRemindersMarkdown(this.plugin.reminders.items, this.plugin.reminders.due, Date.now(), digest);
         await this.renderMessage('assistant', body, undefined, 'OBSB 提醒');
         this.status.setText(this.plugin.reminders.status);
       } else {

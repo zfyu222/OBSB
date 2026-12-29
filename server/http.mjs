@@ -418,6 +418,7 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
       return send(res, 200, { revision: revision + 1, enabled: sorted });
     }
     const listReminders = now => {
+      store.ensureDefaultReminders?.(id, now);
       store.flushDueReminders(now, id);
       const reminders = store.reminders(id);
       const due = reminders.filter(item => item.dueAt !== null).sort((a, b) => a.dueAt - b.dueAt);

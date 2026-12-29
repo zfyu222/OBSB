@@ -4,13 +4,18 @@ const {
   Reminders,
   Notice,
   ServerError,
+  TASK_CURRENT_PATH,
   applyReminderActions,
   buildReminderInstruction,
   extractReminderActions,
   formatCountdown,
   formatRemindersMarkdown,
   formatScheduleLabel,
-  needsReminderPrompt
+  formatTaskDigestMarkdown,
+  formatTaskDigestNotice,
+  isTaskDigestReminder,
+  needsReminderPrompt,
+  parseUnfinishedTasks
 } = await import('../.test-build/main.mjs');
 
 function makeAccount(owner = 'u-1', url = 'https://obsb.example') {
@@ -173,4 +178,108 @@ test('Natural-language reminder bridge detects intent, parses obsb-reminder bloc
   assert.equal(results[0].ok, true);
   assert.match(results[0].message, /大姨妈提醒/);
   assert.match(results[0].message, /每 28 天/);
+});
+
+test('parseUnfinishedTasks supports format 2 and legacy format 1, ignores notes checklists, and sorts by urgency', () => {
+  const md2 = [
+    '---',
+    'nightly_maintenance: skip',
+    '---',
+    '<!-- obsb-file {"type":"current","version":1,"revision":"r1","format":2} -->',
+    '',
+    '- 领域：工作 ^n-work',
+    '  - [x] 已完成任务 ^n-done',
+    '    [截止日期:: 2026-12-20]',
+    '  - [-] 已取消任务 ^n-cancel',
+    '  - [ ] 普通待办 ^n-todo',
+    '    > - [ ] 注释里的伪任务不要算入',
+    '  - [/] 正在推进 ^n-doing',
+    '    [重要程度:: 高]',
+    '  - [ ] 今日到期 ^n-today',
+    '    [截止日期:: 2026-12-29]',
+    '  - [ ] 已逾期任务 ^n-overdue',
+    '    [截止日期:: 2026-12-25]'
+  ].join('\n');
+  const d2 = parseUnfinishedTasks(md2, '2026-12-29');
+  assert.equal(d2.ok, true);
+  assert.equal(d2.total, 4);
+  assert.equal(d2.overdueCount, 1);
+  assert.equal(d2.dueTodayCount, 1);
+  assert.equal(d2.highCount, 1);
+  assert.equal(d2.doingCount, 1);
+  assert.deepEqual(d2.items.map(i => i.id), ['n-overdue', 'n-today', 'n-doing', 'n-todo']);
+  assert.match(formatTaskDigestNotice('早间任务待办提醒', d2), /4 项未完成.*逾期 1.*已逾期任务/);
+  assert.ok(formatTaskDigestMarkdown(d2).some(l => l.includes('已逾期任务')));
+
+  const md1 = [
+    '<!-- obsb-file {"type":"current","version":1,"revision":"r1"} -->',
+    '<!-- obsb-node {"id":"n-a","parent":null,"kind":"area","title":"项目","status":"todo","importance":"medium"} -->',
+    '<!-- obsb-node {"id":"n-1","parent":"n-a","kind":"task","title":"旧格式待办","status":"todo","importance":"high","deadline":"2026-12-28"} -->',
+    '<!-- obsb-node {"id":"n-2","parent":"n-a","kind":"task","title":"旧格式已完成","status":"done","importance":"low"} -->'
+  ].join('\n');
+  const d1 = parseUnfinishedTasks(md1, '2026-12-29');
+  assert.equal(d1.ok, true);
+  assert.equal(d1.total, 1);
+  assert.equal(d1.items[0].parentTitle, '项目');
+  assert.equal(d1.items[0].overdue, true);
+});
+
+test('Reminders auto-seeds 09:00 and 21:00 task reminders once and silently acks when no unfinished tasks exist', async () => {
+  const app = makeApp();
+  const account = makeAccount('u-seed');
+  let store = [];
+  let seq = 0;
+  let ackedIds = [];
+  account.setHandler(async payload => {
+    if (!payload) {
+      return { serverTime: Date.now(), reminders: [...store], due: store.filter(r => r.dueAt !== null) };
+    }
+    if (payload.action === 'create') {
+      const item = {
+        ...payload.reminder,
+        id: `r-seed-${++seq}`,
+        date: '',
+        weekdays: [],
+        intervalMinutes: 0,
+        nextRunAt: Date.now() + 3600000,
+        lastTriggeredAt: null,
+        dueAt: null,
+        snoozedUntil: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+      store.push(item);
+      return { serverTime: Date.now(), reminders: [...store], due: store.filter(r => r.dueAt !== null), created: item };
+    }
+    if (payload.action === 'ack') {
+      ackedIds.push(payload.id);
+      store = store.map(r => r.id === payload.id ? { ...r, dueAt: null } : r);
+      return { serverTime: Date.now(), reminders: [...store], due: store.filter(r => r.dueAt !== null) };
+    }
+    return { serverTime: Date.now(), reminders: [...store], due: store.filter(r => r.dueAt !== null) };
+  });
+
+  const manager = new Reminders(app, account);
+  await manager.refresh(true);
+  // Wait for background seed task to complete.
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(store.length, 2);
+  assert.deepEqual(store.map(r => r.time).sort(), ['09:00', '21:00']);
+  assert.ok(store.every(r => isTaskDigestReminder(r) && r.notePath === TASK_CURRENT_PATH));
+
+  // Simulate deleting one and refreshing again -> must NOT recreate.
+  const removedId = store[0].id;
+  store = store.filter(r => r.id !== removedId);
+  await manager.refresh(true);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(store.length, 1);
+
+  // Trigger remaining task reminder with 0 unfinished tasks -> silently acked, dueCount stays 0.
+  const remaining = store[0];
+  store = [{ ...remaining, dueAt: Date.now() - 1000 }];
+  manager.app.vault = { getAbstractFileByPath: () => null, read: async () => '' };
+  await manager.refresh(true);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(manager.dueCount, 0);
+  assert.deepEqual(ackedIds, [remaining.id]);
 });

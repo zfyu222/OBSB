@@ -11,6 +11,7 @@ export { Preferences } from '../src/preferences.ts';
 export { Bookmarks, mergeBookmarkLists, validBookmarkItems } from '../src/bookmarks.ts';
 export { PersonalSkills } from '../src/skills.ts';
 export { Reminders, applyReminderActions, buildReminderInstruction, extractReminderActions, formatCountdown, formatRemindersMarkdown, formatScheduleLabel, needsReminderPrompt } from '../src/reminders.ts';
+export { TASK_CURRENT_PATH, formatTaskDigestMarkdown, formatTaskDigestNotice, isTaskDigestReminder, parseUnfinishedTasks } from '../src/task-digest.ts';
 export { DeveloperMode } from '../src/developer.ts';
 export { appDataDir, managedCore, selectSource, installCore } from '../src/local.ts';
 export { ServerError } from '../src/server.ts';

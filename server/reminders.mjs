@@ -4,6 +4,24 @@ export const SCHEDULES = new Set(['once', 'daily', 'weekdays', 'weekly', 'monthl
 export const MAX_REMINDERS_PER_USER = 100;
 export const MAX_INTERVAL_MINUTES = 525600;
 export const DEFAULT_TIMEZONE = 'Asia/Shanghai';
+export const TASK_CURRENT_PATH = 'Raw/任务管理/当前任务.md';
+export const DEFAULT_TASK_REMINDER_SEED_KEY = 'task-digest-v1';
+export const DEFAULT_TASK_REMINDERS = [
+  {
+    title: '早间任务待办提醒',
+    schedule: 'daily',
+    time: '09:00',
+    notePath: TASK_CURRENT_PATH,
+    body: '每日 09:00 自动提醒任务管理中未完成的待办事项'
+  },
+  {
+    title: '晚间任务待办提醒',
+    schedule: 'daily',
+    time: '21:00',
+    notePath: TASK_CURRENT_PATH,
+    body: '每日 21:00 自动提醒任务管理中未完成的待办事项'
+  }
+];
 
 export function validTimezone(tz) {
   if (typeof tz !== 'string' || !tz || tz.length > 64) return false;

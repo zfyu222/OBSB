@@ -7,7 +7,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { skillFiles } from './skills.mjs';
-import { processDueReminder } from './reminders.mjs';
+import {
+  DEFAULT_TASK_REMINDERS,
+  DEFAULT_TASK_REMINDER_SEED_KEY,
+  DEFAULT_TIMEZONE,
+  TASK_CURRENT_PATH,
+  createReminderRecord,
+  processDueReminder,
+  validateReminderInput
+} from './reminders.mjs';
 
 export function personalSkills(root, owner) {
   return skillFiles(paths(root, owner).skills, { fs, path, crypto });
@@ -49,7 +57,8 @@ export function openStore(directory) {
     'CREATE TABLE IF NOT EXISTS usage_totals(owner TEXT REFERENCES users(id),agent TEXT,model TEXT,metric TEXT,total INTEGER NOT NULL,PRIMARY KEY(owner,agent,model,metric));' +
     'CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id),label TEXT NOT NULL,digest TEXT UNIQUE NOT NULL,expires INTEGER NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,state TEXT NOT NULL,updated INTEGER NOT NULL);' +
-    'CREATE TABLE IF NOT EXISTS reminders(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,data TEXT NOT NULL,next_run INTEGER,snoozed_until INTEGER,updated INTEGER NOT NULL);');
+    'CREATE TABLE IF NOT EXISTS reminders(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,data TEXT NOT NULL,next_run INTEGER,snoozed_until INTEGER,updated INTEGER NOT NULL);' +
+    'CREATE TABLE IF NOT EXISTS reminder_seeds(owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,seed_key TEXT NOT NULL,seeded_at INTEGER NOT NULL,PRIMARY KEY(owner,seed_key));');
   // Preserve legacy IDs and cursors before retiring device-scoped storage.
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -74,6 +83,42 @@ export function openStore(directory) {
   const hold = db.prepare('SELECT state FROM account_holds WHERE owner=?');
   const status = id => hold.get(id)?.state ?? 'active';
   const dummySalt = secret();
+  const seedDefaultReminders = (owner, now = Date.now(), tz = DEFAULT_TIMEZONE) => {
+    const already = db.prepare('SELECT 1 FROM reminder_seeds WHERE owner=? AND seed_key=?').get(owner, DEFAULT_TASK_REMINDER_SEED_KEY);
+    if (already) return 0;
+    const existing = db.prepare('SELECT data FROM reminders WHERE owner=?').all(owner).map(row => JSON.parse(row.data));
+    const insert = db.prepare('INSERT INTO reminders VALUES(?,?,?,?,?,?)');
+    const insertSeed = db.prepare('INSERT OR IGNORE INTO reminder_seeds VALUES(?,?,?)');
+    let added = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const checkAgain = db.prepare('SELECT 1 FROM reminder_seeds WHERE owner=? AND seed_key=?').get(owner, DEFAULT_TASK_REMINDER_SEED_KEY);
+      if (!checkAgain) {
+        for (const seed of DEFAULT_TASK_REMINDERS) {
+          const dup = existing.some(r =>
+            r.notePath === TASK_CURRENT_PATH && r.schedule === seed.schedule && r.time === seed.time
+          );
+          if (dup) continue;
+          const validated = validateReminderInput(seed, { fallbackTimezone: tz, now, isCreate: true });
+          if (validated.error) continue;
+          const record = createReminderRecord(validated.value, now);
+          const nextRun = record.enabled && record.nextRunAt !== null ? record.nextRunAt : null;
+          insert.run(record.id, owner, JSON.stringify(record), nextRun, null, record.updatedAt);
+          existing.push(record);
+          added++;
+        }
+        insertSeed.run(owner, DEFAULT_TASK_REMINDER_SEED_KEY, now);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    return added;
+  };
+  for (const row of db.prepare('SELECT id FROM users u WHERE NOT EXISTS (SELECT 1 FROM account_holds h WHERE h.owner=u.id)').all()) {
+    seedDefaultReminders(row.id);
+  }
   return {
     root,
     close: () => db.close(),
@@ -111,7 +156,7 @@ export function openStore(directory) {
         if (state === 'purged') {
           // Only the OBSB identity and application state. Vaults and backups are keyed by
           // immutable UUID and must never be assigned to a replacement with the same name.
-          for (const table of ['pending_sync', 'administrators', 'preferences', 'bookmarks', 'user_plugins', 'reminders', 'sync_origins', 'usage_totals', 'account_holds']) {
+          for (const table of ['pending_sync', 'administrators', 'preferences', 'bookmarks', 'user_plugins', 'reminders', 'reminder_seeds', 'sync_origins', 'usage_totals', 'account_holds']) {
             db.prepare('DELETE FROM ' + table + ' WHERE owner=?').run(id);
           }
           db.prepare('DELETE FROM users WHERE id=?').run(id);
@@ -179,6 +224,7 @@ export function openStore(directory) {
         if (role === 'admin') db.prepare('INSERT INTO administrators VALUES(?)').run(id);
         if (pendingSync) db.prepare('INSERT INTO pending_sync VALUES(?)').run(id);
         db.exec('COMMIT');
+        seedDefaultReminders(id);
         return { id, name, developer: role !== 'user', password };
       } catch (error) {
         db.exec('ROLLBACK');
@@ -311,6 +357,7 @@ export function openStore(directory) {
       db.prepare('INSERT INTO reminders VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,next_run=excluded.next_run,snoozed_until=excluded.snoozed_until,updated=excluded.updated WHERE owner=excluded.owner')
         .run(item.id, owner, JSON.stringify(item), nextRun, snoozed, item.updatedAt);
     },
+    ensureDefaultReminders: seedDefaultReminders,
     deleteReminder: (owner, id) => db.prepare('DELETE FROM reminders WHERE owner=? AND id=?').run(owner, id).changes === 1,
     flushDueReminders(now = Date.now(), owner = undefined) {
       const rows = owner

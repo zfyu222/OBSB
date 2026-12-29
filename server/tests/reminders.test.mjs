@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_TASK_REMINDERS,
+  TASK_CURRENT_PATH,
   computeNextRun,
   createReminderRecord,
   localParts,
@@ -9,6 +11,10 @@ import {
   validateReminderInput,
   zonedTimeToMs
 } from '../reminders.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openStore } from '../store.mjs';
 
 const TZ = 'Asia/Shanghai';
 // 2026-12-26 09:00:00 +08:00 (Saturday)
@@ -156,4 +162,33 @@ test('monthly clamps day 31 in February and interval supports explicit start dat
   assert.equal(validated.value.nextRunAt, zonedTimeToMs(2027, 1, 23, 9, 0, TZ));
   const afterFirst = computeNextRun(validated.value, zonedTimeToMs(2027, 1, 23, 9, 1, TZ));
   assert.equal(afterFirst, zonedTimeToMs(2027, 1, 23, 9, 0, TZ) + 28 * 86400000);
+});
+
+test('openStore and add seed daily 09:00 and 21:00 task reminders once per user without recreating deleted ones', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'obsb-rem-seed-'));
+  try {
+    let store = openStore(dir);
+    const alice = await store.add('alice', 'user');
+    const seeded = store.reminders(alice.id);
+    assert.equal(seeded.length, DEFAULT_TASK_REMINDERS.length);
+    assert.deepEqual(
+      seeded.map(r => r.time).sort(),
+      ['09:00', '21:00']
+    );
+    assert.ok(seeded.every(r => r.schedule === 'daily' && r.notePath === TASK_CURRENT_PATH && r.enabled));
+
+    // Deleting one must NOT cause it to be recreated on subsequent ensureDefaultReminders or reopen.
+    const morning = seeded.find(r => r.time === '09:00');
+    assert.equal(store.deleteReminder(alice.id, morning.id), true);
+    assert.equal(store.ensureDefaultReminders(alice.id), 0);
+    store.close();
+
+    store = openStore(dir);
+    const afterReopen = store.reminders(alice.id);
+    assert.equal(afterReopen.length, 1);
+    assert.equal(afterReopen[0].time, '21:00');
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

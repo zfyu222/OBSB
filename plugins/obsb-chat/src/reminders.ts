@@ -1,5 +1,18 @@
 import { Modal, Notice, Platform, TFile, setIcon, type App } from 'obsidian';
 import { ServerError, type ServerAccount } from './server';
+import {
+  DEFAULT_TASK_REMINDERS,
+  DEFAULT_TASK_REMINDER_SEED_KEY,
+  TASK_CURRENT_PATH,
+  TASK_IMPORTANCE_LABELS,
+  TASK_STATUS_LABELS,
+  formatTaskDigestMarkdown,
+  formatTaskDigestNotice,
+  isTaskDigestReminder,
+  openTaskManager,
+  readVaultTaskDigest,
+  type TaskDigest
+} from './task-digest';
 
 export type ReminderSchedule = 'once' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'interval';
 
@@ -57,6 +70,7 @@ export const SCHEDULE_LABELS: Record<ReminderSchedule, string> = {
 const WEEKDAY_SHORT = ['日', '一', '二', '三', '四', '五', '六'];
 const STORAGE_KEY = 'obsb-reminders-v1';
 const NOTIFIED_KEY = 'obsb-reminders-notified-v1';
+const SEED_STORAGE_KEY = 'obsb-reminders-seeds-v1';
 const DESKTOP_NOTIFY_KEY = 'obsb-reminders-desktop-notify-v1';
 const POLL_INTERVAL_MS = 30000;
 
@@ -265,13 +279,22 @@ function validSnapshot(data: unknown): data is ReminderSnapshot {
   return Array.isArray(s.reminders) && Array.isArray(s.due);
 }
 
-export function formatRemindersMarkdown(reminders: Reminder[], due: Reminder[], now = Date.now()): string {
+export function formatRemindersMarkdown(
+  reminders: Reminder[],
+  due: Reminder[],
+  now = Date.now(),
+  taskDigest?: TaskDigest | null
+): string {
   const lines: string[] = [];
   if (due.length) {
     lines.push(`### 待处理提醒（${due.length}）`);
     for (const r of due) {
       lines.push(`- **${r.title}** · ${formatDueAgo(r.dueAt ?? now, now)}${r.notePath ? ` · \`${r.notePath}\`` : ''}`);
-      if (r.body) lines.push(`  - ${r.body}`);
+      if (isTaskDigestReminder(r) && taskDigest) {
+        lines.push(...formatTaskDigestMarkdown(taskDigest));
+      } else if (r.body) {
+        lines.push(`  - ${r.body}`);
+      }
     }
     lines.push('');
   }
@@ -282,6 +305,9 @@ export function formatRemindersMarkdown(reminders: Reminder[], due: Reminder[], 
     for (const r of active) {
       const next = r.snoozedUntil ?? r.nextRunAt;
       lines.push(`- **${r.title}** · ${formatScheduleLabel(r)} · 下次 ${formatTimestamp(next)}${r.notePath ? ` · \`${r.notePath}\`` : ''}`);
+      if (isTaskDigestReminder(r) && taskDigest) {
+        lines.push(...formatTaskDigestMarkdown(taskDigest, 4));
+      }
     }
   }
   if (paused.length) {
@@ -302,12 +328,15 @@ export function formatRemindersMarkdown(reminders: Reminder[], due: Reminder[], 
 export class Reminders {
   items: Reminder[] = [];
   due: Reminder[] = [];
+  taskDigest: TaskDigest | null = null;
   status = '登录后同步自动化提醒';
   unsupported = false;
   lastSyncedAt = 0;
   private listeners = new Set<() => void>();
   private stopped = false;
   private refreshing = false;
+  private seeding = false;
+  private silentAcking = new Set<string>();
   private pending = Promise.resolve();
   constructor(
     private app: App,
@@ -365,9 +394,70 @@ export class Reminders {
   private saveNotifiedKeys(keys: Set<string>): void {
     this.app.saveLocalStorage?.(NOTIFIED_KEY, [...keys].slice(-200));
   }
+  private seedKey(): string | null {
+    const binding = this.account.binding;
+    if (!binding) return null;
+    return `${binding.url}::${binding.owner}`;
+  }
+  private hasSeeded(name: string): boolean {
+    const key = this.seedKey();
+    if (!key) return true;
+    const raw = this.app.loadLocalStorage?.(SEED_STORAGE_KEY) as Record<string, string[]> | null | undefined;
+    return Array.isArray(raw?.[key]) && raw![key].includes(name);
+  }
+  private markSeeded(name: string): void {
+    const key = this.seedKey();
+    if (!key) return;
+    const raw = (this.app.loadLocalStorage?.(SEED_STORAGE_KEY) as Record<string, string[]> | null | undefined) ?? {};
+    const prev = Array.isArray(raw[key]) ? raw[key] : [];
+    if (prev.includes(name)) return;
+    this.app.saveLocalStorage?.(SEED_STORAGE_KEY, { ...raw, [key]: [...prev, name] });
+  }
+  async refreshTaskDigest(): Promise<TaskDigest | null> {
+    if (this.stopped) return null;
+    const digest = await readVaultTaskDigest(this.app);
+    if (this.stopped) return null;
+    this.taskDigest = digest;
+    this.notifyListeners();
+    return digest;
+  }
+  private async seedDefaultTaskReminders(snapshot: ReminderSnapshot): Promise<boolean> {
+    if (this.seeding || this.hasSeeded(DEFAULT_TASK_REMINDER_SEED_KEY)) return false;
+    this.seeding = true;
+    const binding = this.account.binding;
+    try {
+      const tz = localTimezone();
+      let createdAny = false;
+      for (const seed of DEFAULT_TASK_REMINDERS) {
+        if (this.stopped || !this.account.loggedIn || binding !== this.account.binding) return false;
+        const exists = snapshot.reminders.some(r =>
+          r.notePath === TASK_CURRENT_PATH && r.schedule === seed.schedule && r.time === seed.time
+        );
+        if (exists) continue;
+        await this.create({ ...seed, timezone: tz, enabled: true });
+        createdAny = true;
+      }
+      this.markSeeded(DEFAULT_TASK_REMINDER_SEED_KEY);
+      return createdAny;
+    } catch {
+      return false;
+    } finally {
+      this.seeding = false;
+    }
+  }
   private applySnapshot(snapshot: ReminderSnapshot, notifyDue: boolean): void {
     this.items = snapshot.reminders;
-    this.due = snapshot.due;
+    const digestEmpty = !!(this.taskDigest && this.taskDigest.ok && this.taskDigest.total === 0);
+    const silentIds: string[] = [];
+    const visibleDue: Reminder[] = [];
+    for (const r of snapshot.due) {
+      if (isTaskDigestReminder(r) && digestEmpty && r.dueAt !== null) {
+        silentIds.push(r.id);
+        continue;
+      }
+      visibleDue.push(r);
+    }
+    this.due = visibleDue;
     this.unsupported = false;
     this.lastSyncedAt = Date.now();
     this.status = this.due.length
@@ -376,8 +466,13 @@ export class Reminders {
         ? `已同步 · 共 ${this.items.length} 条提醒`
         : '暂无提醒';
     this.saveCache();
-    if (notifyDue) this.alertNewDue(snapshot.due);
+    if (notifyDue) this.alertNewDue(visibleDue);
     this.notifyListeners();
+    for (const id of silentIds) {
+      if (this.silentAcking.has(id)) continue;
+      this.silentAcking.add(id);
+      void this.ack(id).finally(() => this.silentAcking.delete(id));
+    }
   }
   private alertNewDue(due: Reminder[]): void {
     if (!due.length) return;
@@ -386,18 +481,26 @@ export class Reminders {
     if (!fresh.length) return;
     for (const r of fresh) seen.add(`${r.id}:${r.dueAt}`);
     this.saveNotifiedKeys(seen);
+    const summarize = (r: Reminder): string => {
+      if (isTaskDigestReminder(r) && this.taskDigest) {
+        return formatTaskDigestNotice(r.title, this.taskDigest);
+      }
+      return `${r.title}${r.body ? ' · ' + r.body : ''}`;
+    };
     if (fresh.length === 1) {
-      const r = fresh[0];
-      new Notice(`提醒：${r.title}${r.body ? ' · ' + r.body : ''}`, 8000);
+      new Notice(`提醒：${summarize(fresh[0])}`, 8000);
     } else {
       new Notice(`有 ${fresh.length} 条提醒已到点：${fresh.map(r => r.title).slice(0, 3).join('、')}`, 8000);
     }
     if (!Platform.isMobile && this.desktopNotify && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
       try {
-        const title = fresh.length === 1 ? `OBSB 提醒：${fresh[0].title}` : `OBSB 有 ${fresh.length} 条提醒已到点`;
-        const body = fresh.length === 1
-          ? (fresh[0].body || formatScheduleLabel(fresh[0]))
-          : fresh.map(r => r.title).slice(0, 4).join('\n');
+        const single = fresh.length === 1 ? fresh[0] : null;
+        const title = single ? `OBSB 提醒：${single.title}` : `OBSB 有 ${fresh.length} 条提醒已到点`;
+        const body = single
+          ? (isTaskDigestReminder(single) && this.taskDigest
+              ? formatTaskDigestNotice(single.title, this.taskDigest)
+              : (single.body || formatScheduleLabel(single)))
+          : fresh.map(summarize).slice(0, 4).join('\n');
         const n = new Notification(title, { body, tag: fresh.length === 1 ? fresh[0].id : 'obsb-reminders' });
         n.onclick = () => {
           try { window.focus(); } catch { /* ignore */ }
@@ -438,10 +541,20 @@ export class Reminders {
     if (this.stopped || !this.account.loggedIn || this.refreshing) return Promise.resolve(null);
     const binding = this.account.binding;
     this.refreshing = true;
-    return this.account.reminders().then(res => {
+    return this.account.reminders().then(async res => {
       if (this.stopped || !this.account.loggedIn || binding !== this.account.binding) return null;
       if (!validSnapshot(res)) throw new Error('提醒数据格式异常');
+      if (res.reminders.some(r => isTaskDigestReminder(r))) {
+        this.taskDigest = await readVaultTaskDigest(this.app);
+        if (this.stopped || !this.account.loggedIn || binding !== this.account.binding) return null;
+      }
       this.applySnapshot(res, notifyDue);
+      void this.seedDefaultTaskReminders(res).then(async created => {
+        if (created && !this.stopped && this.account.loggedIn && binding === this.account.binding) {
+          this.taskDigest = await readVaultTaskDigest(this.app);
+          if (!this.stopped) this.notifyListeners();
+        }
+      });
       return res;
     }).catch(error => {
       if (this.stopped || !this.account.loggedIn || binding !== this.account.binding) return null;
@@ -601,7 +714,10 @@ export class RemindersModal extends Modal {
       if (!this.busy) this.render();
     });
     this.render();
-    if (this.account.loggedIn) void this.reminders.refresh(true);
+    if (this.account.loggedIn) {
+      void this.reminders.refresh(true);
+      void this.reminders.refreshTaskDigest();
+    }
   }
   onClose(): void {
     this.unsubscribe?.();
@@ -1028,7 +1144,54 @@ export class RemindersModal extends Modal {
       card.createDiv({ cls: 'obsb-reminder-body', text: item.body });
     }
 
-    if (item.notePath) {
+    if (isTaskDigestReminder(item)) {
+      const digest = this.reminders.taskDigest;
+      const box = card.createDiv('obsb-rm-task-digest');
+      const head = box.createDiv('obsb-rm-digest-head');
+      if (!digest) {
+        head.createSpan({ text: '正在读取当前任务待办…' });
+      } else if (!digest.ok) {
+        head.createSpan({ cls: 'obsb-rm-digest-warn', text: `无法解析任务文件：${digest.error ?? '格式异常'}` });
+      } else if (!digest.total) {
+        head.createSpan({ cls: 'obsb-rm-digest-empty', text: '当前任务管理暂无未完成待办（到点将静默跳过）' });
+      } else {
+        head.createSpan({ cls: 'obsb-rm-digest-summary', text: `未完成 ${digest.total} 项` });
+        if (digest.overdueCount) head.createSpan({ cls: 'obsb-rm-digest-badge is-urgent', text: `逾期 ${digest.overdueCount}` });
+        if (digest.dueTodayCount) head.createSpan({ cls: 'obsb-rm-digest-badge is-due-today', text: `今日 ${digest.dueTodayCount}` });
+        if (digest.highCount) head.createSpan({ cls: 'obsb-rm-digest-badge is-high', text: `高优 ${digest.highCount}` });
+        const list = box.createDiv('obsb-rm-digest-list');
+        for (const task of digest.items.slice(0, 5)) {
+          const row = list.createDiv('obsb-rm-digest-row');
+          row.createSpan({ cls: `obsb-rm-digest-dot is-${task.status}`, attr: { 'aria-hidden': 'true' } });
+          row.createSpan({ cls: 'obsb-rm-digest-title', text: task.title });
+          if (task.overdue) {
+            row.createSpan({ cls: 'obsb-rm-digest-badge is-urgent', text: `逾期 ${task.deadline.slice(5)}` });
+          } else if (task.dueToday) {
+            row.createSpan({ cls: 'obsb-rm-digest-badge is-due-today', text: '今日截止' });
+          } else if (task.deadline) {
+            row.createSpan({ cls: 'obsb-rm-digest-meta', text: task.deadline.slice(5) });
+          }
+          if (task.importance === 'high') {
+            row.createSpan({ cls: 'obsb-rm-digest-badge is-high', text: TASK_IMPORTANCE_LABELS.high });
+          } else if (task.status !== 'todo') {
+            row.createSpan({ cls: 'obsb-rm-digest-meta', text: TASK_STATUS_LABELS[task.status] });
+          }
+        }
+        if (digest.total > 5) {
+          box.createDiv({ cls: 'obsb-rm-digest-more', text: `…另有 ${digest.total - 5} 项未完成任务` });
+        }
+      }
+      const openTasksBtn = card.createEl('button', {
+        cls: 'obsb-reminder-note obsb-rm-open-tasks',
+        attr: { type: 'button', title: '打开任务管理面板' }
+      });
+      this.chipIcon(openTasksBtn, 'list-tree');
+      openTasksBtn.createSpan({ cls: 'obsb-reminder-note-path', text: '打开任务管理' });
+      openTasksBtn.addEventListener('click', () => {
+        this.close();
+        void openTaskManager(this.app);
+      });
+    } else if (item.notePath) {
       const noteBtn = card.createEl('button', {
         cls: 'obsb-reminder-note',
         attr: { type: 'button', title: '打开关联笔记：' + item.notePath }
