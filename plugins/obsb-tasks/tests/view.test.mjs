@@ -1106,3 +1106,32 @@ test('partial archive archives only completed tasks in the targeted branch or le
     assert.match(view.contentEl.textContent, /B已完成/);
   } finally { await view.onClose(); view.contentEl.remove(); }
 });
+
+test('own writes such as deleting a node ignore delayed modify echoes while real external edits still show refresh banner', async () => {
+  const { view, data } = await setup();
+  try {
+    const task1 = view.nodes.find(n => n.title === '任务1');
+    await view.select(task1.id);
+    key(view.contentEl.querySelector('.obsb-task-stage'), 'Delete'); await tick();
+    assert.equal(view.nodes.some(n => n.id === task1.id), false);
+
+    // Simulate Obsidian firing vault.on('modify') asynchronously after our own write.
+    view.externalChange(CURRENT);
+    await new Promise(resolve => setTimeout(resolve, 260));
+    const banner = view.contentEl.querySelector('.obsb-task-banner');
+    assert.equal(banner.hidden, true);
+    assert.doesNotMatch(view.contentEl.textContent, /文件有变更/);
+
+    // Archive file edits should not mark current view dirty either.
+    view.externalChange('Raw/任务管理/归档/2026-12-29-n-test.md');
+    await new Promise(resolve => setTimeout(resolve, 260));
+    assert.equal(banner.hidden, true);
+
+    // A genuine external edit changes file content and surfaces the refresh banner.
+    data.set(CURRENT, data.get(CURRENT) + '\n');
+    view.externalChange(CURRENT);
+    await new Promise(resolve => setTimeout(resolve, 260));
+    assert.equal(banner.hidden, false);
+    assert.match(banner.textContent, /文件有变更；操作前请刷新/);
+  } finally { await view.onClose(); view.contentEl.remove(); }
+});

@@ -33,6 +33,13 @@ export class TaskStore {
     const next = this.queue.then(job); this.queue = next.catch(() => {}); return next;
   }
   invalidate(): void { this.cached = undefined; this.recovered = false; }
+  async matchesRevision(expected: string): Promise<boolean> {
+    if (!this.files.exists(CURRENT)) return false;
+    const raw = await this.files.read(CURRENT);
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+    const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+    return expected.endsWith(`:${hash}`);
+  }
   private async write(path: string, before: string, after: string, format: Document['format']): Promise<void> {
     if (format === 1) {
       // Preserve exact bytes before migration; content-addressed backups deduplicate retries.

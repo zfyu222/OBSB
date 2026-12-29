@@ -81,7 +81,7 @@ export default class TaskPlugin extends Plugin {
     this.registerEvent(this.app.vault.on('modify', file => {
       if (file.path === CURRENT || file.path.startsWith(`${ARCHIVE}/`) || file.path.startsWith(`${SLEEP}/`)) {
         this.store.invalidate();
-        for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) (leaf.view as TaskView).externalChange();
+        for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) (leaf.view as TaskView).externalChange(file.path);
       }
     }));
     // No files are created until the user opens this plugin.

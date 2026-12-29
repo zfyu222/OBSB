@@ -2,7 +2,7 @@ import { Component, ItemView, Menu, MarkdownRenderer, Notice, WorkspaceLeaf } fr
 import TaskPlugin, { button, ConfirmModal, el, IMPORTANCE, report, STATUS } from './main';
 import { inspector, NodeDraft } from './inspector';
 import { copyBranches, pasteBranches, archivePlan, Board, Kind, newNode, periodNodes, calendarRange, sleepPlan, TaskNode, Tree, upsert, moveTasks, deleteTasks, changeKinds } from './model';
-import { CURRENT, SavedBatch } from './store';
+import { ARCHIVE, CURRENT, SLEEP, SavedBatch } from './store';
 import { GraphCanvas } from './graph-canvas';
 import { GraphGeometry, GraphNode, layoutGraph } from './graph-layout';
 import { Camera } from './graph-viewport';
@@ -315,11 +315,12 @@ export class TaskView extends ItemView {
   }
   private async commit(edit: (board: Board) => Board, revision = this.board.revision): Promise<Board> {
     const before = this.board, next = await this.plugin.store.change(revision, edit);
-    this.history.record(before, next); this.board = next; this.syncHistoryButtons(); return next;
+    this.history.record(before, next); this.board = next; this.dirty = false; this.syncHistoryButtons(); this.updateBanner(); return next;
   }
   private async undo(redo = false): Promise<void> {
     await this.flush(); const command = this.history.peek(redo); if (!command) return;
     this.board = await this.plugin.store.change(this.board.revision, b => this.history.apply(b, command, redo)); this.history.accept(redo);
+    this.dirty = false; this.updateBanner();
     this.syncHistoryButtons();
     this.inlineId = null;
     if (this.selected && !this.board.nodes.some(n => n.id === this.selected)) this.selected = command.after[0]?.node.parent ?? null;
@@ -517,11 +518,31 @@ export class TaskView extends ItemView {
       this.graph.reveal(this.inlineId);
     });
   }
-  externalChange(): void {
+  externalChange(path?: string): void {
+    if (this.source === 'current') {
+      if (path && path !== CURRENT) return;
+      window.clearTimeout(this.changeTimer);
+      this.changeTimer = window.setTimeout(() => {
+        void (async () => {
+          if (this.closed || this.source !== 'current') return;
+          try {
+            const same = await this.plugin.store.matchesRevision(this.board.revision);
+            if (this.closed || this.source !== 'current') return;
+            this.dirty = !same;
+          } catch {
+            if (this.closed || this.source !== 'current') return;
+            this.dirty = true;
+          }
+          this.updateBanner();
+        })();
+      }, 200);
+      return;
+    }
+    if (path && !path.startsWith(`${this.source === 'archive' ? ARCHIVE : SLEEP}/`)) return;
     this.dirty = true;
     window.clearTimeout(this.changeTimer);
     this.changeTimer = window.setTimeout(() => {
-      if (this.dirty) this.updateBanner();
+      if (!this.closed && this.dirty) this.updateBanner();
     }, 200);
   }
   async reload(): Promise<void> {
