@@ -1332,16 +1332,14 @@ export class TaskView extends ItemView {
       if (node) {
         item('添加同级节点', 'list-plus', () => this.createRelative(false));
         if (node.kind === 'task') item(node.status === 'done' ? '重新打开任务' : '标记完成', 'check-square', () => this.toggleComplete(node.id));
-        const selectedNodes = ids.map(key => this.tree.byId.get(key)).filter((n): n is TaskNode => !!n);
-        const convert = async (kind: Kind): Promise<void> => {
-          try { await this.convertKinds(ids, kind); }
+        const targetKind: Kind = node.kind === 'task' ? 'area' : 'task';
+        item(targetKind === 'area' ? '转为领域' : '转为任务', targetKind === 'area' ? 'folder' : 'list-todo', async () => {
+          try { await this.convertKinds([node.id], targetKind); }
           catch (error) {
             if (this.draft && !this.draft.error) this.draft.reject(error);
             throw error;
           }
-        };
-        if (selectedNodes.some(n => n.kind === 'task')) item('转为领域', 'folder', () => convert('area'));
-        if (selectedNodes.some(n => n.kind === 'area')) item('转为任务', 'list-todo', () => convert('task'));
+        });
         if (this.mode === 'map') item('重命名', 'pencil', () => this.beginTitle());
       }
     }

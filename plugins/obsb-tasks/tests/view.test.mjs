@@ -971,7 +971,7 @@ test('hierarchical list renders tree connectors, collapse state, live area count
   } finally { await view.onClose(); view.contentEl.remove(); }
 });
 
-test('context menu converts single or multi-selected nodes between task and area, with undo and clear rejection notice', async () => {
+test('context menu converts only the right-clicked node between task and area, with undo and clear rejection notice', async () => {
   const { view, plugin, area } = await setup();
   const openMenu = id => {
     const card = view.stage.querySelector(`[data-node-id="${id}"]`);
@@ -991,19 +991,38 @@ test('context menu converts single or multi-selected nodes between task and area
     assert.equal(items.has('转为任务'), false);
     items.get('转为领域').run(); await view.actions; await tick();
     assert.equal((await plugin.store.load()).nodes.find(n => n.id === task1.id).kind, 'area');
+    await view.undo();
+    assert.equal((await plugin.store.load()).nodes.find(n => n.id === task1.id).kind, 'task');
 
-    // Now task1 is an area: menu shows only 转为任务; converting back works.
-    items = openMenu(task1.id);
+    // Area menu shows only 转为任务; converting and undoing works.
+    items = openMenu(area.id);
     assert.ok(items.has('转为任务'));
     assert.equal(items.has('转为领域'), false);
     items.get('转为任务').run(); await view.actions; await tick();
-    assert.equal((await plugin.store.load()).nodes.find(n => n.id === task1.id).kind, 'task');
+    assert.equal((await plugin.store.load()).nodes.find(n => n.id === area.id).kind, 'task');
+    await view.undo();
+    assert.equal((await plugin.store.load()).nodes.find(n => n.id === area.id).kind, 'area');
 
-    // Move task2 under task1; converting task2 alone to area fails with clear notice & top alert.
+    // Even when multiple nodes are selected, right-click menu only targets the right-clicked node.
+    await view.selectMany([area.id, task1.id, task2.id], task1.id);
+    items = openMenu(task1.id);
+    assert.ok(items.has('转为领域'));
+    assert.equal(items.has('转为任务'), false);
+    items.get('转为领域').run(); await view.actions; await tick();
+    let saved = await plugin.store.load();
+    assert.equal(saved.nodes.find(n => n.id === task1.id).kind, 'area');
+    assert.equal(saved.nodes.find(n => n.id === task2.id).kind, 'task');
+    assert.equal(saved.nodes.find(n => n.id === area.id).kind, 'area');
+    await view.undo();
+
+    // Move task2 under task1; even if both are selected, right-clicking task2 only tries task2 and fails with notice.
     await view.move([task2.id], task1.id, 'child');
+    await view.selectMany([task1.id, task2.id], task2.id);
     const noticesBefore = Notice.messages.length;
     openMenu(task2.id).get('转为领域').run(); await view.actions; await tick();
-    assert.equal((await plugin.store.load()).nodes.find(n => n.id === task2.id).kind, 'task');
+    saved = await plugin.store.load();
+    assert.equal(saved.nodes.find(n => n.id === task1.id).kind, 'task');
+    assert.equal(saved.nodes.find(n => n.id === task2.id).kind, 'task');
     assert.equal(Notice.messages.length, noticesBefore + 1);
     assert.match(Notice.messages.at(-1), /任务下不能挂领域.*父节点「任务1」仍是任务/);
     const alertBox = view.contentEl.querySelector('.obsb-prop-alert');
@@ -1011,27 +1030,7 @@ test('context menu converts single or multi-selected nodes between task and area
     assert.match(alertBox.textContent, /父节点「任务1」仍是任务/);
     assert.equal(view.draft.dirty, false);
 
-    // Multi-select parent & child tasks: convert together via context menu and undo atomically.
-    await view.selectMany([task1.id, task2.id], task2.id);
-    items = openMenu(task2.id);
-    assert.ok(items.has('转为领域'));
-    assert.equal(items.has('转为任务'), false);
-    items.get('转为领域').run(); await view.actions; await tick();
-    let saved = await plugin.store.load();
-    assert.equal(saved.nodes.find(n => n.id === task1.id).kind, 'area');
-    assert.equal(saved.nodes.find(n => n.id === task2.id).kind, 'area');
-    await view.undo();
-    saved = await plugin.store.load();
-    assert.equal(saved.nodes.find(n => n.id === task1.id).kind, 'task');
-    assert.equal(saved.nodes.find(n => n.id === task2.id).kind, 'task');
-
-    // Mixed selection (area + task) offers both conversion items.
-    await view.selectMany([area.id, task1.id], task1.id);
-    items = openMenu(task1.id);
-    assert.ok(items.has('转为领域'));
-    assert.ok(items.has('转为任务'));
-
-    // List mode supports right-click conversion as well.
+    // List mode supports right-click single-node conversion as well.
     view.mode = 'list'; view.draw();
     await view.select(task1.id);
     openMenu(task1.id).get('转为领域').run(); await view.actions; await tick();
