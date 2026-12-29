@@ -9,6 +9,27 @@ type Binding = { url: string; name: string; owner: string; device?: string; sour
 type Identity = { id: string; name: string; device: string; developer: boolean };
 type Device = { id: string; label: string; expires: number };
 export type Agent = { agent: string; models: string[]; version: string; ready?: boolean };
+export type NightlyScheduleKind = 'daily' | 'weekdays' | 'weekly';
+export type NightlySchedule = {
+  enabled: boolean;
+  schedule: NightlyScheduleKind;
+  time: string;
+  weekdays: number[];
+  timezone: string;
+  nextRunAt: number | null;
+  lastRunAt: number | null;
+  lastStatus: 'success' | 'no_changes' | 'failed' | 'skipped' | null;
+  lastSummary: string;
+  lastLog: string;
+  running: boolean;
+};
+export type NightlySchedulePatch = {
+  enabled?: boolean;
+  schedule?: NightlyScheduleKind;
+  time?: string;
+  weekdays?: number[];
+  timezone?: string;
+};
 type Turn = { requestId: string; chatId?: string; question: string; agent: string; model: string };
 type Reply = { chatId: string; text: string; cached: number | null; resumed: boolean };
 const locationKey = 'obsb-chat-server-v1';
@@ -382,6 +403,9 @@ export class ServerAccount {
   }
   reminders(change?: Record<string, unknown>) {
     return this.call<{ serverTime: number; reminders: unknown[]; due: unknown[]; created?: unknown }>('reminders', change);
+  }
+  nightlySchedule(change?: NightlySchedulePatch) {
+    return this.call<NightlySchedule>('nightly/schedule', change);
   }
 }
 

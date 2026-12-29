@@ -6,7 +6,7 @@ import { copyMessage } from './clipboard';
 import { CaptureModal, captureUri, type CaptureState } from './capture';
 import { avoidChatOverlays } from './mobile-layout';
 import { closeLocalWorkers, desktopCore, names, onCoreChange, restoreCore, type LocalAgent, type ChatState } from './local';
-import { AccountModal, ServerAccount, ServerError, type Agent } from './server';
+import { AccountModal, ServerAccount, ServerError, type Agent, type NightlySchedule, type NightlyScheduleKind, type NightlySchedulePatch } from './server';
 import { provisionSync } from './livesync';
 import { Preferences, shortcuts, type Shortcut } from './preferences';
 import { Bookmarks } from './bookmarks';
@@ -1930,6 +1930,114 @@ class ChatSettings extends PluginSettingTab {
         }));
       }
     }
+    this.containerEl.createEl('h3', { text: '定时完整记忆整理' });
+    this.containerEl.createEl('p', { text: '开启后由 OBSB 服务器按计划在隔离工作区自动执行完整记忆整理并生成整理日志，默认关闭；手动 /run-nightly 随时可用。' });
+    const nightlyBox = this.containerEl.createDiv();
+    const renderNightlySection = (state?: NightlySchedule, message?: string, busy = false) => {
+      if (!nightlyBox.isConnected) return;
+      nightlyBox.empty();
+      if (!this.plugin.account.loggedIn) {
+        new Setting(nightlyBox).setName('定时整理开关').setDesc('请先在「账号与设备」中登录 OBSB 服务器。');
+        return;
+      }
+      if (!state) {
+        const pending = new Setting(nightlyBox).setName('定时整理开关').setDesc(message || '正在读取服务器配置…');
+        if (!busy) {
+          pending.addButton(button => button.setButtonText('重试').onClick(() => { void loadNightly(); }));
+        }
+        return;
+      }
+      const freqLabels: Record<NightlyScheduleKind, string> = { daily: '每天', weekdays: '工作日（周一至周五）', weekly: '每周' };
+      const weekdayLabels: Record<string, string> = { '0': '周日', '1': '周一', '2': '周二', '3': '周三', '4': '周四', '5': '周五', '6': '周六' };
+      const describeStatus = () => {
+        const parts: string[] = [];
+        if (state.running) parts.push('当前正在执行完整记忆整理');
+        else if (state.enabled && state.nextRunAt) parts.push('下次计划 ' + new Date(state.nextRunAt).toLocaleString());
+        else if (state.enabled) parts.push('已开启');
+        else parts.push('已关闭');
+        if (state.lastRunAt) {
+          parts.push('上次 ' + new Date(state.lastRunAt).toLocaleString() + (state.lastSummary ? ' · ' + state.lastSummary : ''));
+        }
+        return parts.join('；');
+      };
+      const localTz = (() => {
+        try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'; }
+        catch { return 'Asia/Shanghai'; }
+      })();
+      const saveNightly = async (patch: NightlySchedulePatch) => {
+        renderNightlySection(state, undefined, true);
+        try {
+          const next = await this.plugin.account.nightlySchedule({ timezone: state.timezone || localTz, ...patch });
+          renderNightlySection(next);
+          const toggled = typeof patch.enabled === 'boolean' && patch.enabled !== state.enabled;
+          new Notice(toggled ? (next.enabled ? '已开启定时完整记忆整理' : '已关闭定时完整记忆整理') : '已保存定时完整记忆整理配置');
+        } catch (error) {
+          const text = error instanceof ServerError && error.status === 404
+            ? '服务器版本暂不支持定时整理开关，请先更新 NAS 管理服务'
+            : (error instanceof Error ? error.message : '保存定时整理配置失败');
+          new Notice(text);
+          renderNightlySection(state);
+        }
+      };
+      const toggleRow = new Setting(nightlyBox)
+        .setName('启用定时完整记忆整理')
+        .setDesc(describeStatus())
+        .addToggle(toggle => toggle.setValue(state.enabled).setDisabled(busy).onChange(value => {
+          void saveNightly({ enabled: value, timezone: localTz });
+        }))
+        .addButton(button => button.setButtonText('刷新').setDisabled(busy).onClick(() => { void loadNightly(); }));
+      if (state.lastLog) {
+        toggleRow.addButton(button => button.setButtonText('打开整理日志').onClick(() => {
+          void this.app.workspace.openLinkText(state.lastLog, '');
+        }));
+      }
+      if (state.enabled) {
+        new Setting(nightlyBox).setName('整理频率')
+          .setDesc('按当前时区（' + (state.timezone || localTz) + '）计划运行。')
+          .addDropdown(dropdown => dropdown
+            .addOptions(freqLabels)
+            .setValue(state.schedule)
+            .setDisabled(busy)
+            .onChange(value => {
+              const schedule = value as NightlyScheduleKind;
+              void saveNightly({ schedule, weekdays: schedule === 'weekly' ? (state.weekdays.length ? state.weekdays : [0]) : state.weekdays });
+            }));
+        if (state.schedule === 'weekly') {
+          new Setting(nightlyBox).setName('每周运行日')
+            .addDropdown(dropdown => dropdown
+              .addOptions(weekdayLabels)
+              .setValue(String(state.weekdays[0] ?? 0))
+              .setDisabled(busy)
+              .onChange(value => { void saveNightly({ weekdays: [Number(value)] }); }));
+        }
+        new Setting(nightlyBox).setName('执行时间')
+          .setDesc('建议设在夜间空闲时段（如 03:00），若当时正在对话或同步会自动等待空闲后再执行。')
+          .addText(text => {
+            text.inputEl.type = 'time';
+            text.setValue(state.time).setDisabled(busy);
+            text.inputEl.addEventListener('change', () => {
+              const value = text.getValue().trim();
+              if (/^([01]\d|2[0-3]):[0-5]\d$/.test(value) && value !== state.time) {
+                void saveNightly({ time: value });
+              }
+            });
+          });
+      }
+    };
+    const loadNightly = async () => {
+      if (!this.plugin.account.loggedIn) { renderNightlySection(); return; }
+      renderNightlySection(undefined, '正在读取服务器配置…', true);
+      try {
+        const state = await this.plugin.account.nightlySchedule();
+        renderNightlySection(state);
+      } catch (error) {
+        const text = error instanceof ServerError && error.status === 404
+          ? '当前服务器版本暂不支持定时整理开关，请管理员更新 NAS 管理服务。'
+          : (error instanceof Error ? error.message : '无法读取定时整理配置');
+        renderNightlySection(undefined, text, false);
+      }
+    };
+    void loadNightly();
     this.containerEl.createEl('h3', { text: '个人 Skills' });
     this.unsubscribeSkills?.();
     if (Platform.isMobile) {

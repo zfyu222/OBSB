@@ -657,7 +657,8 @@ test('管理员包含开发者资格，概况仅显示授权字段，撤权即�
   const rows = (await request('admin/accounts', token)).data;
   assert.deepEqual(rows[0], { id:alice.id, name: 'alice', role: 'developer', self: false, devices: 1, sync: false,
     status: 'active', changed: null, deviceList: store.devices(alice.id).map(d => ({...d})),
-    usage: [{ agent: 'codex', model: 'one', metric: 'input', total: 1 }] });
+    usage: [{ agent: 'codex', model: 'one', metric: 'input', total: 1 }],
+    nightly: { ...store.nightlySchedule(alice.id), running: false } });
   assert.deepEqual(rows[1].usage, []);
   assert.equal(rows[1].role, 'admin');
   assert.equal(rows[1].self, true);

@@ -48,19 +48,36 @@ export class Setting {
     };
     cb(btn); return this;
   }
+  addToggle(cb) {
+    const el = this.controlEl.createEl('input');
+    el.type = 'checkbox';
+    const toggle = {
+      toggleEl: el,
+      setValue: v => { el.checked = !!v; return toggle; },
+      setDisabled: value => { el.disabled = !!value; return toggle; },
+      onChange: handler => { el.addEventListener('change', () => handler(el.checked)); return toggle; }
+    };
+    cb(toggle); return this;
+  }
   addDropdown(cb) {
     const el = this.controlEl.createEl('select');
     const dd = {
       selectEl: el,
       addOptions: opts => { for (const [k, v] of Object.entries(opts)) el.createEl('option', { value: k, text: v }); return dd; },
       setValue: v => { el.value = v; return dd; },
+      setDisabled: value => { el.disabled = !!value; return dd; },
       onChange: handler => { el.addEventListener('change', () => handler(el.value)); return dd; }
     };
     cb(dd); return this;
   }
   addText(cb) {
     const el = this.controlEl.createEl('input');
-    const text = { inputEl: el, setValue: v => { el.value = v; return text; } };
+    const text = {
+      inputEl: el,
+      setValue: v => { el.value = v; return text; },
+      getValue: () => el.value,
+      setDisabled: value => { el.disabled = !!value; return text; }
+    };
     cb(text); return this;
   }
 }

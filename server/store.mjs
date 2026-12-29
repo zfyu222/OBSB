@@ -58,7 +58,8 @@ export function openStore(directory) {
     'CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id),label TEXT NOT NULL,digest TEXT UNIQUE NOT NULL,expires INTEGER NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,state TEXT NOT NULL,updated INTEGER NOT NULL);' +
     'CREATE TABLE IF NOT EXISTS reminders(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,data TEXT NOT NULL,next_run INTEGER,snoozed_until INTEGER,updated INTEGER NOT NULL);' +
-    'CREATE TABLE IF NOT EXISTS reminder_seeds(owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,seed_key TEXT NOT NULL,seeded_at INTEGER NOT NULL,PRIMARY KEY(owner,seed_key));');
+    'CREATE TABLE IF NOT EXISTS reminder_seeds(owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,seed_key TEXT NOT NULL,seeded_at INTEGER NOT NULL,PRIMARY KEY(owner,seed_key));' +
+    'CREATE TABLE IF NOT EXISTS nightly_schedules(owner TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,enabled INTEGER NOT NULL,schedule TEXT NOT NULL,time TEXT NOT NULL,weekdays TEXT NOT NULL,timezone TEXT NOT NULL,next_run INTEGER,last_run INTEGER,last_status TEXT,last_summary TEXT,last_log TEXT,updated INTEGER NOT NULL);');
   // Preserve legacy IDs and cursors before retiring device-scoped storage.
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -71,7 +72,8 @@ export function openStore(directory) {
     db.exec('CREATE INDEX IF NOT EXISTS chats_by_owner ON chats(owner,updated DESC);' +
       'CREATE INDEX IF NOT EXISTS reminders_by_owner ON reminders(owner,updated DESC);' +
       'CREATE INDEX IF NOT EXISTS reminders_by_next ON reminders(next_run) WHERE next_run IS NOT NULL;' +
-      'CREATE INDEX IF NOT EXISTS reminders_by_snooze ON reminders(snoozed_until) WHERE snoozed_until IS NOT NULL; COMMIT');
+      'CREATE INDEX IF NOT EXISTS reminders_by_snooze ON reminders(snoozed_until) WHERE snoozed_until IS NOT NULL;' +
+      'CREATE INDEX IF NOT EXISTS nightly_schedules_by_next ON nightly_schedules(next_run) WHERE enabled=1 AND next_run IS NOT NULL; COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     db.close();
@@ -156,7 +158,7 @@ export function openStore(directory) {
         if (state === 'purged') {
           // Only the OBSB identity and application state. Vaults and backups are keyed by
           // immutable UUID and must never be assigned to a replacement with the same name.
-          for (const table of ['pending_sync', 'administrators', 'preferences', 'bookmarks', 'user_plugins', 'reminders', 'reminder_seeds', 'sync_origins', 'usage_totals', 'account_holds']) {
+          for (const table of ['pending_sync', 'administrators', 'preferences', 'bookmarks', 'user_plugins', 'reminders', 'reminder_seeds', 'nightly_schedules', 'sync_origins', 'usage_totals', 'account_holds']) {
             db.prepare('DELETE FROM ' + table + ' WHERE owner=?').run(id);
           }
           db.prepare('DELETE FROM users WHERE id=?').run(id);
@@ -359,6 +361,84 @@ export function openStore(directory) {
     },
     ensureDefaultReminders: seedDefaultReminders,
     deleteReminder: (owner, id) => db.prepare('DELETE FROM reminders WHERE owner=? AND id=?').run(owner, id).changes === 1,
+    nightlySchedule(owner) {
+      const row = db.prepare('SELECT owner,enabled,schedule,time,weekdays,timezone,next_run,last_run,last_status,last_summary,last_log,updated FROM nightly_schedules WHERE owner=?').get(owner);
+      if (!row) {
+        return {
+          enabled: false,
+          schedule: 'daily',
+          time: '03:00',
+          weekdays: [0],
+          timezone: DEFAULT_TIMEZONE,
+          nextRunAt: null,
+          lastRunAt: null,
+          lastStatus: null,
+          lastSummary: '',
+          lastLog: '',
+          updatedAt: 0
+        };
+      }
+      return {
+        enabled: !!row.enabled,
+        schedule: row.schedule,
+        time: row.time,
+        weekdays: JSON.parse(row.weekdays),
+        timezone: row.timezone,
+        nextRunAt: row.next_run ?? null,
+        lastRunAt: row.last_run ?? null,
+        lastStatus: row.last_status ?? null,
+        lastSummary: row.last_summary ?? '',
+        lastLog: row.last_log ?? '',
+        updatedAt: row.updated
+      };
+    },
+    saveNightlySchedule(owner, config, now = Date.now()) {
+      const enabled = config.enabled ? 1 : 0;
+      const nextRun = enabled && config.nextRunAt !== null ? config.nextRunAt : null;
+      db.prepare(`INSERT INTO nightly_schedules(owner,enabled,schedule,time,weekdays,timezone,next_run,last_run,last_status,last_summary,last_log,updated)
+        VALUES(?,?,?,?,?,?,?,NULL,NULL,'','',?)
+        ON CONFLICT(owner) DO UPDATE SET
+          enabled=excluded.enabled,
+          schedule=excluded.schedule,
+          time=excluded.time,
+          weekdays=excluded.weekdays,
+          timezone=excluded.timezone,
+          next_run=excluded.next_run,
+          updated=excluded.updated`)
+        .run(owner, enabled, config.schedule, config.time, JSON.stringify(config.weekdays), config.timezone, nextRun, now);
+      return this.nightlySchedule(owner);
+    },
+    dueNightlySchedules(now = Date.now()) {
+      return db.prepare(`SELECT s.owner,s.enabled,s.schedule,s.time,s.weekdays,s.timezone,s.next_run
+        FROM nightly_schedules s
+        JOIN users u ON u.id=s.owner
+        WHERE s.enabled=1 AND s.next_run IS NOT NULL AND s.next_run<=?
+          AND NOT EXISTS(SELECT 1 FROM account_holds h WHERE h.owner=s.owner)
+        ORDER BY s.next_run ASC`).all(now).map(row => ({
+          owner: row.owner,
+          enabled: true,
+          schedule: row.schedule,
+          time: row.time,
+          weekdays: JSON.parse(row.weekdays),
+          timezone: row.timezone,
+          nextRunAt: row.next_run
+        }));
+    },
+    claimNightlySchedule(owner, expectedNextRun, nextRunAt, now = Date.now()) {
+      return db.prepare('UPDATE nightly_schedules SET next_run=?,updated=? WHERE owner=? AND enabled=1 AND next_run=?')
+        .run(nextRunAt, now, owner, expectedNextRun).changes === 1;
+    },
+    recordNightlyRun(owner, { status: runStatus, summary = '', log = '', at = Date.now() }) {
+      db.prepare(`INSERT INTO nightly_schedules(owner,enabled,schedule,time,weekdays,timezone,next_run,last_run,last_status,last_summary,last_log,updated)
+        VALUES(?,0,'daily','03:00','[0]',?,NULL,?,?,?,?,?)
+        ON CONFLICT(owner) DO UPDATE SET
+          last_run=excluded.last_run,
+          last_status=excluded.last_status,
+          last_summary=excluded.last_summary,
+          last_log=excluded.last_log,
+          updated=excluded.updated`)
+        .run(owner, DEFAULT_TIMEZONE, at, runStatus, String(summary).slice(0, 500), String(log).slice(0, 260), at);
+    },
     flushDueReminders(now = Date.now(), owner = undefined) {
       const rows = owner
         ? db.prepare('SELECT id,owner,data FROM reminders WHERE owner=? AND ((next_run IS NOT NULL AND next_run<=?) OR (snoozed_until IS NOT NULL AND snoozed_until<=?))').all(owner, now, now)

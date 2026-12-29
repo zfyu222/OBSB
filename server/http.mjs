@@ -5,7 +5,7 @@ import { validName, validRole, validId, validNewPassword, personalSkills } from 
 import { skillName, skillHash, skillText } from './skills.mjs';
 import { signup } from './signup.mjs';
 import { liveSync } from './livesync.mjs';
-import { runNightly, nightlyText } from './nightly.mjs';
+import { runNightly, nightlyText, nightlyLogPath, validateNightlyScheduleInput } from './nightly.mjs';
 import { installer, releaseStore } from './releases.mjs';
 import {
   DEFAULT_TIMEZONE,
@@ -122,12 +122,116 @@ export function createApi(store, runner, syncPort, syncHost, install) {
     logins++; attempts++;
   }
   let lastReminderTick = 0;
+  let lastNightlyTick = 0;
+  let nightlyTickBusy = false;
+  const nightlyRunning = ownerId => tasks(ownerId).some(t => t.nightly);
+  const pickNightlyAgent = async ownerId => {
+    const list = runner.agentsFor ? await runner.agentsFor(ownerId) : typeof runner.agents === 'function' ? await runner.agents() : (runner.agents ?? []);
+    return list.find(item => item && item.ready !== false) ?? null;
+  };
+  const runDueNightly = async (now = Date.now()) => {
+    if (nightlyTickBusy || typeof store.dueNightlySchedules !== 'function') return 0;
+    nightlyTickBusy = true;
+    let started = 0;
+    try {
+      const due = store.dueNightlySchedules(now);
+      for (const item of due) {
+        const ownerId = item.owner;
+        if (store.status(ownerId) !== 'active') continue;
+        if (onboarding.busy(ownerId) || store.pendingSync(ownerId)) continue;
+        const following = computeNextRun({ ...item, enabled: true }, Math.max(now, item.nextRunAt));
+        if (tasks(ownerId).length > 0) {
+          // Wait for active chat/maintenance to finish unless overdue by more than 2 hours.
+          if (now - item.nextRunAt >= 2 * 3600_000) {
+            if (store.claimNightlySchedule(ownerId, item.nextRunAt, following, now)) {
+              store.recordNightlyRun(ownerId, {
+                status: 'skipped',
+                summary: '计划时间段内知识库正忙，已跳过本次定时整理',
+                log: '',
+                at: now
+              });
+            }
+          }
+          continue;
+        }
+        let selected = null;
+        try { selected = await pickNightlyAgent(ownerId); } catch { selected = null; }
+        if (!selected) {
+          if (store.claimNightlySchedule(ownerId, item.nextRunAt, following, now)) {
+            store.recordNightlyRun(ownerId, {
+              status: 'failed',
+              summary: '服务器 Agent 尚未配置或未登录，无法执行定时整理',
+              log: '',
+              at: now
+            });
+          }
+          continue;
+        }
+        if (store.status(ownerId) !== 'active' || onboarding.busy(ownerId) || store.pendingSync(ownerId) || tasks(ownerId).length > 0) {
+          continue;
+        }
+        if (!store.claimNightlySchedule(ownerId, item.nextRunAt, following, now)) continue;
+        started++;
+        const controller = new AbortController();
+        const { signal } = controller;
+        const finish = start(ownerId, {
+          controller,
+          token: null,
+          device: 'scheduled-nightly',
+          requestId: randomUUID(),
+          key: 'scheduled-nightly',
+          exclusive: true,
+          nightly: true,
+          slot: 0
+        });
+        void (async () => {
+          let runStatus = 'failed';
+          let summary = '整理服务异常，请检查服务器环境和整理日志。';
+          let log = '';
+          try {
+            const result = await runNightly({
+              root: store.root,
+              owner: ownerId,
+              runner,
+              agent: selected.agent,
+              model: '',
+              signal,
+              onUsage: usage => store.accountUsage(ownerId, selected.agent, '', usage),
+              check: async () => {
+                const conflicts = await sync.conflicts(ownerId, signal);
+                if (store.status(ownerId) !== 'active') controller.abort();
+                return conflicts;
+              }
+            });
+            runStatus = result.status === 'success' || result.status === 'no_changes' ? result.status : 'failed';
+            summary = nightlyText(result);
+            log = nightlyLogPath(result);
+          } catch { /* Never expose process output or local paths. */ }
+          finally {
+            try {
+              if (store.status(ownerId) === 'active') {
+                store.recordNightlyRun(ownerId, { status: runStatus, summary, log, at: Date.now() });
+              }
+            } catch { /* ignore if account purged concurrently */ }
+            finish();
+          }
+        })();
+      }
+    } finally {
+      nightlyTickBusy = false;
+    }
+    return started;
+  };
   const expire = setInterval(() => {
     sync.check();
     const tickNow = Date.now();
     if (tickNow - lastReminderTick >= 15000) {
       lastReminderTick = tickNow;
       try { store.flushDueReminders(tickNow); } catch { /* retry on next tick */ }
+    }
+    if (tickNow - lastNightlyTick >= 30000) {
+      lastNightlyTick = tickNow;
+      void runDueNightly(tickNow).catch(() => { /* retry on next tick */ });
     }
     for (const [key, session] of sessions) if (session.expires <= Date.now() || !store.isAdmin(session.owner)) sessions.delete(key);
     for (const [device, job] of previews) if (job.until < Date.now()) previews.delete(device);
@@ -140,8 +244,8 @@ export function createApi(store, runner, syncPort, syncHost, install) {
     for (const [device, stop] of earlyStops) {
       if (stop.until < Date.now()) earlyStops.delete(device);
     }
-    for (const group of active.values()) for (const task of group) {
-      if (!store.auth(task.token)) {
+    for (const [ownerId, group] of active) for (const task of group) {
+      if (task.token ? !store.auth(task.token) : store.status(ownerId) !== 'active') {
         task.controller.abort();
         task.wake?.();
       }
@@ -247,10 +351,12 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
         return send(res, 200, store.accounts().map(row => ({
           id: row.id, name: row.name, role: row.role, self: row.id === owner, devices: row.devices,
           status: row.status, changed: row.changed, deviceList: store.devices(row.id),
-          sync: !store.pendingSync(row.id) && sync.configured(row.id), usage: store.usage(row.id), ...onboarding.summary(row.id)
+          sync: !store.pendingSync(row.id) && sync.configured(row.id), usage: store.usage(row.id),
+          nightly: { ...store.nightlySchedule(row.id), running: nightlyRunning(row.id) },
+          ...onboarding.summary(row.id)
         })));
       }
-      const data = await body(req, ['action', 'name', 'role', 'id', 'confirm', 'password', 'device', 'next']);
+      const data = await body(req, ['action', 'name', 'role', 'id', 'confirm', 'password', 'device', 'next', 'enabled', 'schedule', 'time', 'weekdays', 'timezone']);
       authorize();
       check(validName(data.name));
       const fields = (...keys) => check(Object.keys(data).every(k => ['action','name',...keys].includes(k)));
@@ -267,7 +373,7 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
         }
       }
       const { id, name, action } = data;
-      check(['sync', 'role', 'disable', 'enable', 'delete', 'restore', 'purge', 'pause', 'revoke', 'reset-password'].includes(action));
+      check(['sync', 'role', 'disable', 'enable', 'delete', 'restore', 'purge', 'pause', 'revoke', 'reset-password', 'nightly'].includes(action));
       let target;
       try { target = store.owner(name); } catch { throw new HttpError(404, '账号不存在'); }
       check(validId(id) && target === id, 409, '账号已变化，请刷新后重试');
@@ -301,6 +407,16 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
         check(install, 503, '当前部署未启用自动同步');
         check(onboarding.prepare(data.name), 409, '账号正在处理其他任务');
         return send(res, 202, { state: 'starting' });
+      }
+      if (action === 'nightly') {
+        fields('id', 'enabled', 'schedule', 'time', 'weekdays', 'timezone');
+        check(state === 'active', 409, '请先启用账号');
+        const current = store.nightlySchedule(id);
+        const now = Date.now();
+        const validated = validateNightlyScheduleInput(data, { fallback: current, now });
+        check(!validated.error, 400, validated.error);
+        const saved = store.saveNightlySchedule(id, validated.value, now);
+        return send(res, 200, { ...saved, running: nightlyRunning(id) });
       }
       check(id !== owner, 400, '不能修改自己的角色、停用或删除自己的账号');
       if (action !== 'role') {
@@ -366,6 +482,19 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
       const job = nightly.get(device);
       check(job, 404, '未找到本设备整理任务');
       return send(res, 200, job.result);
+    }
+    if (route === 'GET /v1/nightly/schedule') {
+      return send(res, 200, { ...store.nightlySchedule(id), running: nightlyRunning(id) });
+    }
+    if (route === 'POST /v1/nightly/schedule') {
+      const data = await body(req, ['enabled', 'schedule', 'time', 'weekdays', 'timezone']);
+      check(store.auth(token), 401, '请重新登录');
+      const current = store.nightlySchedule(id);
+      const now = Date.now();
+      const validated = validateNightlyScheduleInput(data, { fallback: current, now });
+      check(!validated.error, 400, validated.error);
+      const saved = store.saveNightlySchedule(id, validated.value, now);
+      return send(res, 200, { ...saved, running: nightlyRunning(id) });
     }
     if (route === 'GET /v1/skills' || route === 'POST /v1/skills') {
       const data = req.method === 'POST' ? await body(req, ['name', 'base', 'content']) : null;
@@ -672,11 +801,13 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
       if (previous?.result.requestId === requestId) return send(res, 200, previous.result);
       const job = { result: { requestId, chatId: key, running: true }, until: Infinity };
       nightly.set(device, job);
-      const finish = start(id, { controller, token, device, requestId, key, exclusive, slot });
+      const finish = start(id, { controller, token, device, requestId, key, exclusive, nightly: true, slot });
       // Mobile and reverse proxies may disconnect long before the CLI exits.
       // Keep the job server-side. Only its originating device can poll or stop it.
       void (async () => {
         let text = '整理服务异常，请检查服务器环境和整理日志。';
+        let runStatus = 'failed';
+        let log = '';
         try {
           const result = await runNightly({ root: store.root, owner: id, runner, agent, model, signal,
             onUsage: usage => store.accountUsage(id, agent, model, usage),
@@ -686,9 +817,16 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
               return conflicts;
             } });
           text = nightlyText(result);
+          runStatus = result.status === 'success' || result.status === 'no_changes' ? result.status : 'failed';
+          log = nightlyLogPath(result);
           if (store.auth(token) && !chatId) store.save(id, key, chat);
         } catch { /* Never return process output or local paths. */ }
         finally {
+          try {
+            if (store.status(id) === 'active') {
+              store.recordNightlyRun(id, { status: runStatus, summary: text, log, at: Date.now() });
+            }
+          } catch { /* ignore */ }
           job.until = Date.now() + 3600000;
           job.result = { requestId, chatId: key, running: false, text, cached: null, resumed: false };
           finish();
@@ -817,6 +955,7 @@ ${(await releases.bootstrap(true).catch(() => null)) ? '<details><summary>管家
     });
   });
   server.once('close', () => { clearInterval(expire); void runner.close?.(); });
+  server.runDueNightly = runDueNightly;
   server.cancelAll = () => {
     sessions.clear(); sync.cancel();
     completedTurns.clear();

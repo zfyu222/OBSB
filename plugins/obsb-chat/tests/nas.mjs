@@ -890,3 +890,54 @@ test('自然语言对话要求设置周期提醒时，AI 输出 obsb-reminder �
   assert.equal(periodRow.intervalMinutes, 40320);
   assert.equal(periodRow.date, '2027-01-23');
 });
+
+test('设置页定时完整记忆整理开关可读取并跨设备持久化到服务端', async t => {
+  const { device, store, alice } = await environment(t);
+  const d = await device();
+  await d.login();
+
+  // 初始通过接口查询为关闭
+  const initial = await d.plugin.account.nightlySchedule();
+  assert.equal(initial.enabled, false);
+  assert.equal(initial.schedule, 'daily');
+  assert.equal(initial.time, '03:00');
+
+  // 渲染设置页并等待异步拉取定时整理状态
+  d.plugin.app.plugins = { manifests: {}, plugins: {} };
+  document.body.append(d.plugin.settingTab.containerEl);
+  d.plugin.settingTab.display();
+  for (let i = 0; i < 40; i++) {
+    if (d.plugin.settingTab.containerEl.textContent.includes('启用定时完整记忆整理')) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const settingsEl = d.plugin.settingTab.containerEl;
+  const toggleRow = [...settingsEl.querySelectorAll('.setting-item')].find(el => el.textContent.includes('启用定时完整记忆整理'));
+  assert.ok(toggleRow);
+  const checkbox = toggleRow.querySelector('input[type="checkbox"]');
+  assert.ok(checkbox);
+  assert.equal(checkbox.checked, false);
+
+  // 开启开关
+  checkbox.checked = true;
+  checkbox.dispatchEvent(new window.Event('change'));
+  for (let i = 0; i < 40; i++) {
+    if (store.nightlySchedule(alice.id).enabled === true) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(store.nightlySchedule(alice.id).enabled, true);
+  assert.ok(store.nightlySchedule(alice.id).nextRunAt > Date.now());
+
+  // 切换为每周并关闭
+  await d.plugin.account.nightlySchedule({ schedule: 'weekly', time: '02:30', weekdays: [0] });
+  let saved = store.nightlySchedule(alice.id);
+  assert.equal(saved.schedule, 'weekly');
+  assert.equal(saved.time, '02:30');
+  assert.deepEqual(saved.weekdays, [0]);
+
+  await d.plugin.account.nightlySchedule({ enabled: false });
+  saved = store.nightlySchedule(alice.id);
+  assert.equal(saved.enabled, false);
+  assert.equal(saved.nextRunAt, null);
+  d.plugin.settingTab.hide();
+  d.plugin.settingTab.containerEl.remove();
+});

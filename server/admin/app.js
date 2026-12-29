@@ -335,6 +335,21 @@
           });
         };
       }
+      if (row.status === 'active') {
+        const cfg = row.nightly || { enabled: false, schedule: 'daily', time: '03:00', weekdays: [0] };
+        const freq = { daily: '每天', weekdays: '工作日', weekly: '每周' }[cfg.schedule] || '每天';
+        const toggleNightly = node(buttons, 'button', cfg.enabled ? '关闭定时整理' : '开启定时整理');
+        toggleNightly.onclick = () => action(toggleNightly, async () => {
+          await change(row, 'nightly', { enabled: !cfg.enabled });
+          await accounts(row.name);
+          notice('已' + (cfg.enabled ? '关闭' : '开启') + '「' + row.name + '」的定时完整记忆整理。');
+        });
+        const nightlyInfo = cfg.enabled
+          ? '定时整理：已开启（' + freq + ' ' + cfg.time + (cfg.running ? ' · 运行中' : '') + '）'
+          : '定时整理：未开启' + (cfg.running ? '（当前运行中）' : '');
+        const lastInfo = cfg.lastRunAt ? ' · 上次 ' + new Date(cfg.lastRunAt).toLocaleString() + (cfg.lastSummary ? ' · ' + cfg.lastSummary : '') : '';
+        node(body, 'p', nightlyInfo + lastInfo);
+      }
       if (row.status === 'active') devices(body, row);
       node(body, 'h3', '累计用量（token）');
       if (!row.usage.length) node(body, 'small', '暂无用量记录');
