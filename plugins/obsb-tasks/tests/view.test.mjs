@@ -888,3 +888,80 @@ test('custom dropdown menus replace native popups, support keyboard/dots/sync, a
   } finally { await view.onClose(); view.contentEl.remove(); }
   assert.equal(document.body.querySelector('.obsb-select-popover'), null, 'onClose removes open portal popover');
 });
+
+test('hierarchical list renders tree connectors, collapse state, live area counts, flat sort paths and map levels', async () => {
+  const { view, plugin } = await setup(1);
+  try {
+    const board = await plugin.store.load();
+    const areaA = { ...newNode('area'), title: '领域 A' };
+    const subA1 = { ...newNode('area', areaA.id), title: '子领域 A1' };
+    const parentTask = { ...newNode('task', subA1.id), title: '父任务', status: 'todo', deadline: '2026-12-31' };
+    const childTask = { ...newNode('task', parentTask.id), title: '子任务', status: 'todo', deadline: '2026-12-20' };
+    const rootTask = { ...newNode('task', null), title: '顶层任务', status: 'todo', deadline: '2026-12-25' };
+    await plugin.store.change(board.revision, old => ({ ...old, nodes: [areaA, subA1, parentTask, childTask, rootTask] }));
+    await view.reload();
+
+    // Map view exposes area depth levels
+    const areaACard = view.contentEl.querySelector(`.obsb-core-node[data-node-id="${areaA.id}"]`);
+    const subA1Card = view.contentEl.querySelector(`.obsb-core-node[data-node-id="${subA1.id}"]`);
+    assert.equal(areaACard.dataset.level, '1');
+    assert.equal(subA1Card.dataset.level, '2');
+
+    // Switch to hierarchical list
+    find(view.contentEl, '切换列表').click(); await tick();
+    const rows = () => [...view.contentEl.querySelectorAll('.obsb-list-row')];
+    assert.equal(rows().length, 5);
+    assert.equal(view.contentEl.querySelectorAll('.obsb-area-row').length, 2);
+    assert.equal(view.contentEl.querySelectorAll('.obsb-task-row').length, 3);
+    assert.deepEqual(rows().map(r => r.dataset.depth), ['0', '1', '2', '3', '0']);
+    assert.deepEqual(rows().map(r => r.getAttribute('aria-level')), ['1', '2', '3', '4', '1']);
+    assert.equal(rows()[0].querySelector('.obsb-area-count').textContent, '0/2');
+    assert.equal(rows()[1].querySelector('.obsb-area-count').textContent, '0/2');
+    assert.equal(rows()[2].querySelectorAll('.obsb-tree-col.is-elbow').length, 1);
+    assert.equal(rows()[3].querySelectorAll('.obsb-tree-col.has-rail').length, 0);
+    assert.equal(rows()[3].querySelectorAll('.obsb-tree-col.is-elbow.is-last').length, 1);
+
+    // Leaf task status dot toggles completion and updates ancestor area counts live
+    rows()[3].querySelector('.obsb-status-dot').click(); await tick();
+    assert.equal(rows()[3].dataset.status, 'done');
+    assert.equal(rows()[0].querySelector('.obsb-area-count').textContent, '1/2');
+    assert.equal(rows()[1].querySelector('.obsb-area-count').textContent, '1/2');
+
+    // Collapse branch & verify shared collapsed state with map and auto-expand on filter
+    rows()[1].querySelector('.obsb-row-toggle').click(); await tick();
+    assert.equal(rows().length, 3);
+    assert.match(rows()[1].querySelector('.obsb-collapsed-pill').textContent, /已收起 2/);
+    find(view.contentEl, '切换导图').click(); await tick();
+    assert.equal(find(view.contentEl, '○ 父任务'), undefined);
+    find(view.contentEl, '切换列表').click(); await tick();
+    assert.equal(rows().length, 3);
+
+    // Active filter auto-expands collapsed branch
+    const search = view.contentEl.querySelector('[aria-label="搜索任务"]');
+    inputValue(search, '子任务', false);
+    await new Promise(r => setTimeout(r, 180));
+    assert.ok(rows().some(r => r.dataset.nodeId === childTask.id));
+    assert.equal(rows().find(r => r.dataset.nodeId === areaA.id).classList.contains('is-context'), true);
+    inputValue(search, '', false);
+    await new Promise(r => setTimeout(r, 180));
+    assert.equal(rows().length, 3);
+
+    // Filter bar collapse/expand all buttons
+    view.contentEl.querySelector('[aria-label="展开全部层级"]').click(); await tick();
+    assert.equal(rows().length, 5);
+    view.contentEl.querySelector('[aria-label="收起全部层级"]').click(); await tick();
+    assert.equal(rows().length, 2);
+    view.contentEl.querySelector('[aria-label="展开全部层级"]').click(); await tick();
+    assert.equal(rows().length, 5);
+
+    // Switching sort to deadline flattens with full ancestor path and hides tree controls
+    const sortTrigger = view.contentEl.querySelector('.obsb-filterbar button[aria-label="列表排序"]');
+    sortTrigger.click(); await tick();
+    document.body.querySelector('.obsb-select-popover [data-value="deadline"]').click(); await tick();
+    assert.equal(view.contentEl.querySelector('.obsb-list-tree-controls').hidden, true);
+    assert.equal(view.contentEl.querySelectorAll('.obsb-area-row').length, 0);
+    assert.equal(view.contentEl.querySelectorAll('.obsb-task-row').length, 3);
+    assert.deepEqual(rows().map(r => r.dataset.nodeId), [childTask.id, rootTask.id, parentTask.id]);
+    assert.match(rows()[0].querySelector('.obsb-row-meta').textContent, /路径 领域 A \/ 子领域 A1 \/ 父任务/);
+  } finally { await view.onClose(); view.contentEl.remove(); }
+});

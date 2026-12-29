@@ -170,8 +170,18 @@
   color: var(--text-muted);
 }
 .obsb-tasks button.obsb-clear-date.is-dim { opacity: 0.45; }
+.obsb-list-bar-tail {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
+}
+.obsb-list-tree-controls {
+  display: inline-flex; align-items: center; gap: 2px;
+}
+.obsb-list-tree-controls[hidden] { display: none; }
+.obsb-tasks button.obsb-list-tree-btn {
+  width: 26px; min-width: 26px; height: 26px; min-height: 26px;
+}
 .obsb-list-count {
-  margin-left: auto; font-size: 12px; color: var(--text-muted);
+  font-size: 12px; color: var(--text-muted);
   font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 
@@ -243,48 +253,150 @@
 }
 .obsb-tasks button.obsb-btn-subtle:hover { background: var(--background-modifier-hover); }
 
-/* Modern virtualized list view */
+/* Modern virtualized hierarchical tree list view */
 .obsb-list-viewport {
   padding: 0;
   background: var(--background-primary);
 }
 .obsb-task-list-space { position: relative; width: 100%; min-width: 100%; }
-.obsb-tasks button.obsb-task-row {
-  position: absolute; left: 0; right: 0; width: 100%;
-  display: flex; flex-direction: column; justify-content: center; align-items: stretch; gap: 5px;
-  padding: 9px 26px 9px 18px; margin: 0;
-  border: 0; border-bottom: 1px solid color-mix(in srgb, var(--background-modifier-border) 72%, transparent);
-  border-radius: 0; box-shadow: none; text-align: left;
+.obsb-tasks .obsb-list-row {
+  --tree-line: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 32%, var(--background-modifier-border));
+  position: absolute; left: 0; right: 0; width: 100%; box-sizing: border-box;
+  display: flex; align-items: stretch;
+  padding: 0 24px 0 12px; margin: 0;
+  border: 0; border-bottom: 1px solid color-mix(in srgb, var(--background-modifier-border) 68%, transparent);
   background: var(--background-primary); color: var(--text-normal); cursor: pointer;
   transition: background-color 0.12s ease;
 }
-.obsb-tasks button.obsb-task-row:hover { background: var(--background-modifier-hover); }
-.obsb-tasks button.obsb-task-row.is-selected {
+.obsb-tasks .obsb-list-row:focus { outline: none; }
+.obsb-tasks .obsb-list-row:focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--interactive-accent);
+  z-index: 1;
+}
+.obsb-tasks .obsb-list-row:hover { background: var(--background-modifier-hover); }
+.obsb-tasks .obsb-list-row.is-context { opacity: 0.78; }
+.obsb-tasks .obsb-area-row {
+  --row-anchor-y: 21px;
+}
+.obsb-tasks .obsb-area-row[data-depth="0"] {
+  background: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 6%, var(--background-primary));
+  border-top: 1px solid color-mix(in srgb, var(--background-modifier-border) 65%, transparent);
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 65%, transparent);
+}
+.theme-dark .obsb-tasks .obsb-area-row[data-depth="0"] {
+  background: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 11%, var(--background-primary));
+}
+.obsb-tasks .obsb-area-row[data-depth="0"]:hover {
+  background: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 11%, var(--background-primary));
+}
+.theme-dark .obsb-tasks .obsb-area-row[data-depth="0"]:hover {
+  background: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 17%, var(--background-primary));
+}
+.obsb-tasks .obsb-task-row {
+  --row-anchor-y: 22px;
+}
+.obsb-tasks .obsb-list-row.is-selected {
   background: color-mix(in srgb, var(--interactive-accent) 9%, var(--background-primary));
   box-shadow: inset 3px 0 0 var(--interactive-accent);
+}
+.theme-dark .obsb-tasks .obsb-list-row.is-selected {
+  background: color-mix(in srgb, var(--interactive-accent) 16%, var(--background-primary));
+}
+
+/* Tree connector columns */
+.obsb-row-tree {
+  display: flex; flex: 0 0 auto; align-self: stretch;
+}
+.obsb-tree-col {
+  position: relative; flex: 0 0 24px; width: 24px; align-self: stretch;
+}
+.obsb-tree-col.has-rail::before,
+.obsb-tree-col.is-elbow::before {
+  content: ''; position: absolute; left: 11px; top: 0; bottom: 0; width: 1.5px;
+  background: var(--tree-line);
+}
+.obsb-tree-col.is-elbow.is-last::before {
+  bottom: auto; height: calc(var(--row-anchor-y, 21px) - 3px);
+}
+.obsb-tree-col.is-elbow::after {
+  content: ''; position: absolute; left: 11px; top: var(--row-anchor-y, 21px);
+  width: 12px; height: 1.5px; background: var(--tree-line);
+}
+.obsb-tree-col.is-elbow.is-last::after {
+  top: calc(var(--row-anchor-y, 21px) - 4px);
+  width: 12px; height: 5px; background: transparent; box-sizing: border-box;
+  border-left: 1.5px solid var(--tree-line);
+  border-bottom: 1.5px solid var(--tree-line);
+  border-bottom-left-radius: 5px;
+}
+
+/* Fold / expand toggle slot aligned with vertical rails */
+.obsb-row-toggle-slot {
+  position: relative; flex: 0 0 24px; width: 24px; align-self: stretch;
+}
+.obsb-row-toggle-slot.has-child-stem::after {
+  content: ''; position: absolute; left: 11px; top: calc(var(--row-anchor-y, 21px) + 10px); bottom: 0;
+  width: 1.5px; background: var(--tree-line);
+}
+.obsb-tasks button.obsb-row-toggle {
+  position: absolute; left: 2px; top: calc(var(--row-anchor-y, 21px) - 10px);
+  width: 20px; min-width: 20px; height: 20px; min-height: 20px;
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; margin: 0; border: 0; border-radius: 5px; box-shadow: none;
+  background: transparent; color: var(--text-muted); cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.obsb-tasks button.obsb-row-toggle:hover {
+  background: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 14%, transparent);
+  color: var(--text-normal);
+}
+.obsb-tasks button.obsb-row-toggle .obsb-icon {
+  transform: rotate(90deg);
+  transition: transform 0.12s ease;
+}
+.obsb-tasks button.obsb-row-toggle.is-collapsed .obsb-icon {
+  transform: rotate(0deg);
+}
+
+/* Row body */
+.obsb-row-content {
+  flex: 1 1 auto; min-width: 0;
+  display: flex; flex-direction: column; justify-content: center; gap: 4px;
+  padding: 8px 0 8px 2px;
+}
+.obsb-area-row .obsb-row-content {
+  padding: 0 0 0 2px;
 }
 .obsb-row-main {
   display: flex; align-items: center; gap: 9px; min-width: 0; width: 100%;
 }
-.obsb-status-dot {
-  flex: 0 0 15px; width: 15px; height: 15px;
+.obsb-area-icon {
+  flex: 0 0 15px; color: var(--branch-color, var(--interactive-accent)); opacity: 0.9;
+}
+.obsb-tasks button.obsb-status-dot {
+  flex: 0 0 15px; width: 15px; min-width: 15px; height: 15px; min-height: 15px;
   display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; margin: 0; box-shadow: none;
   border-radius: 4px; border: 1.5px solid var(--text-faint);
   font-size: 10px; font-weight: 700; line-height: 1;
-  background: transparent; color: transparent;
+  background: transparent; color: transparent; cursor: pointer;
 }
-.obsb-status-dot[data-status="doing"] {
+.obsb-tasks button.obsb-status-dot:disabled { cursor: default; }
+.obsb-tasks button.obsb-status-dot:hover:not(:disabled) {
+  border-color: var(--interactive-accent);
+}
+.obsb-tasks button.obsb-status-dot[data-status="doing"] {
   border-color: var(--interactive-accent); border-radius: 50%;
   background: radial-gradient(circle, var(--interactive-accent) 42%, transparent 48%);
 }
-.obsb-status-dot[data-status="waiting"] {
+.obsb-tasks button.obsb-status-dot[data-status="waiting"] {
   border-color: #d97706; border-radius: 50%;
   background: radial-gradient(circle, #d97706 42%, transparent 48%);
 }
-.obsb-status-dot[data-status="done"] {
+.obsb-tasks button.obsb-status-dot[data-status="done"] {
   border-color: #16a34a; background: #16a34a; color: #fff;
 }
-.obsb-status-dot[data-status="cancelled"] {
+.obsb-tasks button.obsb-status-dot[data-status="cancelled"] {
   border-color: var(--text-faint);
   background: linear-gradient(transparent 45%, var(--text-faint) 45%, var(--text-faint) 55%, transparent 55%);
 }
@@ -293,11 +405,36 @@
   font-size: 13.5px; font-weight: 550; line-height: 1.3;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.obsb-area-row .obsb-row-title {
+  font-size: 13px; font-weight: 600;
+}
+.obsb-area-row[data-depth="0"] .obsb-row-title {
+  font-size: 13.5px; font-weight: 650;
+}
 .obsb-task-row.is-done .obsb-row-title {
   text-decoration: line-through; color: var(--text-muted); font-weight: 450;
 }
 .obsb-row-badges {
   flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px;
+}
+.obsb-area-count {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 7px;
+  border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 1;
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 11%, transparent);
+  color: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 82%, var(--text-normal));
+}
+.theme-dark .obsb-area-count {
+  background: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 22%, transparent);
+  color: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 60%, #ffffff);
+}
+.obsb-collapsed-pill,
+.obsb-depth-pill {
+  flex: 0 0 auto; display: inline-flex; align-items: center; height: 18px; padding: 0 6px;
+  border-radius: 999px; font-size: 10.5px; font-weight: 600; line-height: 1;
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--background-modifier-border) 58%, transparent);
+  color: var(--text-muted);
 }
 .obsb-badge {
   display: inline-flex; align-items: center; height: 20px; padding: 0 7px;
@@ -368,6 +505,16 @@
   background: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 11%, var(--background-primary));
   border-color: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 32%, transparent);
   color: var(--text-normal); font-weight: 600;
+}
+.obsb-core-node.area[data-level="1"] {
+  background: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 14%, var(--background-primary));
+  border-color: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 38%, transparent);
+  color: var(--text-normal); font-weight: 650;
+}
+.obsb-core-node.area[data-level="2"] {
+  background: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 7%, var(--background-primary));
+  border-color: color-mix(in srgb, var(--branch-color, var(--interactive-accent)) 22%, transparent);
+  color: var(--text-normal); font-weight: 550;
 }
 .obsb-core-node.context { border-style: dashed; border-color: var(--background-modifier-border); }
 .obsb-core-node.task[data-importance="high"] { --task-priority-color: #c93636; }

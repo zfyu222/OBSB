@@ -12,9 +12,29 @@ import { closeActiveDropdown, EnhancedSelect, enhanceSelect } from './dropdown';
 
 type Source = 'current' | 'archive' | 'sleep';
 const ROW = 64;
+const AREA_ROW = 42;
+const MAX_VISUAL_DEPTH = 10;
+const BRANCH_COLORS = ['#5478d6', '#33a38c', '#8e6ec8', '#d68c3e', '#d1647e', '#3c9ab8'];
 const URGENT_DAYS = 7;
 const DAY_MS = 86400000;
 const ZOOM_PRESETS = [50, 75, 100, 125, 150, 200];
+interface ListRow {
+  node: TaskNode;
+  depth: number;
+  hasChildren: boolean;
+  collapsed: boolean;
+  childCount: number;
+  taskCount: number;
+  doneTaskCount: number;
+  isContext: boolean;
+  branchColor: string;
+  guides: boolean[];
+  isLast: boolean;
+}
+function ancestorPath(tree: Tree, id: string): string {
+  const names = tree.ancestors(id).reverse().map(a => a.title);
+  return names.length ? names.join(' / ') : '顶层';
+}
 const localDate = (): string => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 // 临近截止的边框由浅红渐变到深红；已完成和已取消的任务不再提示。
 function urgencyAlpha(node: TaskNode): number {
@@ -36,8 +56,10 @@ function renderRowBadges(container: HTMLElement, node: TaskNode): void {
     dl.title = `截止日期：${node.deadline}`;
   }
 }
-function formatRowMeta(node: TaskNode, parentTitle: string): string {
-  const parts = [STATUS[node.status], `${node.estimate / 60}h`, `上级 ${parentTitle}`];
+function formatRowMeta(node: TaskNode, opts: { path?: string; subTasks?: number; subDone?: number }): string {
+  const parts = [STATUS[node.status], `${node.estimate / 60}h`];
+  if (opts.subTasks && opts.subTasks > 0) parts.push(`子任务 ${opts.subDone ?? 0}/${opts.subTasks}`);
+  if (opts.path) parts.push(`路径 ${opts.path}`);
   if (node.tags.length) parts.push(node.tags.map(t => `#${t}`).join(' '));
   return parts.join(' · ');
 }
@@ -66,6 +88,7 @@ export class TaskView extends ItemView {
   private filterBadgeEl?: HTMLElement;
   private searchInput?: HTMLInputElement;
   private clearDateBtn?: HTMLButtonElement;
+  private listTreeControlsEl?: HTMLElement;
   private listCountEl?: HTMLElement;
   private capsuleCountEl?: HTMLElement;
   private drawerToggleBtn?: HTMLButtonElement;
@@ -203,6 +226,9 @@ export class TaskView extends ItemView {
     if (this.clearDateBtn) {
       this.clearDateBtn.classList.toggle('is-dim', !this.start && !this.end);
     }
+    if (this.listTreeControlsEl) {
+      this.listTreeControlsEl.hidden = this.mode !== 'list' || this.sorting !== 'manual';
+    }
   }
   private syncDrawer(): void {
     if (!this.panel || !this.bodyEl) return;
@@ -280,7 +306,11 @@ export class TaskView extends ItemView {
     await this.detail(); this.markSelected(); this.stage.focus({ preventScroll: true });
   }
   private markSelected(): void {
-    for (const card of this.stage.querySelectorAll<HTMLElement>('[data-node-id]')) card.classList.toggle('is-selected', this.selectedIds.has(card.dataset.nodeId ?? '') || !this.selectedIds.size && !card.dataset.nodeId);
+    for (const card of this.stage.querySelectorAll<HTMLElement>('[data-node-id]')) {
+      const selected = this.selectedIds.has(card.dataset.nodeId ?? '') || !this.selectedIds.size && !card.dataset.nodeId;
+      card.classList.toggle('is-selected', selected);
+      if (card.getAttribute('role') === 'treeitem') card.setAttribute('aria-selected', String(selected));
+    }
     this.graph?.paint();
   }
   private async commit(edit: (board: Board) => Board, revision = this.board.revision): Promise<Board> {
@@ -322,20 +352,37 @@ export class TaskView extends ItemView {
     this.stage.querySelector<HTMLButtonElement>(`[data-node-id="${id}"] [data-map-complete]`)?.focus({ preventScroll: true });
   }
   private updateVisibleNode(node: TaskNode): void {
+    const isList = this.mode === 'list';
     for (const card of this.stage.querySelectorAll<HTMLElement>('[data-node-id]')) {
       if (card.dataset.nodeId !== node.id) continue;
-      if (card.classList.contains('obsb-task-row')) {
+      if (card.classList.contains('obsb-area-row')) {
+        const title = card.querySelector('.obsb-row-title');
+        if (title) title.textContent = node.title;
+      } else if (card.classList.contains('obsb-task-row')) {
         card.dataset.status = node.status;
         card.dataset.importance = node.importance;
         card.classList.toggle('is-done', node.status === 'done' || node.status === 'cancelled');
-        const dot = card.querySelector<HTMLElement>('.obsb-status-dot');
-        if (dot) { dot.dataset.status = node.status; dot.textContent = node.status === 'done' ? '✓' : ''; }
+        const dot = card.querySelector<HTMLButtonElement>('.obsb-status-dot');
+        if (dot) {
+          dot.dataset.status = node.status;
+          dot.textContent = node.status === 'done' ? '✓' : '';
+          dot.title = (node.status === 'done' ? '恢复待办：' : '标记已完成：') + node.title;
+          dot.setAttribute('aria-label', dot.title);
+          dot.disabled = this.source !== 'current';
+        }
         const title = card.querySelector('.obsb-row-title');
         if (title) title.textContent = node.title;
         const badges = card.querySelector<HTMLElement>('.obsb-row-badges');
         if (badges) renderRowBadges(badges, node);
         const info = card.querySelector('.obsb-row-meta');
-        if (info) info.textContent = formatRowMeta(node, node.parent ? this.tree.byId.get(node.parent)?.title ?? 'root' : 'root');
+        if (info) {
+          const subTasks = Number(card.dataset.subTasks || '0');
+          const subDone = Number(card.dataset.subDone || '0');
+          info.textContent = formatRowMeta(
+            node,
+            this.sorting === 'manual' ? { subTasks, subDone } : { path: ancestorPath(this.tree, node.id) }
+          );
+        }
       } else {
         card.classList.toggle('area', node.kind === 'area'); card.classList.toggle('task', node.kind === 'task'); card.classList.toggle('done', node.status === 'done');
         card.classList.toggle('has-notes', !!node.notes);
@@ -344,6 +391,25 @@ export class TaskView extends ItemView {
         if (!card.querySelector('.obsb-task-inline-title') && title) title.textContent = node.title;
         card.querySelector('small')?.remove();
         this.mapAppearance(card, node);
+      }
+    }
+    if (isList && node.kind === 'task' && this.sorting === 'manual') {
+      const ancestorIds = new Set(this.tree.ancestors(node.id).map(a => a.id));
+      if (ancestorIds.size) {
+        const matches = this.matches();
+        for (const row of this.stage.querySelectorAll<HTMLElement>('.obsb-area-row')) {
+          const id = row.dataset.nodeId;
+          if (!id || !ancestorIds.has(id)) continue;
+          const desc = this.tree.descendants(id);
+          const taskNodes = desc.filter(d => d.kind === 'task' && matches.has(d.id));
+          const doneCount = taskNodes.filter(d => d.status === 'done').length;
+          const badge = row.querySelector<HTMLElement>('.obsb-area-count');
+          if (badge) {
+            badge.textContent = taskNodes.length > 0
+              ? `${doneCount}/${taskNodes.length}`
+              : (desc.length === 0 ? '空领域' : `${desc.length} 项`);
+          }
+        }
       }
     }
     this.updateTaskCount(this.nodes.filter(n => n.kind === 'task').length);
@@ -635,7 +701,7 @@ export class TaskView extends ItemView {
 
     const sort = el(this.filterBar, 'select'); sort.className = 'obsb-filter-select'; sort.setAttribute('aria-label', '列表排序');
     for (const [value, title] of [['manual', '原顺序'], ['deadline', '截止日期'], ['importance', '重要程度']]) { const o = el(sort, 'option', title); o.value = value; }
-    sort.value = this.sorting; sort.addEventListener('change', () => { this.sorting = sort.value; this.draw(); });
+    sort.value = this.sorting; sort.addEventListener('change', () => { this.sorting = sort.value; this.syncFilterBar(); this.draw(); });
     this.dropdowns.push(enhanceSelect(sort, { triggerClass: 'obsb-filter-select-trigger' }));
 
     el(this.filterBar, 'span', '', 'obsb-toolbar-sep').setAttribute('aria-hidden', 'true');
@@ -666,7 +732,15 @@ export class TaskView extends ItemView {
       start.value = this.start = ''; end.value = this.end = '';
       this.syncFilterBar(); this.draw();
     }, { cls: 'obsb-toolbar-btn obsb-clear-date', title: '清除完成日期筛选', size: 14 });
-    this.listCountEl = el(this.filterBar, 'span', '', 'obsb-list-count');
+    const tail = el(this.filterBar, 'div', '', 'obsb-list-bar-tail');
+    this.listTreeControlsEl = el(tail, 'div', '', 'obsb-list-tree-controls');
+    this.iconBtn(this.listTreeControlsEl, 'collapseAll', '收起全部层级', () => this.run(async () => {
+      await this.flush(); this.revealNext = false; this.collapsed = new Set(this.nodes.map(n => n.id)); this.draw();
+    }), { cls: 'obsb-toolbar-icon obsb-list-tree-btn', title: '收起全部层级', size: 14, srLabel: true });
+    this.iconBtn(this.listTreeControlsEl, 'expandAll', '展开全部层级', () => this.run(async () => {
+      await this.flush(); this.collapsed.clear(); this.draw();
+    }), { cls: 'obsb-toolbar-icon obsb-list-tree-btn', title: '展开全部层级', size: 14, srLabel: true });
+    this.listCountEl = el(tail, 'span', '', 'obsb-list-count');
     this.statusEl = this.listCountEl;
 
     // Layer 3: Conditional banner (invalid dates / external change / readonly)
@@ -729,33 +803,240 @@ export class TaskView extends ItemView {
       el(this.stage, 'p', e instanceof Error ? e.message : String(e), 'obsb-task-error');
     }
   }
+  private buildListRows(matches: Set<string>): ListRow[] {
+    const rootColor = new Map<string, string>();
+    const allRoots = this.tree.children.get(null) ?? [];
+    for (let i = 0; i < allRoots.length; i++) {
+      rootColor.set(allRoots[i].id, BRANCH_COLORS[i % BRANCH_COLORS.length]);
+    }
+    if (this.sorting !== 'manual') {
+      const tasks = this.tree.order.filter(n => n.kind === 'task' && matches.has(n.id));
+      if (this.sorting === 'deadline') tasks.sort((a, b) => (a.deadline || '9999').localeCompare(b.deadline || '9999'));
+      if (this.sorting === 'importance') { const rank = { high: 0, medium: 1, low: 2 }; tasks.sort((a, b) => rank[a.importance] - rank[b.importance]); }
+      return tasks.map(node => {
+        const ancestors = this.tree.ancestors(node.id);
+        const topId = ancestors.length ? ancestors[ancestors.length - 1].id : node.id;
+        return {
+          node,
+          depth: 0,
+          hasChildren: false,
+          collapsed: false,
+          childCount: 0,
+          taskCount: 0,
+          doneTaskCount: 0,
+          isContext: false,
+          branchColor: rootColor.get(topId) ?? BRANCH_COLORS[0],
+          guides: [],
+          isLast: false
+        };
+      });
+    }
+    const include = new Set(matches);
+    for (let i = this.tree.order.length - 1; i >= 0; i--) {
+      const n = this.tree.order[i];
+      if (include.has(n.id) && n.parent) include.add(n.parent);
+    }
+    const descCount = new Map<string, number>();
+    const subTaskTotal = new Map<string, number>();
+    const subTaskDone = new Map<string, number>();
+    for (let i = this.tree.order.length - 1; i >= 0; i--) {
+      const n = this.tree.order[i];
+      if (!include.has(n.id)) continue;
+      const dc = descCount.get(n.id) ?? 0;
+      const st = subTaskTotal.get(n.id) ?? 0;
+      const sd = subTaskDone.get(n.id) ?? 0;
+      if (n.parent && include.has(n.parent)) {
+        descCount.set(n.parent, (descCount.get(n.parent) ?? 0) + 1 + dc);
+        const isMatchTask = n.kind === 'task' && matches.has(n.id);
+        subTaskTotal.set(n.parent, (subTaskTotal.get(n.parent) ?? 0) + st + (isMatchTask ? 1 : 0));
+        subTaskDone.set(n.parent, (subTaskDone.get(n.parent) ?? 0) + sd + (isMatchTask && n.status === 'done' ? 1 : 0));
+      }
+    }
+    const filtered = !!(this.query || this.status || this.start || this.end);
+    const effectiveCollapsed = filtered ? new Set<string>() : this.collapsed;
+    const rows: ListRow[] = [];
+    const roots = allRoots.filter(n => include.has(n.id));
+    interface Frame { node: TaskNode; depth: number; branchColor: string; guides: boolean[]; isLast: boolean; }
+    const stack: Frame[] = [];
+    for (let i = roots.length - 1; i >= 0; i--) {
+      stack.push({
+        node: roots[i],
+        depth: 0,
+        branchColor: rootColor.get(roots[i].id) ?? BRANCH_COLORS[0],
+        guides: [],
+        isLast: i === roots.length - 1
+      });
+    }
+    while (stack.length) {
+      const frame = stack.pop()!;
+      const { node, depth, branchColor, guides, isLast } = frame;
+      const children = (this.tree.children.get(node.id) ?? []).filter(c => include.has(c.id));
+      const hasChildren = children.length > 0;
+      const collapsed = hasChildren && effectiveCollapsed.has(node.id);
+      rows.push({
+        node,
+        depth,
+        hasChildren,
+        collapsed,
+        childCount: descCount.get(node.id) ?? 0,
+        taskCount: subTaskTotal.get(node.id) ?? 0,
+        doneTaskCount: subTaskDone.get(node.id) ?? 0,
+        isContext: !matches.has(node.id),
+        branchColor,
+        guides,
+        isLast
+      });
+      if (!collapsed && hasChildren) {
+        const childGuides = depth === 0 ? [] : [...guides, !isLast];
+        for (let i = children.length - 1; i >= 0; i--) {
+          stack.push({
+            node: children[i],
+            depth: depth + 1,
+            branchColor,
+            guides: childGuides,
+            isLast: i === children.length - 1
+          });
+        }
+      }
+    }
+    return rows;
+  }
   private list(matches: Set<string>, epoch: number): void {
-    const rows = this.tree.order.filter(n => n.kind === 'task' && matches.has(n.id));
-    if (this.sorting === 'deadline') rows.sort((a, b) => (a.deadline || '9999').localeCompare(b.deadline || '9999'));
-    if (this.sorting === 'importance') { const rank = { high: 0, medium: 1, low: 2 }; rows.sort((a, b) => rank[a.importance] - rank[b.importance]); }
+    const isTreeMode = this.sorting === 'manual';
+    const rows = this.buildListRows(matches);
+    const offsets = new Array<number>(rows.length + 1);
+    offsets[0] = 0;
+    for (let i = 0; i < rows.length; i++) {
+      offsets[i + 1] = offsets[i] + (rows[i].node.kind === 'area' ? AREA_ROW : ROW);
+    }
     const viewport = el(this.stage, 'div', '', 'obsb-task-viewport obsb-list-viewport');
-    const space = el(viewport, 'div', '', 'obsb-task-list-space'); space.style.height = `${rows.length * ROW}px`;
+    viewport.setAttribute('role', 'tree');
+    viewport.setAttribute('aria-label', '任务层级列表');
+    const space = el(viewport, 'div', '', 'obsb-task-list-space');
+    space.style.height = `${offsets[rows.length]}px`;
+    const findStart = (y: number): number => {
+      let lo = 0, hi = rows.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (offsets[mid + 1] <= y) lo = mid + 1;
+        else hi = mid;
+      }
+      return Math.max(0, lo - 5);
+    };
     const paint = (): void => {
       if (epoch !== this.renderEpoch) return;
-      const start = Math.max(0, Math.floor(viewport.scrollTop / ROW) - 5), end = Math.min(rows.length, start + Math.ceil((viewport.clientHeight || 600) / ROW) + 12);
+      const scrollTop = viewport.scrollTop;
+      const viewBottom = scrollTop + (viewport.clientHeight || 600) + ROW * 6;
+      const start = findStart(scrollTop);
+      let end = start;
+      while (end < rows.length && offsets[end] < viewBottom) end++;
       space.replaceChildren();
       for (let i = start; i < end; i++) {
-        const n = rows[i], row = el(space, 'button', '', 'obsb-task-row'); row.type = 'button';
-        row.style.top = `${i * ROW}px`; row.style.height = `${ROW}px`;
+        const item = rows[i], n = item.node;
+        const height = offsets[i + 1] - offsets[i];
+        const row = el(space, 'div', '', n.kind === 'area' ? 'obsb-list-row obsb-area-row' : 'obsb-list-row obsb-task-row');
+        row.setAttribute('role', 'treeitem');
+        row.tabIndex = 0;
+        row.setAttribute('aria-level', String(item.depth + 1));
+        if (item.hasChildren) row.setAttribute('aria-expanded', String(!item.collapsed));
+        row.setAttribute('aria-selected', String(this.selectedIds.has(n.id)));
+        row.style.top = `${offsets[i]}px`;
+        row.style.height = `${height}px`;
+        row.style.setProperty('--branch-color', item.branchColor);
         row.dataset.nodeId = n.id;
-        row.dataset.status = n.status;
-        row.dataset.importance = n.importance;
-        row.classList.toggle('is-done', n.status === 'done' || n.status === 'cancelled');
+        row.dataset.kind = n.kind;
+        row.dataset.depth = String(item.depth);
+        row.classList.toggle('is-context', item.isContext);
         row.classList.toggle('is-selected', this.selectedIds.has(n.id));
-        const main = el(row, 'div', '', 'obsb-row-main');
-        const dot = el(main, 'span', n.status === 'done' ? '✓' : '', 'obsb-status-dot');
-        dot.dataset.status = n.status;
-        el(main, 'strong', n.title, 'obsb-row-title');
-        const badges = el(main, 'span', '', 'obsb-row-badges');
-        renderRowBadges(badges, n);
-        const parent = n.parent ? this.tree.byId.get(n.parent)?.title ?? 'root' : 'root';
-        el(row, 'span', formatRowMeta(n, parent), 'obsb-row-meta obsb-task-hint');
+        if (isTreeMode) {
+          if (item.depth > 0) {
+            const treeEl = el(row, 'div', '', 'obsb-row-tree');
+            treeEl.setAttribute('aria-hidden', 'true');
+            const visualDepth = Math.min(item.depth, MAX_VISUAL_DEPTH);
+            const visibleGuides = item.guides.slice(-(visualDepth - 1));
+            for (const hasRail of visibleGuides) {
+              el(treeEl, 'span', '', hasRail ? 'obsb-tree-col has-rail' : 'obsb-tree-col');
+            }
+            el(treeEl, 'span', '', item.isLast ? 'obsb-tree-col is-elbow is-last' : 'obsb-tree-col is-elbow');
+          }
+          const toggleSlot = el(row, 'div', '', 'obsb-row-toggle-slot');
+          if (item.hasChildren && !item.collapsed) toggleSlot.classList.add('has-child-stem');
+          if (item.hasChildren) {
+            const toggle = el(toggleSlot, 'button');
+            toggle.type = 'button';
+            toggle.addEventListener('click', event => {
+              event.stopPropagation();
+              void this.run(async () => {
+                await this.flush();
+                this.revealNext = false;
+                if (this.collapsed.has(n.id)) this.collapsed.delete(n.id);
+                else this.collapsed.add(n.id);
+                this.draw();
+              }).catch(report);
+            });
+            toggle.className = 'obsb-row-toggle' + (item.collapsed ? ' is-collapsed' : '');
+            toggle.title = `${item.collapsed ? '展开' : '收起'} ${item.childCount} 个子项`;
+            toggle.setAttribute('aria-label', toggle.title);
+            toggle.setAttribute('aria-expanded', String(!item.collapsed));
+            toggle.appendChild(svgIcon('chevron', 13));
+          }
+        }
+        const content = el(row, 'div', '', 'obsb-row-content');
+        if (n.kind === 'area') {
+          const main = el(content, 'div', '', 'obsb-row-main');
+          const icon = svgIcon('folder', 15);
+          icon.classList.add('obsb-area-icon');
+          main.appendChild(icon);
+          el(main, 'strong', n.title, 'obsb-row-title');
+          if (item.depth > MAX_VISUAL_DEPTH) el(main, 'span', `L${item.depth}`, 'obsb-depth-pill');
+          const badges = el(main, 'span', '', 'obsb-row-badges');
+          const countLabel = item.taskCount > 0
+            ? `${item.doneTaskCount}/${item.taskCount}`
+            : (item.childCount === 0 ? '空领域' : `${item.childCount} 项`);
+          const countEl = el(badges, 'span', countLabel, 'obsb-area-count');
+          countEl.title = item.taskCount > 0 ? `已完成 ${item.doneTaskCount} / 共 ${item.taskCount} 个任务` : countLabel;
+          if (item.collapsed) el(main, 'span', `已收起 ${item.childCount}`, 'obsb-collapsed-pill');
+        } else {
+          row.dataset.status = n.status;
+          row.dataset.importance = n.importance;
+          row.dataset.subTasks = String(item.taskCount);
+          row.dataset.subDone = String(item.doneTaskCount);
+          row.classList.toggle('is-done', n.status === 'done' || n.status === 'cancelled');
+          const main = el(content, 'div', '', 'obsb-row-main');
+          const dot = el(main, 'button', n.status === 'done' ? '✓' : '');
+          dot.type = 'button';
+          dot.addEventListener('click', event => {
+            event.stopPropagation();
+            if (this.source === 'current') void this.run(() => this.toggleComplete(n.id)).catch(report);
+          });
+          dot.className = 'obsb-status-dot';
+          dot.dataset.status = n.status;
+          dot.disabled = this.source !== 'current';
+          dot.title = (n.status === 'done' ? '恢复待办：' : '标记已完成：') + n.title;
+          dot.setAttribute('aria-label', dot.title);
+          el(main, 'strong', n.title, 'obsb-row-title');
+          if (item.depth > MAX_VISUAL_DEPTH) el(main, 'span', `L${item.depth}`, 'obsb-depth-pill');
+          const badges = el(main, 'span', '', 'obsb-row-badges');
+          renderRowBadges(badges, n);
+          if (item.collapsed) el(main, 'span', `+${item.childCount}`, 'obsb-collapsed-pill');
+          el(content, 'span', formatRowMeta(n, isTreeMode
+            ? { subTasks: item.taskCount, subDone: item.doneTaskCount }
+            : { path: ancestorPath(this.tree, n.id) }), 'obsb-row-meta obsb-task-hint');
+        }
         row.addEventListener('click', () => { void this.run(() => this.select(n.id)).catch(report); });
+        row.addEventListener('keydown', event => {
+          if (event.target !== row) return;
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            void this.run(() => this.select(n.id)).catch(report);
+          } else if (isTreeMode && item.hasChildren && event.key === 'ArrowLeft' && !item.collapsed) {
+            event.preventDefault();
+            void this.run(async () => { await this.flush(); this.revealNext = false; this.collapsed.add(n.id); this.draw(); }).catch(report);
+          } else if (isTreeMode && item.hasChildren && event.key === 'ArrowRight' && item.collapsed) {
+            event.preventDefault();
+            void this.run(async () => { await this.flush(); this.collapsed.delete(n.id); this.draw(); }).catch(report);
+          }
+        });
       }
     };
     let queued = false;
@@ -764,8 +1045,13 @@ export class TaskView extends ItemView {
     });
     viewport.scrollTop = this.listScroll;
     if (this.selected) {
-      const selectedIndex = rows.findIndex(n => n.id === this.selected);
-      if (selectedIndex >= 0 && (selectedIndex * ROW < viewport.scrollTop || selectedIndex * ROW + ROW > viewport.scrollTop + (viewport.clientHeight || 600))) viewport.scrollTop = selectedIndex * ROW;
+      const selectedIndex = rows.findIndex(r => r.node.id === this.selected);
+      if (selectedIndex >= 0) {
+        const top = offsets[selectedIndex], height = offsets[selectedIndex + 1] - top;
+        if (top < viewport.scrollTop || top + height > viewport.scrollTop + (viewport.clientHeight || 600)) {
+          viewport.scrollTop = top;
+        }
+      }
     }
     paint();
     if (!rows.length) {
@@ -1132,7 +1418,8 @@ export class TaskView extends ItemView {
         this.board = next; this.dirty = false;
         if (!this.closed) {
           this.prepare();
-          if (previousParent !== draft.parent || !this.inlineId && (this.query || this.status || this.start || this.end) || !this.graph) { this.revealNext = true; this.draw(); }
+          if (previousParent !== draft.parent || !this.inlineId && (this.query || this.status || this.start || this.end)) { this.revealNext = true; this.draw(); }
+          else if (!this.graph) { this.draw(); }
           else { this.graph.setGeometry(this.geometry(this.matches())); this.updateVisibleNode(next.nodes.find(node => node.id === draft.id)!); }
         }
         return next;

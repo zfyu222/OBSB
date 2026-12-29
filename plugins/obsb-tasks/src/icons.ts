@@ -10,6 +10,7 @@ export type IconName =
   | 'calendar'
   | 'archive'
   | 'folderCheck'
+  | 'folder'
   | 'refresh'
   | 'panel'
   | 'close'
@@ -39,6 +40,7 @@ const ICON_PATHS: Record<IconName, string> = {
   calendar: '<rect x="3.5" y="5" width="17" height="15.5" rx="2"/><path d="M8 3v4M16 3v4M3.5 9.5h17"/>',
   archive: '<rect x="3" y="4" width="18" height="4.5" rx="1"/><path d="M5 8.5v9.5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5M10 13h4"/>',
   folderCheck: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/><path d="m9 13.5 2 2 4-4.2"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
   refresh: '<path d="M20 11a8 8 0 1 0 1.4 6.1M20 4v7h-7"/>',
   panel: '<rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M14.5 4v16"/>',
   close: '<path d="M6 6l12 12M18 6 6 18"/>',
