@@ -156,6 +156,9 @@ test('Natural-language reminder bridge detects intent, parses obsb-reminder bloc
 
   const instr = buildReminderInstruction([], Date.now());
   assert.match(instr, /obsb-reminder/);
+  assert.match(instr, /不要在笔记正文插入/);
+  assert.match(instr, /静态提醒块/);
+  assert.match(instr, /notePath/);
 
   const raw = '好的，已为你按 28 天周期推算并设置。\n\n```obsb-reminder\n{"action":"create","title":"大姨妈提醒","schedule":"interval","intervalMinutes":40320,"date":"2027-01-23","time":"09:00"}\n```';
   const { cleaned, actions } = extractReminderActions(raw);

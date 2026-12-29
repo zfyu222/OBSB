@@ -133,6 +133,7 @@ export function buildReminderInstruction(items: Reminder[], now = Date.now()): s
     '- 每天/工作日/每周/每月：schedule 取 "daily" | "weekdays" | "weekly"（加 weekdays 数组，0=周日..6=周六）| "monthly"（加 dayOfMonth 1..31），均需 time ("HH:mm")。',
     '- 修改/启停/删除：{"action":"update","id":"已有id",...}、{"action":"toggle","id":"已有id","enabled":false}、{"action":"delete","id":"已有id"}。',
     '只有当用户明确需要设置或变更提醒时才输出 obsb-reminder 代码块；若缺少关键时间或只是普通问答，请先向用户确认，不要擅自创建。',
+    '提醒状态统一由「自动化提醒」面板维护（需关联笔记时在 JSON 中填写 notePath 即可）。创建或更新提醒时，不要在笔记正文插入“自动化提醒”callout、“已设置某日推送提醒”或“距离……还有 X 天”等静态提醒块与倒计时文案；笔记中仅保留事实记录与周期/规则参数（除非用户明确要求写进笔记）。',
     `已有提醒：\n${existing}`,
     '[/OBSB 自动化提醒指令]'
   ].join('\n');
