@@ -40,6 +40,8 @@
 
 以下记录保留当时的版本、校验及验收信息。当前设备统一按本文开头的 NAS 流程安装和更新。
 
+2026-12-29 [0.4.0 Release](https://github.com/zfyu222/obsb-tasks/releases/tag/0.4.0) 已发布。主库源码提交 `40ee601` / `25760d7`，发行镜像提交 `9bc1f52`（tag `0.4.0`）。[CI](https://github.com/zfyu222/obsb-tasks/actions/runs/52454512663) 通过类型检查、94 项测试、构建和实际包检查，Release 三个附件下载后 SHA-256 与本地构建及本机 macOS vault 完全一致（`main.js`: `b1842da498507d14fda78ff6920bdb1081a6b2417dae92093b231a8778484815`、`manifest.json`: `63f627f4c415b5a8ff993d6cf9a4e2c2b32332d4029cb103cbde0d91d070ca55`、`styles.css`: `c90550afca859d1dffe7714d17ef43a5def55cd23df4579f34f2a1320702299c`）。本次参考 Enhancing Mindmap 现代风格重构 UI 与布局（单行主工具栏+分段切换、按需筛选条、`Ctrl/Cmd+F`、点阵画布、右下角毛玻璃胶囊+缩放预设/快捷键浮层、聚焦面包屑、可折叠卡片式右侧属性抽屉+边缘把手、双行卡片列表、全套圆角毛玻璃下拉/右键菜单与弹窗及节点宽度测算修正），并在 Orca 内嵌浏览器核验浅色/深色/列表/密集导图及下拉弹出态。数据格式不变，无需迁移。NAS `/volume2/OBSB-pilot-3a551f90d88f` 因无免密 `sudo` 待管理员执行刷新（或等待 6 小时自动刷新），Obsidian 客户端重载及 Windows／Android 实机待验。
+
 2026-12-02 [0.3.13 Release](https://github.com/zfyu222/obsb-tasks/releases/tag/0.3.13) 已发布。主库源码提交 `0f45d5c`，发行镜像提交 `1085b90`。[CI](https://github.com/zfyu222/obsb-tasks/actions/runs/46800261867) 通过 87 项测试、类型检查、构建和实际包检查，三个安装附件下载 SHA-256 与本地一致。任务导图扩大横向展开、收紧同组任务、增加子树间距，连线和小圆点对齐行中部，领域采用灰色层级字重，完成按钮显示小复选框。布局核心任务适配修改已保留 MIT 来源说明。实际包浏览器验证混合状态密集示例、点击完成和折叠并截图，Obsidian／Android 实机待验收。更新插件后重新加载并重开面板生效。
 
 2026-11-23 [0.3.12 Release](https://github.com/zfyu222/obsb-tasks/releases/tag/0.3.12) 已发布，主库源码提交 `04bd6f4`，发行镜像提交 `9c8c8e9`。[CI](https://github.com/zfyu222/obsb-tasks/actions/runs/45103604078) 通过 86 项测试、类型检查、构建和实际包检查；下载三个安装附件 SHA-256 与本地构建一致。按用户反馈撤回 0.3.11 的节点展示文字拖黑复制和文字选区快捷键拦截，恢复名称按钮、名称拖动和双击改名；改名输入框保留原生文字选择与编辑。保留画布框选、多选和“上周／本周／今天”日期快捷筛选。新增回归覆盖名称拖动及双击、编辑器选区和原生编辑按键，实际包也验证双击进入编辑及文字选区；未在 Obsidian／Android 实机验收。更新插件后重新加载插件并重开任务面板，无需迁移；未安装正式客户端或修改 vault。
