@@ -1037,3 +1037,72 @@ test('context menu converts only the right-clicked node between task and area, w
     assert.equal((await plugin.store.load()).nodes.find(n => n.id === task1.id).kind, 'area');
   } finally { await view.onClose(); view.contentEl.remove(); }
 });
+
+test('partial archive archives only completed tasks in the targeted branch or leaf and keeps other branches intact', async () => {
+  const { view, plugin, area } = await setup();
+  const openMenu = id => {
+    const card = view.stage.querySelector(`[data-node-id="${id}"]`);
+    assert.ok(card);
+    const event = new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    card.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, true);
+    return Menu.last;
+  };
+  try {
+    // Seed a second branch with its own completed task and an unfinished parent with completed child under area.
+    const areaB = { ...newNode('area', null), title: '领域B' };
+    const doneInB = { ...newNode('task', areaB.id), title: 'B已完成', status: 'done', completed: new Date().toISOString() };
+    const openParent = { ...newNode('task', area.id), title: '未完成父任务', status: 'todo' };
+    const doneChild = { ...newNode('task', openParent.id), title: '已完成子任务', status: 'done', completed: new Date().toISOString() };
+    const openChild = { ...newNode('task', openParent.id), title: '未完成子任务', status: 'todo' };
+    await plugin.store.change(view.board.revision, b => ({ ...b, nodes: [...b.nodes, areaB, doneInB, openParent, doneChild, openChild] }));
+    await view.reload();
+
+    // Unfinished leaf has no archive item; completed leaf has 归档此任务; branch node has 归档分支已完成.
+    assert.equal(openMenu(openChild.id).has('归档此任务'), false);
+    assert.equal(openMenu(openChild.id).has('归档分支已完成'), false);
+    assert.ok(openMenu(doneInB.id).has('归档此任务'));
+    assert.ok(openMenu(openParent.id).has('归档分支已完成'));
+
+    // Partial archive on openParent removes only doneChild; leaves openParent, openChild, area's 任务2 and areaB's doneInB untouched.
+    openMenu(openParent.id).get('归档分支已完成').run(); await view.actions; await tick();
+    let modal = Modal.opened.at(-1);
+    assert.match(modal.contentEl.textContent, /未完成父任务/);
+    assert.match(modal.contentEl.textContent, /1 个已完成任务/);
+    find(modal.contentEl, '确认').click(); await tick();
+    let saved = await plugin.store.load();
+    assert.equal(saved.nodes.some(n => n.id === doneChild.id), false);
+    assert.equal(saved.nodes.some(n => n.id === openParent.id), true);
+    assert.equal(saved.nodes.some(n => n.id === openChild.id), true);
+    assert.equal(saved.nodes.some(n => n.id === doneInB.id), true);
+    assert.equal(saved.nodes.some(n => n.title === '任务2'), true);
+
+    // Archiving openParent again when no completed tasks remain shows a clear Notice and no modal.
+    const modalsBefore = Modal.opened.length;
+    const noticesBefore = Notice.messages.length;
+    openMenu(openParent.id).get('归档分支已完成').run(); await view.actions; await tick();
+    assert.equal(Modal.opened.length, modalsBefore);
+    assert.equal(Notice.messages.length, noticesBefore + 1);
+    assert.match(Notice.messages.at(-1), /没有可归档的已完成任务/);
+
+    // Archiving a single completed leaf from inspector drawer clears focus/selection and removes only that leaf.
+    await view.select(doneInB.id);
+    view.focusId = doneInB.id;
+    const drawerBtn = find(view.contentEl, '归档此任务');
+    assert.ok(drawerBtn && !drawerBtn.hidden);
+    drawerBtn.click(); await tick();
+    modal = Modal.opened.at(-1);
+    assert.match(modal.contentEl.textContent, /B已完成/);
+    find(modal.contentEl, '确认').click(); await tick();
+    saved = await plugin.store.load();
+    assert.equal(saved.nodes.some(n => n.id === doneInB.id), false);
+    assert.equal(saved.nodes.some(n => n.title === '任务2'), true);
+    assert.equal(view.selected, null);
+    assert.equal(view.focusId, undefined);
+
+    // Both partial batches appear in archive view.
+    find(view.contentEl, '任务归档').click(); await tick();
+    assert.match(view.contentEl.textContent, /已完成子任务/);
+    assert.match(view.contentEl.textContent, /B已完成/);
+  } finally { await view.onClose(); view.contentEl.remove(); }
+});

@@ -54,6 +54,28 @@ test('global archive removes only closed tasks; retains areas and incomplete anc
   const recovered = restore(next, batch); assert.equal(recovered.nodes.length, 5);
   assert.equal(recovered.nodes.find(n => n.id === done.id).parent, parent.id);
 });
+test('scoped archivePlan only selects completed tasks within the requested subtree and preserves other branches', () => {
+  const areaA = node('area'), areaB = node('area');
+  const openParent = node('task', areaA.id, false), doneChild = node('task', openParent.id, true), openChild = node('task', openParent.id, false);
+  const doneParent = node('task', areaA.id, true), doneGrand = node('task', doneParent.id, true);
+  const otherDone = node('task', areaB.id, true);
+  const b = board([areaA, areaB, openParent, doneChild, openChild, doneParent, doneGrand, otherDone]);
+
+  const subPlan = archivePlan(b, [openParent.id]);
+  assert.deepEqual([...subPlan.ids], [doneChild.id]);
+  assert.equal(subPlan.skipped, 0);
+
+  const areaPlan = archivePlan(b, [areaA.id]);
+  assert.deepEqual([...areaPlan.ids].sort(), [doneChild.id, doneGrand.id, doneParent.id].sort());
+  const { next, batch } = extract(b, areaPlan.ids, 'archive');
+  assert.deepEqual(next.nodes.map(n => n.id).sort(), [areaA.id, areaB.id, openChild.id, openParent.id, otherDone.id].sort());
+  assert.equal(batch.nodes.length, 3);
+  assert.deepEqual(batch.context.map(n => n.id).sort(), [areaA.id, openParent.id].sort());
+  assert.equal(restore(next, batch).nodes.length, b.nodes.length);
+
+  assert.deepEqual([...archivePlan(b, [otherDone.id]).ids], [otherDone.id]);
+  assert.throws(() => archivePlan(b, ['n-missing']), /节点已不存在/);
+});
 test('sleep is explicit, rejects unfinished tasks, preserves domain identity and notes', () => {
   const area = { ...node('area'), notes: '长期方向\n\n[[普通文档]]' }, task = node('task', area.id);
   assert.throws(() => sleepPlan(board([area, task]), area.id), /未完成/);

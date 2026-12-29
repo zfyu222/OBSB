@@ -130,10 +130,20 @@ export function changeKinds(board: Board, ids: string[], kind: Kind): Board {
   }
   return next;
 }
-export function archivePlan(board: Board): { ids: Set<string>; skipped: number } {
+export function archivePlan(board: Board, rootIds?: Iterable<string>): { ids: Set<string>; skipped: number } {
   const tree = validate(board), eligible = new Set<string>(); let skipped = 0;
+  let scope: Set<string> | undefined;
+  if (rootIds !== undefined) {
+    scope = new Set<string>();
+    for (const id of rootIds) {
+      if (!tree.byId.has(id)) throw new Error('节点已不存在，请重新选择');
+      scope.add(id);
+      for (const d of tree.descendants(id)) scope.add(d.id);
+    }
+  }
   for (let i = tree.order.length - 1; i >= 0; i--) {
     const n = tree.order[i];
+    if (scope && !scope.has(n.id)) continue;
     if (n.kind !== 'task' || n.status !== 'done') continue;
     if ((tree.children.get(n.id) ?? []).every(c => eligible.has(c.id))) eligible.add(n.id);
     else skipped++;

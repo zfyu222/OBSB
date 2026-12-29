@@ -1340,6 +1340,10 @@ export class TaskView extends ItemView {
             throw error;
           }
         });
+        const hasChildren = (this.tree.children.get(node.id)?.length ?? 0) > 0;
+        if (hasChildren || (node.kind === 'task' && node.status === 'done')) {
+          item(hasChildren ? '归档分支已完成' : '归档此任务', 'archive', () => this.archive(node.id));
+        }
         if (this.mode === 'map') item('重命名', 'pencil', () => this.beginTitle());
       }
     }
@@ -1413,6 +1417,8 @@ export class TaskView extends ItemView {
       this.iconBtn(actions, 'plusTask', '+ 子任务', () => this.run(() => this.create('task', n.id)), { cls: 'obsb-drawer-btn is-primary', size: 14 });
       const addArea = this.iconBtn(actions, 'plusArea', '+ 子领域', () => this.run(() => this.create('area', n.id)), { cls: 'obsb-drawer-btn', size: 14 });
       const sleep = this.iconBtn(actions, 'moon', '休眠领域', () => this.sleep(n.id), { cls: 'obsb-drawer-btn', size: 14 });
+      const hasChildren = (this.tree.children.get(n.id)?.length ?? 0) > 0;
+      const archiveBranch = this.iconBtn(actions, 'archive', hasChildren ? '归档分支已完成' : '归档此任务', () => this.archive(n.id), { cls: 'obsb-drawer-btn', size: 14 });
       this.iconBtn(actions, 'link', '复制稳定链接', () => this.copyLink(n), { cls: 'obsb-drawer-btn', size: 14 });
       const sourcePath = this.paths.get(n.id) ?? CURRENT;
       this.iconBtn(actions, 'externalLink', '打开源文件', () => this.app.workspace.openLinkText(`${sourcePath}#^${n.id}`, sourcePath), { cls: 'obsb-drawer-btn', size: 14 });
@@ -1422,6 +1428,7 @@ export class TaskView extends ItemView {
         if (this.closed || epoch !== this.detailEpoch) return;
         const isArea = this.draft?.value.kind === 'area';
         addArea.hidden = sleep.hidden = !isArea;
+        archiveBranch.hidden = !(hasChildren || (!isArea && this.draft?.value.status === 'done'));
         pill.textContent = isArea ? '领域' : '任务';
         pill.dataset.kind = isArea ? 'area' : 'task';
         this.markdown?.unload(); this.markdown = new Component(); this.markdown.load(); previewBody.replaceChildren();
@@ -1504,8 +1511,30 @@ export class TaskView extends ItemView {
       if (epoch !== this.detailEpoch) body.remove();
     } catch (e) { if (epoch === this.detailEpoch) el(body, 'p', String(e)); }
   }
-  async archive(): Promise<void> {
+  async archive(rootId?: string): Promise<void> {
     await this.flush();
+    if (rootId !== undefined) {
+      const target = this.tree.byId.get(rootId);
+      if (!target) { new Notice('节点已不存在'); return; }
+      const plan = archivePlan(this.board, [rootId]);
+      if (!plan.ids.size) {
+        new Notice(`「${target.title}」下没有可归档的已完成任务${plan.skipped ? `，跳过 ${plan.skipped} 个仍有未完成后代的父任务` : ''}`);
+        return;
+      }
+      const revision = this.board.revision;
+      const singleSelf = plan.ids.size === 1 && plan.ids.has(rootId);
+      const message = singleSelf
+        ? `从当前文件移出已完成任务「${target.title}」。归档后可在「任务归档」查看或恢复。归档前请确保其他设备修改已同步。`
+        : `从「${target.title}」分支移出 ${plan.ids.size} 个已完成任务。保留所有领域及其他分支任务${plan.skipped ? `，跳过 ${plan.skipped} 个仍有未完成后代的父任务` : ''}。归档前请确保其他设备修改已同步。`;
+      new ConfirmModal(this.plugin, '局部归档已完成任务', message, async () => {
+        await this.plugin.store.removeToBatch(revision, plan.ids, 'archive');
+        if (this.selected && plan.ids.has(this.selected)) { this.selected = null; this.drawerOpen = false; }
+        if (this.focusId && plan.ids.has(this.focusId)) this.focusId = undefined;
+        await this.reload();
+        new Notice(`已归档 ${plan.ids.size} 个任务`);
+      }).open();
+      return;
+    }
     const plan = archivePlan(this.board);
     if (!plan.ids.size) { new Notice(`没有可归档任务${plan.skipped ? `，跳过 ${plan.skipped} 个仍有未完成后代的父任务` : ''}`); return; }
     const revision = this.board.revision;
