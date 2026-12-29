@@ -11,7 +11,7 @@ export interface Curve {
 export interface GraphNode extends LayoutNode { parent?: GraphNode; children: GraphNode[]; task?: TaskNode; box: Box; level: number; }
 export interface GraphGeometry { root: GraphNode; nodes: Map<string, GraphNode>; curves: Map<string, Curve[]>; bounds: Box; order: GraphNode[]; }
 export const GRAPH_ROOT = '__task_root__';
-const colors = ['#6585cc', '#41a390', '#ae85c7', '#d49a54', '#d27486', '#639eaf'];
+const colors = ['#5478d6', '#33a38c', '#8e6ec8', '#d68c3e', '#d1647e', '#3c9ab8'];
 export function bounds(nodes: LayoutNode[]): Box {
   if (!nodes.length) return { x: 0, y: 0, width: 0, height: 0, right: 0, bottom: 0 };
   let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
@@ -20,7 +20,7 @@ export function bounds(nodes: LayoutNode[]): Box {
 }
 export function titleSize(title: string, task = false, measure?: (text: string) => number, maxWidth = 420): { width: number; height: number } {
   const textWidth = measure ? measure(title) : [...title].reduce((w, c) => w + (/[^\x00-\xff]/.test(c) ? 13 : 7), 0);
-  return { width: Math.min(maxWidth, Math.max(44, textWidth + (task ? 32 : 18))), height: 22 };
+  return { width: Math.min(maxWidth, Math.max(44, textWidth + (task ? 38 : 22))), height: 22 };
 }
 export function layoutGraph(tree: Tree, include: Set<string>, collapsed: Set<string>, focus?: string,
   direction: 'mindmap' | 'right' = 'mindmap', measure?: (text: string) => number, editing?: { id: string; title: string; maxWidth: number }): GraphGeometry {

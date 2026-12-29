@@ -726,3 +726,100 @@ test('node menu preserves multi-selection, clones branches once, validates desti
     assert.equal(view.branches[0].title, task.title);
   } finally { await view.onClose(); view.contentEl.remove(); }
 });
+
+test('modern drawer starts collapsed, auto-opens on selection, respects pin-closed, and reopens via toolbar/edge toggle', async () => {
+  const { view } = await setup();
+  try {
+    const body = view.contentEl.querySelector('.obsb-task-body');
+    const drawer = view.contentEl.querySelector('.obsb-task-detail');
+    const edge = view.contentEl.querySelector('.obsb-panel-edge-toggle');
+    assert.equal(drawer.hidden, true);
+    assert.equal(body.classList.contains('has-drawer'), false);
+    assert.equal(edge.classList.contains('is-collapsed'), true);
+    find(view.contentEl, '○ 任务1').click(); await tick();
+    assert.equal(drawer.hidden, false);
+    assert.equal(body.classList.contains('has-drawer'), true);
+    assert.equal(edge.classList.contains('is-collapsed'), false);
+    drawer.querySelector('.obsb-drawer-close').click(); await tick();
+    assert.equal(drawer.hidden, true);
+    find(view.contentEl, 'AAA领域').click(); await tick();
+    assert.equal(drawer.hidden, true, 'pinned-closed drawer stays hidden across selections');
+    find(view.contentEl, '属性').click(); await tick();
+    assert.equal(drawer.hidden, false);
+    edge.click(); await tick();
+    assert.equal(drawer.hidden, true);
+    edge.click(); await tick();
+    assert.equal(drawer.hidden, false);
+  } finally { await view.onClose(); view.contentEl.remove(); }
+});
+
+test('filter bar starts collapsed in map mode, opens via toggle/Ctrl+F/list mode/active filter', async () => {
+  const { view } = await setup();
+  try {
+    const filterBar = view.contentEl.querySelector('.obsb-filterbar');
+    assert.equal(filterBar.hidden, true);
+    find(view.contentEl, '筛选').click(); await tick();
+    assert.equal(filterBar.hidden, false);
+    find(view.contentEl, '筛选').click(); await tick();
+    assert.equal(filterBar.hidden, true);
+    key(view.contentEl, 'f', { ctrlKey: true }); await tick();
+    assert.equal(filterBar.hidden, false);
+    assert.equal(document.activeElement, view.contentEl.querySelector('[aria-label="搜索任务"]'));
+    find(view.contentEl, '筛选').click(); await tick();
+    assert.equal(filterBar.hidden, true);
+    find(view.contentEl, '切换列表').click(); await tick();
+    assert.equal(filterBar.hidden, false);
+    find(view.contentEl, '切换导图').click(); await tick();
+    assert.equal(filterBar.hidden, true);
+    find(view.contentEl, '今天').click(); await tick();
+    assert.equal(filterBar.hidden, false, 'active date filter reveals the filter bar');
+  } finally { await view.onClose(); view.contentEl.remove(); }
+});
+
+test('floating capsule zoom presets, shortcuts popover and focus breadcrumb work cleanly', async () => {
+  const { view } = await setup();
+  try {
+    const capsule = view.contentEl.querySelector('.obsb-floating-capsule');
+    assert.ok(capsule);
+    assert.match(capsule.textContent, /2 个任务/);
+    const zoomBtn = capsule.querySelector('.obsb-capsule-zoom-val');
+    zoomBtn.click(); await tick();
+    const zoomPop = capsule.querySelector('.obsb-zoom-popover');
+    assert.ok(zoomPop);
+    find(zoomPop, '150%').click(); await tick();
+    assert.equal(zoomBtn.textContent, '150%');
+    assert.equal(capsule.querySelector('.obsb-zoom-popover'), null);
+    find(capsule, '快捷键').click(); await tick();
+    const helpPop = capsule.querySelector('.obsb-shortcuts-popover');
+    assert.ok(helpPop);
+    assert.match(helpPop.textContent, /Tab/);
+    key(document, 'Escape'); await tick();
+    assert.equal(capsule.querySelector('.obsb-shortcuts-popover'), null);
+    find(view.contentEl, 'AAA领域').click(); await tick();
+    find(capsule, '聚焦').click(); await tick();
+    const focusBar = view.contentEl.querySelector('.obsb-focus-bar');
+    assert.ok(focusBar);
+    assert.match(focusBar.textContent, /AAA领域/);
+    find(focusBar, '返回 root').click(); await tick();
+    assert.equal(view.contentEl.querySelector('.obsb-focus-bar'), null);
+  } finally { await view.onClose(); view.contentEl.remove(); }
+});
+
+test('modern list rows update status dot, badges and meta live on inspector edits', async () => {
+  const { view } = await setup();
+  try {
+    find(view.contentEl, '切换列表').click(); await tick();
+    const row = () => view.contentEl.querySelector('.obsb-task-row');
+    assert.ok(row().querySelector('.obsb-status-dot'));
+    assert.ok(row().querySelector('.obsb-badge-medium'));
+    row().click(); await tick();
+    inputValue(field(view, 'importance'), 'high'); await tick();
+    inputValue(field(view, 'deadline'), '2026-12-30'); await tick();
+    inputValue(field(view, 'status'), 'done'); await tick();
+    assert.ok(row().querySelector('.obsb-badge-high'));
+    assert.match(row().querySelector('.obsb-badge-deadline').textContent, /2026-12-30/);
+    assert.equal(row().querySelector('.obsb-status-dot').dataset.status, 'done');
+    assert.equal(row().classList.contains('is-done'), true);
+    assert.match(row().querySelector('.obsb-row-meta').textContent, /已完成/);
+  } finally { await view.onClose(); view.contentEl.remove(); }
+});

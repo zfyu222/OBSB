@@ -4,14 +4,16 @@ import { inspector, NodeDraft } from './inspector';
 import { copyBranches, pasteBranches, archivePlan, Board, Kind, newNode, periodNodes, calendarRange, sleepPlan, TaskNode, Tree, upsert, moveTasks, deleteTasks, changeKinds } from './model';
 import { CURRENT, SavedBatch } from './store';
 import { GraphCanvas } from './graph-canvas';
-import { GRAPH_ROOT, GraphGeometry, GraphNode, layoutGraph } from './graph-layout';
+import { GraphGeometry, GraphNode, layoutGraph } from './graph-layout';
 import { Camera } from './graph-viewport';
 import { TaskHistory } from './task-history';
+import { iconButton, IconName, svgIcon } from './icons';
 
 type Source = 'current' | 'archive' | 'sleep';
-const ROW = 56;
+const ROW = 64;
 const URGENT_DAYS = 7;
 const DAY_MS = 86400000;
+const ZOOM_PRESETS = [50, 75, 100, 125, 150, 200];
 const localDate = (): string => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 // 临近截止的边框由浅红渐变到深红；已完成和已取消的任务不再提示。
 function urgencyAlpha(node: TaskNode): number {
@@ -20,6 +22,25 @@ function urgencyAlpha(node: TaskNode): number {
   if (!Number.isFinite(days) || days > URGENT_DAYS) return 0;
   return 0.2 + 0.8 * (1 - Math.max(days, 0) / URGENT_DAYS);
 }
+function isUrgentDeadline(node: TaskNode): boolean {
+  return urgencyAlpha(node) > 0;
+}
+function renderRowBadges(container: HTMLElement, node: TaskNode): void {
+  container.replaceChildren();
+  const priority = el(container, 'span', IMPORTANCE[node.importance], `obsb-badge obsb-badge-${node.importance}`);
+  priority.title = `重要程度：${IMPORTANCE[node.importance]}`;
+  if (node.deadline) {
+    const urgent = isUrgentDeadline(node);
+    const dl = el(container, 'span', node.deadline, `obsb-badge obsb-badge-deadline${urgent ? ' is-urgent' : ''}`);
+    dl.title = `截止日期：${node.deadline}`;
+  }
+}
+function formatRowMeta(node: TaskNode, parentTitle: string): string {
+  const parts = [STATUS[node.status], `${node.estimate / 60}h`, `上级 ${parentTitle}`];
+  if (node.tags.length) parts.push(node.tags.map(t => `#${t}`).join(' '));
+  return parts.join(' · ');
+}
+
 export class TaskView extends ItemView {
   ready: Promise<void> = Promise.resolve();
   board!: Board;
@@ -34,7 +55,25 @@ export class TaskView extends ItemView {
   private paths = new Map<string, string>();
   private contexts = new Set<string>();
   private textIndex = new Map<string, string>();
-  private panel!: HTMLElement; private stage!: HTMLElement; private statusEl!: HTMLElement;
+  private bodyEl!: HTMLElement;
+  private panel!: HTMLElement;
+  private edgeToggle?: HTMLButtonElement;
+  private stage!: HTMLElement;
+  private bannerEl!: HTMLElement;
+  private filterBar!: HTMLElement;
+  private filterToggleBtn?: HTMLButtonElement;
+  private filterBadgeEl?: HTMLElement;
+  private searchInput?: HTMLInputElement;
+  private clearDateBtn?: HTMLButtonElement;
+  private listCountEl?: HTMLElement;
+  private capsuleCountEl?: HTMLElement;
+  private drawerToggleBtn?: HTMLButtonElement;
+  private undoBtn?: HTMLButtonElement;
+  private redoBtn?: HTMLButtonElement;
+  private filterPinnedOpen = false;
+  private drawerOpen = false;
+  private drawerPinnedClosed = false;
+  private statusEl!: HTMLElement;
   private markdown?: Component; private detailEpoch = 0;
   private changeTimer?: number; private queryTimer?: number;
   private renderEpoch = 0;
@@ -54,13 +93,49 @@ export class TaskView extends ItemView {
   private revealNext = false;
   private measure?: (text: string) => number;
   private titleLayoutFrame = 0;
+  private zoomPopover?: HTMLElement;
+  private shortcutsPopover?: HTMLElement;
+  private popoverCleanup?: () => void;
+  private keyListenerAttached = false;
+  private branches: TaskNode[] = [];
   constructor(leaf: WorkspaceLeaf, public plugin: TaskPlugin) { super(leaf); }
   getViewType(): string { return 'obsb-tasks-view'; }
   getDisplayText(): string { return '任务管理'; }
   getIcon(): string { return 'list-tree'; }
-  async onOpen(): Promise<void> { this.closed = false; this.ready = this.reload(); await this.ready; }
+  private iconBtn(
+    parent: HTMLElement,
+    name: IconName,
+    label: string,
+    action: () => unknown,
+    opts: { title?: string; cls?: string; srLabel?: boolean; size?: number } = {}
+  ): HTMLButtonElement {
+    return iconButton(parent, name, label, () => Promise.resolve().then(action).catch(report), opts);
+  }
+  private onContentKeydown = (event: KeyboardEvent): void => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+      event.preventDefault(); event.stopPropagation();
+      this.filterPinnedOpen = true;
+      this.syncFilterBar();
+      this.searchInput?.focus();
+      this.searchInput?.select();
+    }
+  };
+  async onOpen(): Promise<void> {
+    this.closed = false;
+    if (!this.keyListenerAttached) {
+      this.contentEl.addEventListener('keydown', this.onContentKeydown);
+      this.keyListenerAttached = true;
+    }
+    this.ready = this.reload(); await this.ready;
+  }
   async onClose(): Promise<void> {
     this.closed = true;
+    if (this.keyListenerAttached) {
+      this.contentEl.removeEventListener('keydown', this.onContentKeydown);
+      this.keyListenerAttached = false;
+    }
+    this.destroyPopovers();
     if (this.titleLayoutFrame) cancelAnimationFrame(this.titleLayoutFrame);
     this.titleLayoutFrame = 0;
     try { await this.flush(); } catch (e) {
@@ -71,11 +146,108 @@ export class TaskView extends ItemView {
     this.graph?.destroy(); this.graph = undefined;
     this.markdown?.unload(); this.detailEpoch++; this.renderEpoch++;
   }
+  private destroyPopovers(): void {
+    this.popoverCleanup?.();
+    this.popoverCleanup = undefined;
+    this.zoomPopover?.remove();
+    this.zoomPopover = undefined;
+    this.shortcutsPopover?.remove();
+    this.shortcutsPopover = undefined;
+  }
+  private attachPopoverDismiss(popover: HTMLElement, trigger: HTMLElement): void {
+    const doc = this.contentEl.ownerDocument;
+    const onPointerDown = (event: Event): void => {
+      const target = event.target as Node | null;
+      if (target && (popover.contains(target) || trigger.contains(target))) return;
+      this.destroyPopovers();
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') { event.stopPropagation(); this.destroyPopovers(); }
+    };
+    doc.addEventListener('pointerdown', onPointerDown, true);
+    doc.addEventListener('keydown', onKeyDown, true);
+    this.popoverCleanup = () => {
+      doc.removeEventListener('pointerdown', onPointerDown, true);
+      doc.removeEventListener('keydown', onKeyDown, true);
+    };
+  }
   private run(action: () => Promise<void>): Promise<void> {
     const next = this.actions.then(async () => { if (!this.closed) await action(); });
     this.actions = next.catch(() => {}); return next;
   }
   private async flush(): Promise<void> { await this.draft?.flush(); }
+  private activeFilterCount(): number {
+    return [this.query.trim(), this.status, this.start || this.end].filter(Boolean).length;
+  }
+  private syncFilterBar(): void {
+    if (!this.filterBar) return;
+    const count = this.activeFilterCount();
+    const shouldShow = this.mode === 'list' || this.filterPinnedOpen || count > 0;
+    this.filterBar.hidden = !shouldShow;
+    if (this.filterToggleBtn) {
+      this.filterToggleBtn.setAttribute('aria-pressed', String(shouldShow));
+      this.filterToggleBtn.classList.toggle('is-active', shouldShow || count > 0);
+    }
+    if (this.filterBadgeEl) {
+      this.filterBadgeEl.hidden = count === 0;
+      this.filterBadgeEl.textContent = count ? String(count) : '';
+    }
+    if (this.clearDateBtn) {
+      this.clearDateBtn.classList.toggle('is-dim', !this.start && !this.end);
+    }
+  }
+  private syncDrawer(): void {
+    if (!this.panel || !this.bodyEl) return;
+    this.panel.hidden = !this.drawerOpen;
+    this.bodyEl.classList.toggle('has-drawer', this.drawerOpen);
+    this.drawerToggleBtn?.setAttribute('aria-pressed', String(this.drawerOpen));
+    this.drawerToggleBtn?.classList.toggle('is-active', this.drawerOpen);
+    if (this.edgeToggle) {
+      this.edgeToggle.classList.toggle('is-collapsed', !this.drawerOpen);
+      const label = this.drawerOpen ? '收起属性面板' : '展开属性面板';
+      this.edgeToggle.title = label;
+      this.edgeToggle.setAttribute('aria-label', label);
+      this.edgeToggle.setAttribute('aria-expanded', String(this.drawerOpen));
+    }
+  }
+  private syncHistoryButtons(): void {
+    if (this.undoBtn) this.undoBtn.disabled = !this.history.peek();
+    if (this.redoBtn) this.redoBtn.disabled = !this.history.peek(true);
+  }
+  private updateTaskCount(count: number): void {
+    const label = `${count} 个任务`;
+    if (this.capsuleCountEl) this.capsuleCountEl.textContent = label;
+    if (this.listCountEl) this.listCountEl.textContent = label;
+    if (this.statusEl) this.statusEl.textContent = label;
+  }
+  private updateBanner(): void {
+    if (!this.bannerEl) return;
+    this.bannerEl.replaceChildren();
+    this.bannerEl.className = 'obsb-task-banner';
+    if (this.start && this.end && this.start > this.end) {
+      this.bannerEl.hidden = false;
+      this.bannerEl.classList.add('is-error');
+      el(this.bannerEl, 'span', '日期范围无效，完成开始日期不能晚于结束日期');
+      return;
+    }
+    if (this.dirty) {
+      this.bannerEl.hidden = false;
+      this.bannerEl.classList.add('is-warning');
+      el(this.bannerEl, 'span', '文件有变更；操作前请刷新（未保存的编辑不会被覆盖）');
+      const refreshBtn = button(this.bannerEl, '立即刷新', () => this.run(async () => {
+        await this.flush(); this.draft = undefined; this.inlineId = null; await this.reload();
+      }));
+      refreshBtn.className = 'obsb-banner-action';
+      return;
+    }
+    if (this.source !== 'current') {
+      this.bannerEl.hidden = false;
+      this.bannerEl.classList.add('is-readonly');
+      el(this.bannerEl, 'span', `${this.source === 'archive' ? '任务归档' : '休眠领域'} · 只读模式，恢复操作会写入当前文件`);
+      return;
+    }
+    this.bannerEl.hidden = true;
+  }
   private async finishTitle(id = this.inlineId): Promise<void> {
     if (id && this.inlineId !== id) return;
     await this.flush();
@@ -90,11 +262,13 @@ export class TaskView extends ItemView {
   private async select(id: string | null): Promise<void> {
     await this.finishTitle(); this.selected = id;
     this.selectedIds = new Set(id ? [id] : []);
+    if (id && !this.drawerPinnedClosed) this.drawerOpen = true;
     await this.detail(); this.markSelected(); this.stage.focus({ preventScroll: true });
   }
   private async selectMany(ids: string[], primary?: string): Promise<void> {
     await this.finishTitle(); this.selectedIds = new Set(ids.filter(id => this.tree.byId.has(id)));
     this.selected = primary && this.selectedIds.has(primary) ? primary : [...this.selectedIds][this.selectedIds.size - 1] ?? null;
+    if (this.selected && !this.drawerPinnedClosed) this.drawerOpen = true;
     await this.detail(); this.markSelected(); this.stage.focus({ preventScroll: true });
   }
   private markSelected(): void {
@@ -103,11 +277,12 @@ export class TaskView extends ItemView {
   }
   private async commit(edit: (board: Board) => Board, revision = this.board.revision): Promise<Board> {
     const before = this.board, next = await this.plugin.store.change(revision, edit);
-    this.history.record(before, next); this.board = next; return next;
+    this.history.record(before, next); this.board = next; this.syncHistoryButtons(); return next;
   }
   private async undo(redo = false): Promise<void> {
     await this.flush(); const command = this.history.peek(redo); if (!command) return;
     this.board = await this.plugin.store.change(this.board.revision, b => this.history.apply(b, command, redo)); this.history.accept(redo);
+    this.syncHistoryButtons();
     this.inlineId = null;
     if (this.selected && !this.board.nodes.some(n => n.id === this.selected)) this.selected = command.after[0]?.node.parent ?? null;
     this.selectedIds = new Set(this.selected ? [this.selected] : []);
@@ -117,6 +292,7 @@ export class TaskView extends ItemView {
   private async move(ids: string[], target: string | null, placement: 'child' | 'before' | 'after'): Promise<void> {
     await this.flush(); await this.commit(b => moveTasks(b, ids, target, placement));
     this.selectedIds = new Set(ids); this.selected = ids[0] ?? null;
+    if (this.selected && !this.drawerPinnedClosed) this.drawerOpen = true;
     this.revealNext = true;
     this.inlineId = null; this.prepare(); this.draw(); await this.detail(); this.stage.focus({ preventScroll: true });
   }
@@ -141,11 +317,20 @@ export class TaskView extends ItemView {
     for (const card of this.stage.querySelectorAll<HTMLElement>('[data-node-id]')) {
       if (card.dataset.nodeId !== node.id) continue;
       if (card.classList.contains('obsb-task-row')) {
-        const title = card.querySelector('strong'), info = card.querySelector('span');
-        if (title) title.textContent = `${node.status === 'done' ? '✓ ' : ''}${node.title}`;
-        if (info) info.textContent = `${STATUS[node.status]} · ${IMPORTANCE[node.importance]} · 截止 ${node.deadline || '未设置'} · ${node.estimate / 60}h · 上级 ${node.parent ? this.tree.byId.get(node.parent)?.title : 'root'}`;
+        card.dataset.status = node.status;
+        card.dataset.importance = node.importance;
+        card.classList.toggle('is-done', node.status === 'done' || node.status === 'cancelled');
+        const dot = card.querySelector<HTMLElement>('.obsb-status-dot');
+        if (dot) { dot.dataset.status = node.status; dot.textContent = node.status === 'done' ? '✓' : ''; }
+        const title = card.querySelector('.obsb-row-title');
+        if (title) title.textContent = node.title;
+        const badges = card.querySelector<HTMLElement>('.obsb-row-badges');
+        if (badges) renderRowBadges(badges, node);
+        const info = card.querySelector('.obsb-row-meta');
+        if (info) info.textContent = formatRowMeta(node, node.parent ? this.tree.byId.get(node.parent)?.title ?? 'root' : 'root');
       } else {
         card.classList.toggle('area', node.kind === 'area'); card.classList.toggle('task', node.kind === 'task'); card.classList.toggle('done', node.status === 'done');
+        card.classList.toggle('has-notes', !!node.notes);
         const title = card.querySelector('[data-map-title]');
         // Keep an active inline editor and pointer target mounted during asynchronous saves.
         if (!card.querySelector('.obsb-task-inline-title') && title) title.textContent = node.title;
@@ -153,7 +338,7 @@ export class TaskView extends ItemView {
         this.mapAppearance(card, node);
       }
     }
-    this.statusEl.textContent = `当前：${this.nodes.filter(n => n.kind === 'task').length} 个任务 · 归档和休眠不参与当前流程`;
+    this.updateTaskCount(this.nodes.filter(n => n.kind === 'task').length);
   }
   private mapAppearance(card: HTMLElement, node: TaskNode): void {
     if (node.kind === 'task') card.dataset.importance = node.importance;
@@ -162,6 +347,7 @@ export class TaskView extends ItemView {
     if (urgent === '0.00') card.style.removeProperty('--task-urgency-alpha');
     else card.style.setProperty('--task-urgency-alpha', urgent);
     card.dataset.status = node.status;
+    card.classList.toggle('has-notes', !!node.notes);
     const title = card.querySelector('[data-map-title]');
     title?.setAttribute('aria-label', (node.kind === 'task' ? node.status === 'done' ? '✓ ' : '○ ' : '') + node.title);
     let complete = card.querySelector<HTMLButtonElement>('[data-map-complete]');
@@ -208,6 +394,7 @@ export class TaskView extends ItemView {
     const node = { ...newNode(kind, parent), title: kind === 'area' ? '新领域' : '新任务' };
     await this.commit(b => upsert(b, node, afterId));
     this.selected = node.id; this.selectedIds = new Set([node.id]); this.inlineId = null; this.revealNext = true;
+    if (!this.drawerPinnedClosed) this.drawerOpen = true;
     // The newly created node must remain visible even when the old query would hide it.
     this.query = ''; this.status = ''; this.start = ''; this.end = ''; this.mode = 'map';
     this.prepare(); for (const ancestor of this.tree.ancestors(node.id)) this.collapsed.delete(ancestor.id);
@@ -260,7 +447,7 @@ export class TaskView extends ItemView {
     this.dirty = true;
     window.clearTimeout(this.changeTimer);
     this.changeTimer = window.setTimeout(() => {
-      if (this.dirty && this.statusEl) this.statusEl.textContent = '文件有变更；操作前请刷新（未保存的编辑不会被覆盖）';
+      if (this.dirty) this.updateBanner();
     }, 200);
   }
   async reload(): Promise<void> {
@@ -270,9 +457,11 @@ export class TaskView extends ItemView {
       this.batches = this.source === 'current' ? [] : await this.plugin.store.batches(this.source);
       this.prepare(); this.render();
     } catch (e) {
-      this.contentEl.replaceChildren(); el(this.contentEl, 'p', '任务文件无法加载，未覆盖任何内容。', 'obsb-task-error');
-      el(this.contentEl, 'pre', e instanceof Error ? e.message : String(e));
-      button(this.contentEl, '重试', () => this.reload()); report(e);
+      this.contentEl.replaceChildren();
+      const empty = el(this.contentEl, 'div', '', 'obsb-empty-state');
+      el(empty, 'p', '任务文件无法加载，未覆盖任何内容。', 'obsb-task-error');
+      el(empty, 'pre', e instanceof Error ? e.message : String(e));
+      button(empty, '重试', () => this.reload()); report(e);
       throw e;
     }
   }
@@ -306,64 +495,193 @@ export class TaskView extends ItemView {
     this.textIndex = new Map(this.nodes.map(n => [n.id, `${n.title}\n${n.notes}\n${n.tags.join(' ')}`.toLocaleLowerCase()]));
   }
   private render(): void {
+    this.destroyPopovers();
     this.graph?.destroy(); this.graph = undefined;
     this.markdown?.unload(); this.detailEpoch++; this.renderEpoch++;
     this.contentEl.replaceChildren(); this.contentEl.classList.add('obsb-tasks');
-    const bar = el(this.contentEl, 'div', '', 'obsb-task-toolbar');
+
+    // Layer 1: Single-row modern toolbar (Tencent-Docs / Mindmap style)
+    const bar = el(this.contentEl, 'div', '', 'obsb-toolbar');
+    bar.setAttribute('role', 'toolbar');
+    bar.setAttribute('aria-label', '任务管理主工具栏');
+
+    const seg = el(bar, 'div', '', 'obsb-segmented');
     for (const [value, name] of [['current', '当前'], ['archive', '任务归档'], ['sleep', '休眠领域']] as const) {
-      const b = button(bar, name, () => this.run(async () => { await this.flush(); this.draft = undefined; this.inlineId = null; this.source = value; this.selected = null; this.selectedIds.clear(); this.focusId = undefined; this.camera.initialized = false; await this.reload(); }));
+      const b = button(seg, name, () => this.run(async () => {
+        await this.flush(); this.draft = undefined; this.inlineId = null;
+        this.source = value; this.selected = null; this.selectedIds.clear();
+        this.focusId = undefined; this.camera.initialized = false;
+        this.drawerOpen = false;
+        await this.reload();
+      }));
+      b.className = 'obsb-segmented-btn';
       b.classList.toggle('is-active', this.source === value);
+      b.setAttribute('aria-pressed', String(this.source === value));
     }
-    const switchView = button(bar, this.mode === 'map' ? '切换列表' : '切换导图', () => this.run(async () => {
+
+    el(bar, 'span', '', 'obsb-toolbar-sep').setAttribute('aria-hidden', 'true');
+
+    let switchViewBtn: HTMLButtonElement;
+    const renderSwitchLabel = () => {
+      switchViewBtn.replaceChildren();
+      switchViewBtn.appendChild(svgIcon(this.mode === 'map' ? 'list' : 'mindmap', 15));
+      el(switchViewBtn, 'span', this.mode === 'map' ? '切换列表' : '切换导图');
+      const tip = this.mode === 'map' ? '切换到列表视图' : '切换到导图视图';
+      switchViewBtn.title = tip;
+      switchViewBtn.setAttribute('aria-label', tip);
+    };
+    switchViewBtn = button(bar, '', () => this.run(async () => {
       await this.flush(); this.inlineId = null; this.mode = this.mode === 'map' ? 'list' : 'map';
-      switchView.textContent = this.mode === 'map' ? '切换列表' : '切换导图'; this.draw();
+      renderSwitchLabel();
+      this.syncFilterBar();
+      this.draw();
     }));
-    button(bar, '刷新', () => this.run(async () => { await this.flush(); this.draft = undefined; this.inlineId = null; await this.reload(); }));
+    switchViewBtn.className = 'obsb-toolbar-btn';
+    renderSwitchLabel();
+
     if (this.source === 'current') {
-      button(bar, '+ 任务', () => this.run(() => this.create('task')));
-      button(bar, '+ 领域', () => this.run(() => this.create('area')));
-      button(bar, '全局归档已完成', () => this.archive());
-      button(bar, '空领域', () => this.emptyAreas());
+      el(bar, 'span', '', 'obsb-toolbar-sep').setAttribute('aria-hidden', 'true');
+      this.undoBtn = this.iconBtn(bar, 'undo', '撤销', () => this.run(() => this.undo()), {
+        cls: 'obsb-toolbar-icon', title: '撤销 (Ctrl/Cmd+Z)', srLabel: true
+      });
+      this.redoBtn = this.iconBtn(bar, 'redo', '重做', () => this.run(() => this.undo(true)), {
+        cls: 'obsb-toolbar-icon', title: '重做 (Ctrl/Cmd+Y)', srLabel: true
+      });
+      this.syncHistoryButtons();
+      el(bar, 'span', '', 'obsb-toolbar-sep').setAttribute('aria-hidden', 'true');
+      this.iconBtn(bar, 'plusTask', '+ 任务', () => this.run(() => this.create('task')), {
+        cls: 'obsb-toolbar-btn obsb-btn-primary', title: '在顶层新建任务'
+      });
+      this.iconBtn(bar, 'plusArea', '+ 领域', () => this.run(() => this.create('area')), {
+        cls: 'obsb-toolbar-btn', title: '在顶层新建领域'
+      });
+    } else {
+      this.undoBtn = undefined;
+      this.redoBtn = undefined;
     }
-    const filters = el(this.contentEl, 'div', '', 'obsb-task-toolbar');
-    const search = el(filters, 'input'); search.type = 'search'; search.placeholder = '搜索名称、注释、标签'; search.value = this.query;
-    search.setAttribute('aria-label', '搜索任务');
-    search.addEventListener('input', () => {
-      this.query = search.value; window.clearTimeout(this.queryTimer);
-      this.queryTimer = window.setTimeout(() => this.draw(), 140);
+
+    this.filterToggleBtn = button(bar, '', () => {
+      const next = this.filterBar.hidden;
+      this.filterPinnedOpen = next;
+      if (!next && this.mode === 'map' && this.activeFilterCount() > 0) {
+        this.filterPinnedOpen = false;
+      }
+      this.filterBar.hidden = !next;
+      this.filterToggleBtn?.setAttribute('aria-pressed', String(next));
+      this.filterToggleBtn?.classList.toggle('is-active', next || this.activeFilterCount() > 0);
+      if (next) this.searchInput?.focus();
     });
-    const status = el(filters, 'select'); status.setAttribute('aria-label', '状态');
+    this.filterToggleBtn.className = 'obsb-toolbar-btn obsb-filter-toggle';
+    this.filterToggleBtn.title = '展开或收起筛选栏 (Ctrl/Cmd+F)';
+    this.filterToggleBtn.setAttribute('aria-label', '筛选');
+    this.filterToggleBtn.appendChild(svgIcon('filter', 14));
+    el(this.filterToggleBtn, 'span', '筛选');
+    this.filterBadgeEl = el(this.filterToggleBtn, 'span', '', 'obsb-filter-badge');
+    this.filterBadgeEl.hidden = true;
+
+    el(bar, 'div', '', 'obsb-toolbar-spacer');
+
+    if (this.source === 'current') {
+      this.iconBtn(bar, 'archive', '全局归档已完成', () => this.archive(), {
+        cls: 'obsb-toolbar-btn', title: '预览并归档全部已完成任务'
+      });
+      this.iconBtn(bar, 'folderCheck', '空领域', () => this.emptyAreas(), {
+        cls: 'obsb-toolbar-btn', title: '检查可休眠的空领域'
+      });
+      el(bar, 'span', '', 'obsb-toolbar-sep').setAttribute('aria-hidden', 'true');
+    }
+    this.iconBtn(bar, 'refresh', '刷新', () => this.run(async () => {
+      await this.flush(); this.draft = undefined; this.inlineId = null; await this.reload();
+    }), { cls: 'obsb-toolbar-icon', title: '重新加载任务文件', srLabel: true });
+    this.drawerToggleBtn = this.iconBtn(bar, 'panel', '属性', () => {
+      this.drawerOpen = !this.drawerOpen;
+      this.drawerPinnedClosed = !this.drawerOpen;
+      this.syncDrawer();
+    }, { cls: 'obsb-toolbar-btn', title: '展开或收起属性面板' });
+
+    // Layer 2: Collapsible slim filter bar (always mounted for tests & Ctrl+F)
+    this.filterBar = el(this.contentEl, 'div', '', 'obsb-filterbar');
+    const searchWrap = el(this.filterBar, 'div', '', 'obsb-search-wrap');
+    searchWrap.appendChild(svgIcon('search', 14));
+    const search = el(searchWrap, 'input');
+    search.type = 'search';
+    search.placeholder = '搜索名称、注释、标签';
+    search.value = this.query;
+    search.setAttribute('aria-label', '搜索任务');
+    this.searchInput = search;
+    search.addEventListener('input', () => {
+      this.query = search.value;
+      if (this.query.trim()) this.syncFilterBar();
+      window.clearTimeout(this.queryTimer);
+      this.queryTimer = window.setTimeout(() => { this.syncFilterBar(); this.draw(); }, 140);
+    });
+
+    const status = el(this.filterBar, 'select'); status.className = 'obsb-filter-select'; status.setAttribute('aria-label', '状态');
     for (const [value, title] of Object.entries({ '': '所有状态（含已完成）', ...STATUS })) { const o = el(status, 'option', title); o.value = value; }
-    status.value = this.status; status.addEventListener('change', () => { this.status = status.value; this.draw(); });
-    const sort = el(filters, 'select'); sort.setAttribute('aria-label', '列表排序');
+    status.value = this.status; status.addEventListener('change', () => { this.status = status.value; this.syncFilterBar(); this.draw(); });
+
+    const sort = el(this.filterBar, 'select'); sort.className = 'obsb-filter-select'; sort.setAttribute('aria-label', '列表排序');
     for (const [value, title] of [['manual', '原顺序'], ['deadline', '截止日期'], ['importance', '重要程度']]) { const o = el(sort, 'option', title); o.value = value; }
     sort.value = this.sorting; sort.addEventListener('change', () => { this.sorting = sort.value; this.draw(); });
-    const dates = el(this.contentEl, 'div', '', 'obsb-task-toolbar');
-    el(dates, 'span', '完成日期');
+
+    el(this.filterBar, 'span', '', 'obsb-toolbar-sep').setAttribute('aria-hidden', 'true');
+
+    const dateGroup = el(this.filterBar, 'div', '', 'obsb-date-group');
+    dateGroup.appendChild(svgIcon('calendar', 14));
     const dateInput = (key: 'start' | 'end', title: string) => {
-      const input = el(dates, 'input');
+      const input = el(dateGroup, 'input');
       input.type = 'date'; input.setAttribute('aria-label', title); input.value = this[key];
-      input.addEventListener('change', () => { this[key] = input.value; this.draw(); });
+      input.addEventListener('change', () => { this[key] = input.value; this.syncFilterBar(); this.draw(); });
       return input;
     };
     const start = dateInput('start', '完成开始日期');
-    el(dates, 'span', '至');
+    el(dateGroup, 'span', '–', 'obsb-date-sep');
     const end = dateInput('end', '完成结束日期');
+
+    const quickGroup = el(this.filterBar, 'div', '', 'obsb-quick-pills');
     for (const [preset, title] of [['lastWeek', '上周'], ['thisWeek', '本周'], ['today', '今天']] as const) {
-      const quick = button(dates, title, () => {
+      const quick = button(quickGroup, title, () => {
         const range = calendarRange(preset);
-        start.value = this.start = range.start; end.value = this.end = range.end; this.draw();
+        start.value = this.start = range.start; end.value = this.end = range.end;
+        this.syncFilterBar(); this.draw();
       });
+      quick.className = 'obsb-quick-pill';
       quick.title = preset === 'today' ? '按本机日期筛选今天' : '按本机日期筛选自然周（周一至周日）';
     }
-    button(dates, '清除日期', () => { start.value = this.start = ''; end.value = this.end = ''; this.draw(); });
-    this.statusEl = el(this.contentEl, 'div', '', 'obsb-task-hint');
-    const body = el(this.contentEl, 'div', '', 'obsb-task-body');
-    this.stage = el(body, 'div', '', 'obsb-task-stage'); this.panel = el(body, 'aside', '', 'obsb-task-detail');
+    this.clearDateBtn = this.iconBtn(this.filterBar, 'xCircle', '清除日期', () => {
+      start.value = this.start = ''; end.value = this.end = '';
+      this.syncFilterBar(); this.draw();
+    }, { cls: 'obsb-toolbar-btn obsb-clear-date', title: '清除完成日期筛选', size: 14 });
+    this.listCountEl = el(this.filterBar, 'span', '', 'obsb-list-count');
+    this.statusEl = this.listCountEl;
+
+    // Layer 3: Conditional banner (invalid dates / external change / readonly)
+    this.bannerEl = el(this.contentEl, 'div', '', 'obsb-task-banner');
+    this.bannerEl.hidden = true;
+
+    // Layer 4: Full-bleed workspace (stage + edge toggle + collapsible right drawer)
+    this.bodyEl = el(this.contentEl, 'div', '', 'obsb-task-body');
+    this.stage = el(this.bodyEl, 'div', '', 'obsb-task-stage');
     this.stage.tabIndex = 0; this.stage.setAttribute('aria-label', '任务思维导图');
     this.stage.addEventListener('contextmenu', event => this.contextMenu(event));
     this.stage.addEventListener('keydown', event => this.diagramKey(event));
-    this.draw(); void this.detail();
+
+    this.edgeToggle = button(this.bodyEl, '', () => {
+      this.drawerOpen = !this.drawerOpen;
+      this.drawerPinnedClosed = !this.drawerOpen;
+      this.syncDrawer();
+    });
+    this.edgeToggle.className = 'obsb-panel-edge-toggle';
+    this.edgeToggle.appendChild(svgIcon('chevron', 13));
+
+    this.panel = el(this.bodyEl, 'aside', '', 'obsb-task-detail');
+    this.panel.setAttribute('aria-label', '节点属性面板');
+
+    this.syncFilterBar();
+    this.syncDrawer();
+    this.updateBanner();
+    this.draw();
+    void this.detail();
   }
   private matches(): Set<string> {
     const q = this.query.toLocaleLowerCase().trim();
@@ -373,21 +691,25 @@ export class TaskView extends ItemView {
       (!this.status || n.kind === 'task' && n.status === this.status) && (!period || period.has(n.id))).map(n => n.id));
   }
   private draw(): void {
+    this.destroyPopovers();
     const priorViewport = this.stage.querySelector<HTMLElement>('.obsb-task-viewport');
     if (priorViewport && !this.graph) this.listScroll = priorViewport.scrollTop;
     const editing = this.stage.querySelector<HTMLInputElement>('.obsb-task-inline-title');
     const caret = editing && document.activeElement === editing ? [editing.selectionStart, editing.selectionEnd] : undefined;
     this.graph?.destroy(); this.graph = undefined;
+    this.capsuleCountEl = undefined;
     const epoch = ++this.renderEpoch; this.stage.replaceChildren();
     try {
       const matches = this.matches();
-      this.statusEl.textContent = `${this.source === 'current' ? '当前' : '查询'}：${[...matches].filter(id => this.tree.byId.get(id)?.kind === 'task').length} 个任务 · ${this.source === 'current' ? '归档和休眠不参与当前流程' : '只读；恢复操作会写入当前文件'}`;
-      if (this.start && this.end && this.start > this.end) this.statusEl.textContent = '日期范围无效，完成开始日期不能晚于结束日期';
+      const count = [...matches].filter(id => this.tree.byId.get(id)?.kind === 'task').length;
+      if (this.listCountEl) this.listCountEl.hidden = this.mode !== 'list';
+      this.updateBanner();
+      this.syncHistoryButtons();
       if (this.mode === 'list') this.list(matches, epoch); else this.map(matches, epoch);
+      this.updateTaskCount(count);
       this.markSelected();
       if (caret) { const input = this.stage.querySelector<HTMLInputElement>('.obsb-task-inline-title'); input?.focus({ preventScroll: true }); input?.setSelectionRange(caret[0], caret[1]); }
     } catch (e) {
-      this.statusEl.textContent = '';
       el(this.stage, 'p', e instanceof Error ? e.message : String(e), 'obsb-task-error');
     }
   }
@@ -395,7 +717,7 @@ export class TaskView extends ItemView {
     const rows = this.tree.order.filter(n => n.kind === 'task' && matches.has(n.id));
     if (this.sorting === 'deadline') rows.sort((a, b) => (a.deadline || '9999').localeCompare(b.deadline || '9999'));
     if (this.sorting === 'importance') { const rank = { high: 0, medium: 1, low: 2 }; rows.sort((a, b) => rank[a.importance] - rank[b.importance]); }
-    const viewport = el(this.stage, 'div', '', 'obsb-task-viewport');
+    const viewport = el(this.stage, 'div', '', 'obsb-task-viewport obsb-list-viewport');
     const space = el(viewport, 'div', '', 'obsb-task-list-space'); space.style.height = `${rows.length * ROW}px`;
     const paint = (): void => {
       if (epoch !== this.renderEpoch) return;
@@ -404,10 +726,19 @@ export class TaskView extends ItemView {
       for (let i = start; i < end; i++) {
         const n = rows[i], row = el(space, 'button', '', 'obsb-task-row'); row.type = 'button';
         row.style.top = `${i * ROW}px`; row.style.height = `${ROW}px`;
-        el(row, 'strong', `${n.status === 'done' ? '✓ ' : ''}${n.title}`);
-        const parent = n.parent ? this.tree.byId.get(n.parent)?.title : 'root';
-        el(row, 'span', `${STATUS[n.status]} · ${IMPORTANCE[n.importance]} · 截止 ${n.deadline || '未设置'} · ${n.estimate / 60}h · 上级 ${parent}`, 'obsb-task-hint');
-        row.dataset.nodeId = n.id; row.classList.toggle('is-selected', this.selectedIds.has(n.id));
+        row.dataset.nodeId = n.id;
+        row.dataset.status = n.status;
+        row.dataset.importance = n.importance;
+        row.classList.toggle('is-done', n.status === 'done' || n.status === 'cancelled');
+        row.classList.toggle('is-selected', this.selectedIds.has(n.id));
+        const main = el(row, 'div', '', 'obsb-row-main');
+        const dot = el(main, 'span', n.status === 'done' ? '✓' : '', 'obsb-status-dot');
+        dot.dataset.status = n.status;
+        el(main, 'strong', n.title, 'obsb-row-title');
+        const badges = el(main, 'span', '', 'obsb-row-badges');
+        renderRowBadges(badges, n);
+        const parent = n.parent ? this.tree.byId.get(n.parent)?.title ?? 'root' : 'root';
+        el(row, 'span', formatRowMeta(n, parent), 'obsb-row-meta obsb-task-hint');
         row.addEventListener('click', () => { void this.run(() => this.select(n.id)).catch(report); });
       }
     };
@@ -421,7 +752,17 @@ export class TaskView extends ItemView {
       if (selectedIndex >= 0 && (selectedIndex * ROW < viewport.scrollTop || selectedIndex * ROW + ROW > viewport.scrollTop + (viewport.clientHeight || 600))) viewport.scrollTop = selectedIndex * ROW;
     }
     paint();
-    if (!rows.length) el(this.stage, 'p', '没有匹配任务。');
+    if (!rows.length) {
+      const empty = el(this.stage, 'div', '', 'obsb-empty-state');
+      empty.appendChild(svgIcon('list', 28));
+      el(empty, 'p', '没有匹配的任务');
+      if (this.activeFilterCount() > 0) {
+        button(empty, '清除筛选条件', () => {
+          this.query = ''; this.status = ''; this.start = ''; this.end = '';
+          this.render();
+        }).className = 'obsb-btn-subtle';
+      }
+    }
   }
   private geometry(matches: Set<string>): GraphGeometry {
     if (this.revealNext && this.selected) for (const ancestor of this.tree.ancestors(this.selected)) this.collapsed.delete(ancestor.id);
@@ -435,7 +776,11 @@ export class TaskView extends ItemView {
     }
     if (!this.measure && typeof CanvasRenderingContext2D !== 'undefined') {
       const context = this.stage.ownerDocument.createElement('canvas').getContext('2d');
-      if (context) { context.font = '13px ' + (getComputedStyle(this.stage).fontFamily || 'sans-serif'); this.measure = text => context.measureText(text).width; }
+      if (context) {
+        const family = getComputedStyle(this.stage).fontFamily || 'sans-serif';
+        context.font = '600 13px ' + family;
+        this.measure = text => Math.ceil(context.measureText(text).width) + 2;
+      }
     }
     const filtered = !!(this.query || this.status || this.start || this.end);
     const editing = this.inlineId && this.draft?.value.id === this.inlineId
@@ -456,42 +801,90 @@ export class TaskView extends ItemView {
     }
     if (next) { await this.select(next.task?.id ?? null); this.graph?.reveal(next.id); }
   }
-  private map(matches: Set<string>, _epoch: number): void {
-    const controls = el(this.stage, 'div', '', 'obsb-task-map-controls');
-    controls.setAttribute('aria-label', '导图工具栏');
-    const tool = (text: string, title: string, action: () => unknown): HTMLButtonElement => {
-      const b = button(controls, text, action); b.title = title; b.setAttribute('aria-label', title); return b;
-    };
-    let pan = false;
-    const panButton = tool('✋', '切换左键平移模式；右键始终可以平移', () => {
-      pan = !pan; if (this.graph) this.graph.gestures.panMode = pan; panButton.classList.toggle('is-active', pan);
+  private renderFocusBar(): void {
+    if (!this.focusId) return;
+    const focused = this.tree.byId.get(this.focusId);
+    if (!focused) return;
+    const bar = el(this.stage, 'div', '', 'obsb-focus-bar');
+    bar.setAttribute('aria-label', '聚焦路径');
+    const rootCrumb = button(bar, 'root', () => { this.focusId = undefined; this.camera.initialized = false; this.draw(); });
+    rootCrumb.className = 'obsb-focus-crumb';
+    const chain = [...this.tree.ancestors(focused.id), focused];
+    for (const item of chain) {
+      el(bar, 'span', '/', 'obsb-focus-sep');
+      const isCurrent = item.id === focused.id;
+      const crumb = button(bar, item.title, () => {
+        if (isCurrent) return;
+        this.focusId = item.id; this.selected = item.id; this.selectedIds = new Set([item.id]);
+        this.camera.initialized = false; this.draw();
+      });
+      crumb.className = 'obsb-focus-crumb' + (isCurrent ? ' is-current' : '');
+    }
+    const exit = button(bar, '返回 root', () => {
+      this.focusId = undefined; this.camera.initialized = false; this.draw();
     });
-    const undo = tool('↶', '撤销 Ctrl/Cmd+Z', () => this.run(() => this.undo()));
-    const redo = tool('↷', '重做 Ctrl/Cmd+Y', () => this.run(() => this.undo(true)));
-    if (this.source !== 'current') undo.hidden = redo.hidden = true;
-    tool('−', '缩小', () => this.graph?.gestures.zoom(this.camera.scale / 1.15));
-    const scale = tool('100%', '恢复 100%', () => this.graph?.gestures.zoom(1));
-    tool('+', '放大', () => this.graph?.gestures.zoom(this.camera.scale * 1.15));
-    tool('⌾', '回到中心 Home', () => this.graph?.center());
-    tool('⤢', '适应画布', () => this.graph?.fit());
-    const layout = el(controls, 'select'); layout.setAttribute('aria-label', '导图布局');
-    for (const [value, title] of [['mindmap', '双侧导图'], ['right', '向右展开']]) { const o = el(layout, 'option', title); o.value = value; }
-    layout.value = this.direction; layout.addEventListener('change', () => { this.direction = layout.value as typeof this.direction; this.camera.initialized = false; this.draw(); });
-    tool('聚焦', '只看选中节点及其子树', () => this.run(async () => {
-      await this.flush(); if (this.selected) { this.focusId = this.selected; this.camera.initialized = false; this.draw(); }
-    }));
-    if (this.focusId) tool('返回 root', '返回完整任务图', () => { this.focusId = undefined; this.camera.initialized = false; this.draw(); });
-    tool('收起全部', '收起全部分支', () => this.run(async () => { await this.flush(); this.collapsed = new Set(this.nodes.map(n => n.id)); this.draw(); }));
-    tool('展开全部', '展开全部分支', () => this.run(async () => { await this.flush(); this.collapsed.clear(); this.draw(); }));
-    el(this.stage, 'div', this.source === 'current'
-      ? '右键拖动画布 · 左键框选 / 拖动节点 · Ctrl 滚轮缩放 · Tab 子任务 / Enter 同级 · Space 编辑'
-      : '右键平移 · Ctrl 滚轮缩放 · 历史视图只读', 'obsb-task-hint');
+    exit.className = 'obsb-focus-exit';
+  }
+  private toggleZoomPopover(trigger: HTMLButtonElement): void {
+    const existing = this.zoomPopover;
+    this.destroyPopovers();
+    if (existing) return;
+    const pop = el(trigger.parentElement!, 'div', '', 'obsb-zoom-popover');
+    pop.setAttribute('role', 'menu');
+    const current = Math.round(this.camera.scale * 100);
+    for (const pct of ZOOM_PRESETS) {
+      const option = button(pop, `${pct}%`, () => {
+        this.graph?.gestures.zoom(pct / 100);
+        this.destroyPopovers();
+      });
+      option.className = 'obsb-zoom-option' + (current === pct ? ' is-active' : '');
+    }
+    el(pop, 'div', '', 'obsb-zoom-divider');
+    const fitOpt = button(pop, '适应画布', () => {
+      this.graph?.fit();
+      this.destroyPopovers();
+    });
+    fitOpt.className = 'obsb-zoom-option';
+    this.zoomPopover = pop;
+    this.attachPopoverDismiss(pop, trigger);
+  }
+  private toggleShortcutsPopover(trigger: HTMLButtonElement): void {
+    const existing = this.shortcutsPopover;
+    this.destroyPopovers();
+    if (existing) return;
+    const pop = el(trigger.parentElement!, 'div', '', 'obsb-shortcuts-popover');
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', '快捷键提示');
+    el(pop, 'h4', '快捷键与操作');
+    const shortcuts: [string, string][] = [
+      ['Tab', '添加子任务'],
+      ['Enter', '添加同级节点'],
+      ['Space / F2', '重命名节点'],
+      ['右键拖动', '平移画布'],
+      ['右键节点', '复制分支与快捷菜单'],
+      ['Ctrl + 滚轮', '以鼠标为中心缩放'],
+      ['Ctrl + F', '展开筛选并搜索'],
+      ['Delete', '删除选中子树'],
+      ['Ctrl + Z / Y', '撤销 / 重做'],
+      ['Home', '回到中心']
+    ];
+    for (const [k, desc] of shortcuts) {
+      const row = el(pop, 'div', '', 'obsb-shortcut-row');
+      el(row, 'kbd', k);
+      el(row, 'span', desc);
+    }
+    this.shortcutsPopover = pop;
+    this.attachPopoverDismiss(pop, trigger);
+  }
+  private map(matches: Set<string>, _epoch: number): void {
+    let scaleBtn!: HTMLButtonElement;
     this.graph = new GraphCanvas(this.stage, this.geometry(matches), this.camera, {
       selected: () => this.selectedIds,
       select: (ids, primary) => { void this.run(() => this.selectMany(ids, primary)).catch(report); },
       move: (ids, target, placement) => { void this.run(() => this.move(ids, target, placement)).catch(report); },
       scaleChanged: value => {
-        scale.textContent = Math.round(value * 100) + '%'; undo.disabled = !this.history.peek(); redo.disabled = !this.history.peek(true);
+        if (scaleBtn) scaleBtn.textContent = Math.round(value * 100) + '%';
+        this.syncHistoryButtons();
       },
       edit: id => { void this.run(async () => { if (this.selected !== id) await this.select(id); await this.beginTitle(); }).catch(report); },
       render: (card, node) => {
@@ -525,8 +918,71 @@ export class TaskView extends ItemView {
       }
     }, this.source !== 'current');
     if (this.revealNext && this.selected) { this.graph.reveal(this.selected); this.revealNext = false; }
+
+    // Floating focus breadcrumb (top-left, only when focused)
+    this.renderFocusBar();
+
+    // Floating frosted-glass bottom-right capsule (Mindmap style)
+    const capsule = el(this.stage, 'div', '', 'obsb-floating-capsule');
+    capsule.setAttribute('role', 'toolbar');
+    capsule.setAttribute('aria-label', '导图控制栏');
+    capsule.addEventListener('mousedown', e => {
+      if (e.button === 0 && !(e.target as HTMLElement).closest('select')) e.preventDefault();
+    });
+    this.capsuleCountEl = el(capsule, 'span', '', 'obsb-capsule-count');
+    el(capsule, 'span', '', 'obsb-capsule-sep').setAttribute('aria-hidden', 'true');
+
+    let pan = false;
+    const panBtn = this.iconBtn(capsule, 'hand', '平移模式', () => {
+      pan = !pan; if (this.graph) this.graph.gestures.panMode = pan;
+      panBtn.classList.toggle('is-active', pan);
+      panBtn.setAttribute('aria-pressed', String(pan));
+    }, { cls: 'obsb-capsule-btn', title: '切换左键平移模式；右键始终可以平移', srLabel: true });
+    panBtn.setAttribute('aria-pressed', 'false');
+
+    const layout = el(capsule, 'select');
+    layout.className = 'obsb-capsule-select';
+    layout.setAttribute('aria-label', '导图布局');
+    for (const [value, title] of [['mindmap', '双侧导图'], ['right', '向右展开']]) { const o = el(layout, 'option', title); o.value = value; }
+    layout.value = this.direction;
+    layout.addEventListener('change', () => { this.direction = layout.value as typeof this.direction; this.camera.initialized = false; this.draw(); });
+
+    this.iconBtn(capsule, 'focus', '聚焦', () => this.run(async () => {
+      await this.flush(); if (this.selected) { this.focusId = this.selected; this.camera.initialized = false; this.draw(); }
+    }), { cls: 'obsb-capsule-btn', title: '聚焦：只看选中节点及其子树', srLabel: true });
+
+    this.iconBtn(capsule, 'collapseAll', '收起全部', () => this.run(async () => {
+      await this.flush(); this.collapsed = new Set(this.nodes.map(n => n.id)); this.draw();
+    }), { cls: 'obsb-capsule-btn', title: '收起全部分支', srLabel: true });
+
+    this.iconBtn(capsule, 'expandAll', '展开全部', () => this.run(async () => {
+      await this.flush(); this.collapsed.clear(); this.draw();
+    }), { cls: 'obsb-capsule-btn', title: '展开全部分支', srLabel: true });
+
+    this.iconBtn(capsule, 'center', '回到中心', () => this.graph?.center(), {
+      cls: 'obsb-capsule-btn', title: '回到中心 Home', srLabel: true
+    });
+    this.iconBtn(capsule, 'fit', '适应画布', () => this.graph?.fit(), {
+      cls: 'obsb-capsule-btn', title: '适应画布', srLabel: true
+    });
+
+    el(capsule, 'span', '', 'obsb-capsule-sep').setAttribute('aria-hidden', 'true');
+
+    const zoomGroup = el(capsule, 'div', '', 'obsb-capsule-zoom');
+    const zoomOut = button(zoomGroup, '−', () => this.graph?.gestures.zoom(this.camera.scale / 1.15));
+    zoomOut.className = 'obsb-capsule-btn'; zoomOut.title = '缩小'; zoomOut.setAttribute('aria-label', '缩小');
+    scaleBtn = button(zoomGroup, Math.round(this.camera.scale * 100) + '%', () => this.toggleZoomPopover(scaleBtn));
+    scaleBtn.className = 'obsb-capsule-zoom-val'; scaleBtn.title = '缩放预设'; scaleBtn.setAttribute('aria-label', '缩放预设');
+    const zoomIn = button(zoomGroup, '+', () => this.graph?.gestures.zoom(this.camera.scale * 1.15));
+    zoomIn.className = 'obsb-capsule-btn'; zoomIn.title = '放大'; zoomIn.setAttribute('aria-label', '放大');
+
+    el(capsule, 'span', '', 'obsb-capsule-sep').setAttribute('aria-hidden', 'true');
+
+    const helpWrap = el(capsule, 'div', '', 'obsb-popover-anchor');
+    const helpBtn = this.iconBtn(helpWrap, 'help', '快捷键', () => this.toggleShortcutsPopover(helpBtn), {
+      cls: 'obsb-capsule-btn', title: '快捷键提示', srLabel: true
+    });
   }
-  private branches: TaskNode[] = [];
 
   private async copyLink(n: TaskNode): Promise<void> {
     const uri = `obsidian://obsb-task?vault=${encodeURIComponent(this.app.vault.getName())}&id=${encodeURIComponent(n.id)}`;
@@ -584,6 +1040,7 @@ export class TaskView extends ItemView {
     const copies = next.nodes.filter(n => !this.tree.byId.has(n.id));
     this.selectedIds = new Set(copies.filter(n => n.parent === parent).map(n => n.id));
     this.selected = copies[0].id;
+    if (!this.drawerPinnedClosed) this.drawerOpen = true;
     this.prepare();
     for (const ancestor of this.tree.ancestors(this.selected)) this.collapsed.delete(ancestor.id);
     this.revealNext = true;
@@ -593,25 +1050,63 @@ export class TaskView extends ItemView {
 
   private async detail(): Promise<void> {
     const epoch = ++this.detailEpoch; this.markdown?.unload(); this.panel.replaceChildren(); this.draft = undefined;
+    this.syncDrawer();
     const n = this.selected ? this.tree.byId.get(this.selected) : undefined;
-    if (!n) { el(this.panel, 'h3', 'root'); el(this.panel, 'p', '选中 root 按 Tab 或 Enter 直接添加任务。选中节点后，在这里修改属性；改动选项或离开输入框自动保存。'); return; }
-    el(this.panel, 'h3', this.source === 'current' ? '节点属性' : n.title);
-    if (this.source === 'current' && this.selectedIds.size > 1) el(this.panel, 'p', `已选中 ${this.selectedIds.size} 个节点：节点类型应用于全部选中节点，其他属性仅编辑当前节点。`);
-    if (this.source !== 'current') {
-      el(this.panel, 'p', n.kind === 'area' ? '领域（只读）' : `${STATUS[n.status]} · 重要程度：${IMPORTANCE[n.importance]}（只读）`);
-      if (n.kind === 'task') el(this.panel, 'p', `截止：${n.deadline || '未设置'}\n计划：${n.planned || '未设置'}\n预计：${n.estimate / 60}h · 实际：${n.actual / 60}h\n完成：${n.completed ? new Date(n.completed).toLocaleString() : '未完成'}`);
+
+    const header = el(this.panel, 'div', '', 'obsb-drawer-header');
+    const titleWrap = el(header, 'div', '', 'obsb-drawer-title-wrap');
+    el(titleWrap, 'h3', !n ? 'root' : this.source === 'current' ? '节点属性' : n.title);
+    const pillText = !n ? '根' : this.source !== 'current' ? '只读' : n.kind === 'area' ? '领域' : '任务';
+    const pill = el(titleWrap, 'span', pillText, 'obsb-type-pill');
+    pill.dataset.kind = !n ? 'root' : this.source !== 'current' ? 'readonly' : n.kind;
+    const closeBtn = this.iconBtn(header, 'close', '关闭属性面板', () => {
+      this.drawerOpen = false;
+      this.drawerPinnedClosed = true;
+      this.syncDrawer();
+    }, { cls: 'obsb-drawer-close', title: '关闭属性面板', srLabel: true, size: 16 });
+    closeBtn.tabIndex = 0;
+
+    const drawerBody = el(this.panel, 'div', '', 'obsb-drawer-body');
+    if (!n) {
+      const guide = el(drawerBody, 'section', '', 'obsb-panel-card');
+      el(guide, 'h4', '快速开始');
+      el(guide, 'p', '选中 root 按 Tab 或 Enter 直接添加任务。选中节点后，在这里编辑属性；改动选项或离开输入框自动保存。', 'obsb-drawer-hint');
+      if (this.source === 'current') {
+        const quick = el(guide, 'div', '', 'obsb-drawer-actions');
+        this.iconBtn(quick, 'plusTask', '+ 任务', () => this.run(() => this.create('task')), { cls: 'obsb-drawer-btn is-primary', size: 14 });
+        this.iconBtn(quick, 'plusArea', '+ 领域', () => this.run(() => this.create('area')), { cls: 'obsb-drawer-btn', size: 14 });
+      }
+      const tips = el(drawerBody, 'section', '', 'obsb-panel-card');
+      el(tips, 'h4', '常用操作');
+      for (const [k, v] of [['Tab / Enter', '子任务 / 同级'], ['Space / F2', '原位重命名'], ['Ctrl + F', '搜索与筛选'], ['右键拖动', '平移画布'], ['Ctrl + 滚轮', '缩放画布']] as const) {
+        const row = el(tips, 'div', '', 'obsb-shortcut-row');
+        el(row, 'kbd', k); el(row, 'span', v);
+      }
+      return;
     }
-    const actions = el(this.panel, 'div', '', 'obsb-task-toolbar');
+
+    if (this.source === 'current' && this.selectedIds.size > 1) {
+      el(drawerBody, 'div', `已选中 ${this.selectedIds.size} 个节点：节点类型应用于全部选中节点，其他属性仅编辑当前节点。`, 'obsb-multi-select-banner');
+    }
+
+    const actions = el(drawerBody, 'div', '', 'obsb-drawer-actions');
     if (this.source === 'current') {
-      button(actions, '+ 子任务', () => this.run(() => this.create('task', n.id)));
-      const addArea = button(actions, '+ 子领域', () => this.run(() => this.create('area', n.id)));
-      const sleep = button(actions, '休眠领域', () => this.sleep(n.id));
-      const body = document.createElement('div'); body.className = 'obsb-task-notes markdown-rendered';
+      this.iconBtn(actions, 'plusTask', '+ 子任务', () => this.run(() => this.create('task', n.id)), { cls: 'obsb-drawer-btn is-primary', size: 14 });
+      const addArea = this.iconBtn(actions, 'plusArea', '+ 子领域', () => this.run(() => this.create('area', n.id)), { cls: 'obsb-drawer-btn', size: 14 });
+      const sleep = this.iconBtn(actions, 'moon', '休眠领域', () => this.sleep(n.id), { cls: 'obsb-drawer-btn', size: 14 });
+      this.iconBtn(actions, 'link', '复制稳定链接', () => this.copyLink(n), { cls: 'obsb-drawer-btn', size: 14 });
+      const sourcePath = this.paths.get(n.id) ?? CURRENT;
+      this.iconBtn(actions, 'externalLink', '打开源文件', () => this.app.workspace.openLinkText(`${sourcePath}#^${n.id}`, sourcePath), { cls: 'obsb-drawer-btn', size: 14 });
+
+      const previewBody = document.createElement('div'); previewBody.className = 'obsb-task-notes markdown-rendered';
       const renderNotes = (): void => {
         if (this.closed || epoch !== this.detailEpoch) return;
-        addArea.hidden = sleep.hidden = this.draft?.value.kind !== 'area';
-        this.markdown?.unload(); this.markdown = new Component(); this.markdown.load(); body.replaceChildren();
-        void MarkdownRenderer.render(this.app, this.draft?.value.notes || '*暂无注释*', body, CURRENT, this.markdown).catch(report);
+        const isArea = this.draft?.value.kind === 'area';
+        addArea.hidden = sleep.hidden = !isArea;
+        pill.textContent = isArea ? '领域' : '任务';
+        pill.dataset.kind = isArea ? 'area' : 'task';
+        this.markdown?.unload(); this.markdown = new Component(); this.markdown.load(); previewBody.replaceChildren();
+        void MarkdownRenderer.render(this.app, this.draft?.value.notes || '*暂无注释*', previewBody, CURRENT, this.markdown).catch(report);
       };
       this.draft = new NodeDraft(n, this.board.revision, async (draft, revision) => {
         const previousParent = this.tree.byId.get(draft.id)?.parent;
@@ -630,7 +1125,7 @@ export class TaskView extends ItemView {
         }
       });
       const draft = this.draft;
-      inspector(this.panel, this.draft, this.board, renderNotes, () => {
+      inspector(drawerBody, this.draft, this.board, renderNotes, () => {
         new ConfirmModal(this.plugin, '重新加载文件', '放弃当前节点未保存的修改。需要保留时，请先使用“复制未保存内容”。', async () => {
           this.draft = undefined; this.inlineId = null; await this.reload();
         }).open();
@@ -645,24 +1140,50 @@ export class TaskView extends ItemView {
           await this.commit(board => changeKinds(board, ids, kind));
           if (!this.closed) { this.prepare(); this.draw(); await this.detail(); }
         });
-      });
-      el(this.panel, 'h4', '注释预览'); this.panel.append(body);
-    } else {
-      const saved = [...this.batches].reverse().find(b => b.batch.nodes.some(item => item.id === n.id));
-      if (saved && !this.board.nodes.some(item => item.id === n.id)) button(actions, saved.batch.kind === 'sleep' ? '恢复领域（含该批次节点）' : '恢复此归档批次', () => {
+      }, previewBody);
+      return;
+    }
+
+    // Readonly (archive / sleep) drawer
+    const saved = [...this.batches].reverse().find(b => b.batch.nodes.some(item => item.id === n.id));
+    if (saved && !this.board.nodes.some(item => item.id === n.id)) {
+      const restore = button(actions, saved.batch.kind === 'sleep' ? '恢复领域（含该批次节点）' : '恢复此归档批次', () => {
         new ConfirmModal(this.plugin, '恢复到当前文件', `恢复该批次 ${saved.batch.nodes.length} 个节点及必要祖先。归档任务保持完成状态。`, async () => {
           await this.plugin.store.restore(this.board.revision, saved.path); await this.reload();
         }).open();
       });
+      restore.className = 'obsb-drawer-btn is-primary obsb-span-full';
     }
-    button(actions, '复制稳定链接', () => this.copyLink(n));
-    const source = this.paths.get(n.id) ?? CURRENT;
-    button(actions, '打开源文件', () => this.app.workspace.openLinkText(`${source}#^${n.id}`, source));
-    if (this.source === 'current') return;
-    const body = el(this.panel, 'div', '', 'obsb-task-notes markdown-rendered');
+    this.iconBtn(actions, 'link', '复制稳定链接', () => this.copyLink(n), { cls: 'obsb-drawer-btn', size: 14 });
+    const sourcePath = this.paths.get(n.id) ?? CURRENT;
+    this.iconBtn(actions, 'externalLink', '打开源文件', () => this.app.workspace.openLinkText(`${sourcePath}#^${n.id}`, sourcePath), { cls: 'obsb-drawer-btn', size: 14 });
+
+    const infoCard = el(drawerBody, 'section', '', 'obsb-panel-card');
+    el(infoCard, 'h4', '节点信息（只读）');
+    if (n.kind === 'area') {
+      el(infoCard, 'p', '领域（只读）', 'obsb-drawer-hint');
+    } else {
+      const metaList = el(infoCard, 'dl', '', 'obsb-readonly-grid');
+      const pair = (label: string, val: string) => {
+        const item = el(metaList, 'div', '', 'obsb-readonly-item');
+        el(item, 'dt', label); el(item, 'dd', val);
+      };
+      pair('状态', STATUS[n.status]);
+      pair('重要程度', IMPORTANCE[n.importance]);
+      pair('截止日期', n.deadline || '未设置');
+      pair('计划日期', n.planned || '未设置');
+      pair('预计工时', `${n.estimate / 60}h`);
+      pair('实际工时', `${n.actual / 60}h`);
+      pair('完成时间', n.completed ? new Date(n.completed).toLocaleString() : '未完成');
+      if (n.tags.length) pair('标签', n.tags.join(', '));
+    }
+
+    const noteCard = el(drawerBody, 'section', '', 'obsb-panel-card');
+    el(noteCard, 'h4', '注释预览');
+    const body = el(noteCard, 'div', '', 'obsb-task-notes markdown-rendered');
     this.markdown = new Component(); this.markdown.load();
     try {
-      await MarkdownRenderer.render(this.app, n.notes || '*暂无注释*', body, source, this.markdown);
+      await MarkdownRenderer.render(this.app, n.notes || '*暂无注释*', body, sourcePath, this.markdown);
       if (epoch !== this.detailEpoch) body.remove();
     } catch (e) { if (epoch === this.detailEpoch) el(body, 'p', String(e)); }
   }
@@ -680,7 +1201,7 @@ export class TaskView extends ItemView {
     await this.flush();
     const ids = sleepPlan(this.board, id), revision = this.board.revision;
     new ConfirmModal(this.plugin, '休眠领域', `移出该领域及其 ${ids.size - 1} 个后代。不会自动恢复以前的归档任务，可在休眠入口重新启用。`, async () => {
-      await this.plugin.store.removeToBatch(revision, ids, 'sleep'); this.selected = null; await this.reload();
+      await this.plugin.store.removeToBatch(revision, ids, 'sleep'); this.selected = null; this.drawerOpen = false; await this.reload();
     }).open();
   }
   private async emptyAreas(): Promise<void> {
@@ -706,7 +1227,8 @@ export class TaskView extends ItemView {
       if (!saved) { new Notice('未找到该节点'); return; }
       this.source = saved.batch.kind === 'sleep' ? 'sleep' : 'archive'; await this.reload();
     }
-    this.selected = id; this.selectedIds = new Set([id]); this.revealNext = true; this.query = ''; this.status = ''; this.start = ''; this.end = '';
+    this.selected = id; this.selectedIds = new Set([id]); this.drawerPinnedClosed = false; this.drawerOpen = true;
+    this.revealNext = true; this.query = ''; this.status = ''; this.start = ''; this.end = '';
     for (const ancestor of this.tree.ancestors(id)) this.collapsed.delete(ancestor.id);
     this.render(); await this.detail();
   }

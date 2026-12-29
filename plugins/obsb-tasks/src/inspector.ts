@@ -65,13 +65,32 @@ function completionInstant(local: string): string {
 function append<K extends keyof HTMLElementTagNameMap>(parent: HTMLElement, tag: K, text = ''): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag); e.textContent = text; parent.append(e); return e;
 }
-export function inspector(parent: HTMLElement, draft: NodeDraft, board: Board, preview: () => void, discard: () => void, changeKind?: (kind: TaskNode['kind']) => Promise<void>): void {
+export function inspector(
+  parent: HTMLElement,
+  draft: NodeDraft,
+  board: Board,
+  preview: () => void,
+  discard: () => void,
+  changeKind?: (kind: TaskNode['kind']) => Promise<void>,
+  previewContainer?: HTMLElement
+): void {
   const form = append(parent, 'form'); form.className = 'obsb-task-properties';
   form.addEventListener('submit', e => { e.preventDefault(); void draft.flush().catch(() => {}); });
+  const card = (heading?: string): HTMLElement => {
+    const section = append(form, 'section');
+    section.className = 'obsb-panel-card';
+    if (heading) append(section, 'h4', heading);
+    return section;
+  };
+  const grid = (container: HTMLElement): HTMLElement => {
+    const row = append(container, 'div');
+    row.className = 'obsb-prop-grid';
+    return row;
+  };
   const fields = new Map<string, HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>();
-  const text = (container: HTMLElement, name: string, key: string, value: string, change: (v: string) => void, type = 'text'): HTMLInputElement => {
+  const text = (container: HTMLElement, name: string, key: string, value: string, change: (v: string) => void, type = 'text', ariaLabel = name): HTMLInputElement => {
     const label = append(container, 'label', name), input = append(label, 'input'); input.type = type; input.value = value;
-    input.dataset.field = key; input.setAttribute('aria-label', name); fields.set(key, input);
+    input.dataset.field = key; input.setAttribute('aria-label', ariaLabel); fields.set(key, input);
     input.addEventListener('input', () => change(input.value));
     input.addEventListener('change', () => { void draft.flush().catch(() => {}); });
     input.addEventListener('compositionstart', () => draft.composition(true));
@@ -93,25 +112,39 @@ export function inspector(parent: HTMLElement, draft: NodeDraft, board: Board, p
       })();
     }); return input;
   };
-  text(form, '名称', 'title', draft.value.title, title => draft.patch({ title })).required = true;
-  select(form, '节点类型', 'kind', { task: '任务', area: '领域' }, kind => changeKind ? changeKind(kind as TaskNode['kind']) : draft.patch({ kind: kind as TaskNode['kind'] }));
-  const taskFields = append(form, 'div');
-  select(taskFields, '状态', 'status', statuses, status => draft.patch({ status: status as TaskNode['status'] }));
-  select(taskFields, '重要程度', 'importance', importance, value => draft.patch({ importance: value as TaskNode['importance'] }));
-  text(taskFields, '截止日期', 'deadline', draft.value.deadline, deadline => draft.patch({ deadline }), 'date');
-  text(taskFields, '计划执行日期', 'planned', draft.value.planned, planned => draft.patch({ planned }), 'date');
-  for (const [key, name] of [['estimate', '预计工作量（小时）'], ['actual', '实际工作量（小时）']] as const) {
-    const input = text(taskFields, name, key, String(draft.value[key] / 60), v => draft.patch({ [key]: v === '' ? 0 : Number(v) * 60 }), 'number');
+
+  // Card 1: 基本信息
+  const basicCard = card('基本信息');
+  const titleInput = text(basicCard, '名称', 'title', draft.value.title, title => draft.patch({ title }));
+  titleInput.required = true;
+  titleInput.classList.add('obsb-prop-title-input');
+  select(basicCard, '节点类型', 'kind', { task: '任务', area: '领域' }, kind => changeKind ? changeKind(kind as TaskNode['kind']) : draft.patch({ kind: kind as TaskNode['kind'] }));
+
+  // Card 2: 任务排期与进度（领域模式下整体 hidden）
+  const taskFields = card('任务排期与进度');
+  const statusGrid = grid(taskFields);
+  select(statusGrid, '状态', 'status', statuses, status => draft.patch({ status: status as TaskNode['status'] }));
+  select(statusGrid, '重要程度', 'importance', importance, value => draft.patch({ importance: value as TaskNode['importance'] }));
+  const dateGrid = grid(taskFields);
+  text(dateGrid, '截止日期', 'deadline', draft.value.deadline, deadline => draft.patch({ deadline }), 'date');
+  text(dateGrid, '计划执行日期', 'planned', draft.value.planned, planned => draft.patch({ planned }), 'date');
+  const effortGrid = grid(taskFields);
+  for (const [key, labelText, ariaLabel] of [['estimate', '预计工时 (h)', '预计工作量（小时）'], ['actual', '实际工时 (h)', '实际工作量（小时）']] as const) {
+    const input = text(effortGrid, labelText, key, String(draft.value[key] / 60), v => draft.patch({ [key]: v === '' ? 0 : Number(v) * 60 }), 'number', ariaLabel);
     input.min = '0'; input.step = '0.25';
   }
   const completed = text(taskFields, '完成时间', 'completed', localDateTime(draft.value.completed),
     value => draft.patch({ completed: completionInstant(value) }), 'datetime-local');
   completed.step = '0.001';
-  append(taskFields, 'small', '按本机时区选择日期和时间；标记已完成时自动填写，可修改。');
-  text(form, '标签（逗号分隔）', 'tags', draft.value.tags.join(', '), v => draft.patch({ tags: v.split(/[,，]/).map(t => t.trim()).filter(Boolean) }));
+  const noteHint = append(taskFields, 'small', '按本机时区选择日期和时间；标记已完成时自动填写，可修改。');
+  noteHint.className = 'obsb-prop-note';
+
+  // Card 3: 分类与归属
+  const orgCard = card('分类与归属');
+  text(orgCard, '标签（逗号分隔）', 'tags', draft.value.tags.join(', '), v => draft.patch({ tags: v.split(/[,，]/).map(t => t.trim()).filter(Boolean) }));
   const tree = new Tree(board.nodes), forbidden = new Set([draft.value.id, ...tree.descendants(draft.value.id).map(n => n.id)]);
-  const searchLabel = append(form, 'label', '查找父节点'), search = append(searchLabel, 'input'); search.type = 'search'; search.placeholder = '搜索名称'; search.setAttribute('aria-label', '查找父节点');
-  const parentLabel = append(form, 'label', '父节点'), parentSelect = append(parentLabel, 'select'); parentSelect.dataset.field = 'parent'; parentSelect.setAttribute('aria-label', '父节点');
+  const searchLabel = append(orgCard, 'label', '查找父节点'), search = append(searchLabel, 'input'); search.type = 'search'; search.placeholder = '搜索名称'; search.setAttribute('aria-label', '查找父节点');
+  const parentLabel = append(orgCard, 'label', '父节点'), parentSelect = append(parentLabel, 'select'); parentSelect.dataset.field = 'parent'; parentSelect.setAttribute('aria-label', '父节点');
   const populate = (): void => {
     parentSelect.replaceChildren(); const root = append(parentSelect, 'option', 'root（不属于领域）'); root.value = '';
     const matches = board.nodes.filter(n => !forbidden.has(n.id) && (draft.value.kind === 'task' || n.kind === 'area') && n.title.toLocaleLowerCase().includes(search.value.toLocaleLowerCase())).slice(0, 100);
@@ -122,23 +155,38 @@ export function inspector(parent: HTMLElement, draft: NodeDraft, board: Board, p
   };
   populate(); search.addEventListener('input', populate);
   parentSelect.addEventListener('change', () => { draft.patch({ parent: parentSelect.value || null }); void draft.flush().catch(() => {}); });
-  const noteLabel = append(form, 'label', '注释（Obsidian Markdown）'), notes = append(noteLabel, 'textarea');
-  notes.rows = 6; notes.value = draft.value.notes; notes.dataset.field = 'notes'; notes.setAttribute('aria-label', '注释（Obsidian Markdown）'); fields.set('notes', notes);
+
+  // Card 4: 注释
+  const notesCard = card('注释');
+  const noteLabel = append(notesCard, 'label', '注释（Obsidian Markdown）'), notes = append(noteLabel, 'textarea');
+  notes.rows = 5; notes.value = draft.value.notes; notes.dataset.field = 'notes'; notes.setAttribute('aria-label', '注释（Obsidian Markdown）'); fields.set('notes', notes);
   notes.addEventListener('input', () => draft.patch({ notes: notes.value }));
   notes.addEventListener('blur', () => { void draft.flush().catch(() => {}); });
   notes.addEventListener('compositionstart', () => draft.composition(true));
   notes.addEventListener('compositionend', () => draft.composition(false));
-  const state = append(form, 'p'); state.className = 'obsb-task-save-state'; state.setAttribute('role', 'status');
-  const error = append(form, 'p'); error.className = 'obsb-task-error'; error.setAttribute('role', 'alert');
-  const retry = append(form, 'button', '重试保存'); retry.type = 'button'; retry.hidden = true;
+  if (previewContainer) {
+    const previewWrap = append(notesCard, 'div');
+    previewWrap.className = 'obsb-notes-preview-wrap';
+    append(previewWrap, 'h4', '注释预览');
+    previewWrap.append(previewContainer);
+  }
+
+  // Footer: 保存状态与恢复操作
+  const footer = append(form, 'div');
+  footer.className = 'obsb-prop-footer';
+  const state = append(footer, 'p'); state.className = 'obsb-task-save-state'; state.setAttribute('role', 'status');
+  const error = append(footer, 'p'); error.className = 'obsb-task-error'; error.setAttribute('role', 'alert');
+  const recoveryActions = append(footer, 'div'); recoveryActions.className = 'obsb-prop-recovery-actions';
+  const retry = append(recoveryActions, 'button', '重试保存'); retry.type = 'button'; retry.hidden = true; retry.className = 'obsb-prop-btn-primary';
   retry.addEventListener('click', () => { void draft.flush().catch(() => {}); });
-  const copy = append(form, 'button', '复制未保存内容'); copy.type = 'button'; copy.hidden = true;
+  const copy = append(recoveryActions, 'button', '复制未保存内容'); copy.type = 'button'; copy.hidden = true;
   copy.addEventListener('click', () => { void navigator.clipboard.writeText(JSON.stringify(draft.value, null, 2)).catch(e => { error.textContent = String(e); }); });
-  const reload = append(form, 'button', '重新加载（放弃草稿）'); reload.type = 'button'; reload.hidden = true;
+  const reload = append(recoveryActions, 'button', '重新加载（放弃草稿）'); reload.type = 'button'; reload.hidden = true; reload.className = 'obsb-prop-btn-danger';
   reload.addEventListener('click', discard);
   let lastKind = draft.value.kind;
   draft.changed = () => {
     taskFields.hidden = draft.value.kind !== 'task';
+    state.dataset.state = draft.busy ? 'busy' : draft.rejected ? 'rejected' : draft.error ? 'error' : draft.dirty ? 'dirty' : 'saved';
     state.textContent = draft.busy ? '保存中…' : draft.rejected ? '此次修改未应用，可以继续操作；其他未保存内容仍保留' : draft.error ? '保存失败，草稿仍保留；可修正或复制后重新加载' : draft.dirty ? '修改后离开输入框自动保存' : '已保存';
     error.textContent = draft.error; retry.hidden = copy.hidden = reload.hidden = !draft.error;
     if (draft.rejected) retry.hidden = !draft.dirty;
