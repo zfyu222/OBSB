@@ -336,6 +336,139 @@ class NightlyOrchestratorTests(unittest.TestCase):
                         pass
             self.assertFalse((state / "nightly.lock").exists())
 
+    def _seed_routing_vault(self, root: Path, *, with_inbox: bool = True) -> Path:
+        vault = self.vault(root)
+        board = vault / "Raw/任务管理/当前任务.md"
+        board.parent.mkdir(parents=True, exist_ok=True)
+        board.write_text(
+            "---\nnightly_maintenance: skip\nobsb_tasks: 2\n---\n\n# 当前任务\n\n"
+            '<!-- obsb-file {"type":"current","version":1,"revision":"n-init","format":2} -->\n\n'
+            "- [ ] 生活 ^n-life\n"
+            '  <!-- obsb-meta {"created":"2026-12-20T00:00:00.000Z","updated":"2026-12-20T00:00:00.000Z"} -->\n',
+            encoding="utf-8",
+        )
+        box = vault / "Raw/示例/箱子/箱子·观察箱.md"
+        box.parent.mkdir(parents=True, exist_ok=True)
+        (box.parent / "记录").mkdir(exist_ok=True)
+        box.write_text(
+            "---\nnightly_maintenance: skip\nobsb_inbox_target: observation_box\n---\n\n"
+            "# 观察箱\n\n## 案例\n\n- 2026-12-20 · 观察 · [[箱子/记录/2026-12-20 · 旧卡|旧卡]]\n",
+            encoding="utf-8",
+        )
+        unrelated = vault / "Raw/领域/保留.md"
+        unrelated.parent.mkdir(parents=True, exist_ok=True)
+        unrelated.write_text("---\nnightly_maintenance: skip\n---\n\n不动我。\n", encoding="utf-8")
+        if with_inbox:
+            inbox = vault / "InBox/capture.md"
+            inbox.parent.mkdir(parents=True, exist_ok=True)
+            inbox.write_text("待办和灵感", encoding="utf-8")
+        return vault
+
+    def test_inbox_routing_todo_observation_and_mixed_split_succeed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self._seed_routing_vault(root)
+
+            def fake_agent(worktree: Path, _errors: list[str]) -> str:
+                self.assertEqual(_errors, [])
+                context = json.loads((worktree / ".nightly-context.json").read_text(encoding="utf-8"))
+                self.assertIn("inbox_targets", context)
+                self.assertTrue((worktree / ".nightly-tools/inbox_route.py").is_file())
+                tool = worktree / ".nightly-tools/inbox_route.py"
+                subprocess.run(
+                    [sys.executable, str(tool), "--vault", str(worktree), "add-task", "--title", "今晚收拾行李", "--area", "生活"],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    [
+                        sys.executable, str(tool), "--vault", str(worktree), "add-observation",
+                        "--box", "Raw/示例/箱子/箱子·观察箱.md",
+                        "--title", "先列一步更容易动起来",
+                        "--observation", "把任务写小之后启动阻力明显变低了。",
+                        "--date", "2026-12-30",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                raw_note = worktree / "Raw/领域/知识.md"
+                raw_note.write_text(
+                    "---\ntags:\n  - 方法\nsummary_final: 拆小降阻力\n---\n\n"
+                    "把复杂的大任务拆解成非常具体、几分钟内就能完成的第一步，可以显著降低开始的心理阻力并提高实际推进效率。\n",
+                    encoding="utf-8",
+                )
+                (worktree / "InBox/capture.md").unlink()
+                return "sess-mixed"
+
+            outcome = execute(vault, root / "worktrees", root / "state", fake_agent)
+            self.assertEqual(outcome.status, "success", outcome.error)
+            self.assertFalse((vault / "InBox/capture.md").exists())
+            self.assertIn("今晚收拾行李", (vault / "Raw/任务管理/当前任务.md").read_text(encoding="utf-8"))
+            self.assertIn("先列一步更容易动起来", (vault / "Raw/示例/箱子/箱子·观察箱.md").read_text(encoding="utf-8"))
+            self.assertTrue((vault / "Raw/示例/箱子/记录/2026-12-30 · 先列一步更容易动起来.md").is_file())
+            self.assertTrue((vault / "Raw/领域/知识.md").is_file())
+
+    def test_inbox_routing_guardrails_reject_existing_edits_empty_inbox_and_unrelated_skips(self):
+        # 1. Modifying existing task fails validation
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self._seed_routing_vault(root)
+
+            def bad_task(worktree: Path, _errors: list[str]) -> str:
+                p = worktree / "Raw/任务管理/当前任务.md"
+                p.write_text(p.read_text(encoding="utf-8").replace("生活", "改名生活"), encoding="utf-8")
+                return "s1"
+
+            outcome = execute(vault, root / "worktrees", root / "state", bad_task)
+            self.assertEqual(outcome.status, "failed")
+            self.assertIn("不允许修改已有节点", outcome.error)
+
+        # 2. Editing existing line in observation box fails validation
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self._seed_routing_vault(root)
+
+            def bad_box(worktree: Path, _errors: list[str]) -> str:
+                p = worktree / "Raw/示例/箱子/箱子·观察箱.md"
+                p.write_text(p.read_text(encoding="utf-8").replace("旧卡", "改名"), encoding="utf-8")
+                return "s2"
+
+            outcome = execute(vault, root / "worktrees", root / "state", bad_box)
+            self.assertEqual(outcome.status, "failed")
+            self.assertIn("仅允许在观察箱末尾追加", outcome.error)
+
+        # 3. Touching task board or observation box when InBox is empty is blocked
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self._seed_routing_vault(root, with_inbox=False)
+
+            def touch_empty(worktree: Path, _errors: list[str]) -> str:
+                tool = worktree / ".nightly-tools/inbox_route.py"
+                subprocess.run(
+                    [sys.executable, str(tool), "--vault", str(worktree), "add-task", "--title", "偷加任务", "--area", "生活"],
+                    check=True,
+                    capture_output=True,
+                )
+                return "s3"
+
+            outcome = execute(vault, root / "worktrees", root / "state", touch_empty)
+            self.assertEqual(outcome.status, "failed")
+            self.assertIn("nightly_maintenance: skip", outcome.error)
+
+        # 4. Unrelated skipped note remains protected even when InBox is non-empty
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self._seed_routing_vault(root, with_inbox=True)
+
+            def touch_unrelated(worktree: Path, _errors: list[str]) -> str:
+                p = worktree / "Raw/领域/保留.md"
+                p.write_text(p.read_text(encoding="utf-8") + "篡改\n", encoding="utf-8")
+                return "s4"
+
+            outcome = execute(vault, root / "worktrees", root / "state", touch_unrelated)
+            self.assertEqual(outcome.status, "failed")
+            self.assertIn("Raw/领域/保留.md", outcome.error)
+
 
 if __name__ == "__main__":
     unittest.main()

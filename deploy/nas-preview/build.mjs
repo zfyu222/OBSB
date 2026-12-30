@@ -94,7 +94,7 @@ try {
   }
   for (const file of ['tools/nightly_orchestrator.py', 'tools/managed_nightly.py', 'tools/account_archive.py',
     'tests/test_account_archive.py', 'tools/managed_vault.py', 'tools/vault_restore.py', 'tools/tags.py', 'tools/validate_vault.py',
-    'tools/vault_ops.py', 'docs/知识库维护规则.md', '.opencode/skills/nightly-memory-organization/SKILL.md']) {
+    'tools/vault_ops.py', 'tools/inbox_route.py', 'docs/知识库维护规则.md', '.opencode/skills/nightly-memory-organization/SKILL.md']) {
     await mkdir(join(dir, file, '..'), { recursive: true });
     await copyFile(join(base, file), join(dir, file));
   }

@@ -25,6 +25,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from inbox_route import (
+    OBSERVATION_TARGET_KEY,
+    OBSERVATION_TARGET_VALUE,
+    TASK_BOARD_REL,
+    inspect_vault,
+    validate_observation_box_change,
+    validate_observation_card,
+    validate_task_board_change,
+)
 from validate_vault import split_note, validate_note
 
 
@@ -230,6 +239,31 @@ def skipped_maintenance_paths(vault: Path) -> list[str]:
     return sorted(paths)
 
 
+def has_active_inbox_notes(vault: Path) -> bool:
+    """Return whether InBox contains at least one Markdown note not opted out."""
+    inbox = vault / "InBox"
+    if not inbox.is_dir():
+        return False
+    for note in inbox.rglob("*.md"):
+        if note.is_file() and not note.is_symlink() and not skips_nightly_maintenance(note):
+            return True
+    return False
+
+
+def special_inbox_paths(inbox_targets: dict | None, *, has_inbox_notes: bool) -> set[str]:
+    """Return declared append-only InBox routing targets allowed during this run."""
+    if not has_inbox_notes or not isinstance(inbox_targets, dict):
+        return set()
+    allowed: set[str] = set()
+    task_board = inbox_targets.get("task_board")
+    if isinstance(task_board, dict) and isinstance(task_board.get("path"), str):
+        allowed.add(task_board["path"])
+    for box in inbox_targets.get("observation_boxes") or []:
+        if isinstance(box, dict) and isinstance(box.get("path"), str):
+            allowed.add(box["path"])
+    return allowed
+
+
 def assert_allowed(paths: list[str]) -> None:
     for path in paths:
         candidate = Path(path)
@@ -237,7 +271,14 @@ def assert_allowed(paths: list[str]) -> None:
             raise NightlyError(f"nightly task changed a forbidden path: {path}")
 
 
-def validate(worktree: Path, paths: list[str]) -> list[str]:
+def validate(
+    worktree: Path,
+    paths: list[str],
+    *,
+    baseline: str | None = None,
+    inbox_targets: dict | None = None,
+    has_inbox_notes: bool = False,
+) -> list[str]:
     """Validate only Raw notes produced or maintained by this run.
 
     A historical Raw note outside the candidate set is not silently rewritten
@@ -245,23 +286,79 @@ def validate(worktree: Path, paths: list[str]) -> list[str]:
     prevent a valid Inbox organization from being applied.
     """
     errors: list[str] = []
+    task_board = inbox_targets.get("task_board") if (has_inbox_notes and isinstance(inbox_targets, dict)) else None
+    task_board_path = task_board.get("path") if isinstance(task_board, dict) else None
+    obs_boxes = (
+        [b for b in (inbox_targets.get("observation_boxes") or []) if isinstance(b, dict)]
+        if (has_inbox_notes and isinstance(inbox_targets, dict))
+        else []
+    )
+    obs_by_path = {b["path"]: b for b in obs_boxes if isinstance(b.get("path"), str)}
+
     for relative in sorted(path for path in paths if path.startswith("Raw/") and path.endswith(".md")):
         note = worktree / relative
+        if baseline and task_board_path and relative == task_board_path:
+            if not note.is_file():
+                errors.append(f"{relative}: 不允许删除任务管理文件")
+                continue
+            before_res = git(worktree, "show", f"{baseline}:{relative}", check=False)
+            if before_res.returncode != 0:
+                errors.append(f"{relative}: 无法读取任务文件基准版本")
+                continue
+            errors.extend(validate_task_board_change(before_res.stdout, note.read_text(encoding="utf-8")))
+            continue
+        if baseline and relative in obs_by_path:
+            if not note.is_file():
+                errors.append(f"{relative}: 不允许删除观察箱索引文件")
+                continue
+            before_res = git(worktree, "show", f"{baseline}:{relative}", check=False)
+            if before_res.returncode != 0:
+                errors.append(f"{relative}: 无法读取观察箱基准版本")
+                continue
+            errors.extend(
+                validate_observation_box_change(
+                    worktree, before_res.stdout, note.read_text(encoding="utf-8"), obs_by_path[relative]
+                )
+            )
+            continue
+        matched_box = None
+        if baseline and note.is_file():
+            for box in obs_boxes:
+                records_dir = box.get("records_dir")
+                if isinstance(records_dir, str) and relative.startswith(records_dir + "/"):
+                    existed = git(worktree, "cat-file", "-e", f"{baseline}:{relative}", check=False).returncode == 0
+                    if not existed:
+                        matched_box = box
+                    break
+        if matched_box is not None:
+            errors.extend(validate_observation_card(worktree, note, matched_box))
+            continue
         if note.is_file() and not skips_nightly_maintenance(note):
             errors.extend(validate_note(note))
     return errors
 
 
-def assert_skipped_notes_unchanged(changes: list[str], skipped_paths: list[str]) -> None:
+def assert_skipped_notes_unchanged(
+    changes: list[str],
+    skipped_paths: list[str],
+    allowed_special_paths: set[str] | tuple[str, ...] = (),
+) -> None:
     """Prevent the unattended agent from moving, editing, or deleting opt-outs."""
-    changed_opt_outs = sorted(set(changes) & set(skipped_paths))
+    exempt = set(allowed_special_paths)
+    changed_opt_outs = sorted((set(changes) & set(skipped_paths)) - exempt)
     if changed_opt_outs:
         raise NightlyError("nightly task modified a note marked nightly_maintenance: skip: " + ", ".join(changed_opt_outs))
 
 
-def assert_raw_changes_are_in_scope(worktree: Path, baseline: str, changes: list[str], candidates: list[str]) -> None:
+def assert_raw_changes_are_in_scope(
+    worktree: Path,
+    baseline: str,
+    changes: list[str],
+    candidates: list[str],
+    allowed_special_paths: set[str] | tuple[str, ...] = (),
+) -> None:
     """Permit new Raw notes and only candidate-based edits to existing Raw."""
-    permitted = set(candidates)
+    permitted = set(candidates) | set(allowed_special_paths)
     for relative in changes:
         if not relative.startswith("Raw/") or not relative.endswith(".md"):
             continue
@@ -290,12 +387,28 @@ def fallback_operation(vault: Path, baseline: str, path: str) -> dict[str, objec
     existed = git(vault, "cat-file", "-e", f"{baseline}:{path}", check=False).returncode == 0
     exists_now = (vault / path).is_file()
     if not existed and exists_now:
+        if path.startswith("Raw/"):
+            try:
+                content = (vault / path).read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                content = ""
+            if re.search(r"^<!-- yi-[0-9a-f]{20} -->$", content, re.M):
+                return {"path": path, "actions": ["created"], "detail": "新建观察卡片并关联至观察箱。"}
         action, detail = "created", "新建笔记；已纳入本次整理结果。"
     elif existed and not exists_now:
         action = "inbox_removed" if path.startswith("InBox/") else "deleted"
         detail = "整理完成后移除原始 Inbox 笔记。" if action == "inbox_removed" else "本次变更中移除该笔记。"
+    elif path == TASK_BOARD_REL:
+        action, detail = "metadata_updated", "追加来自 InBox 的待办事项。"
     elif path.startswith("Raw/"):
-        action, detail = "metadata_updated", "更新知识笔记的标签或递归摘要。"
+        try:
+            meta, _ = split_note((vault / path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            meta = {}
+        if meta.get(OBSERVATION_TARGET_KEY) == OBSERVATION_TARGET_VALUE:
+            action, detail = "metadata_updated", "追加新的观察记录链接。"
+        else:
+            action, detail = "metadata_updated", "更新知识笔记的标签或递归摘要。"
     else:
         action, detail = "metadata_updated", "更新笔记内容或整理元数据。"
     return {"path": path, "actions": [action], "detail": detail}
@@ -403,6 +516,7 @@ def prepare_tool_bundle(worktree: Path) -> tuple[Path, dict[str, bytes]]:
         "tags.py": source_tools / "tags.py",
         "validate_vault.py": source_tools / "validate_vault.py",
         "vault_ops.py": source_tools / "vault_ops.py",
+        "inbox_route.py": source_tools / "inbox_route.py",
         "nightly-memory-organization.md": source_skill,
         # The worktree cannot read the framework checkout.  This is the
         # authoritative rule set copied in with the deterministic helpers.
@@ -555,6 +669,9 @@ def execute(vault: Path, worktrees: Path, state_dir: Path, agent_command: str | 
         baseline = snapshot_visible_state(vault)
         candidate_raw = raw_candidates(vault, previous_successful_baseline(state_dir), baseline)
         skipped_paths = skipped_maintenance_paths(vault)
+        has_inbox = has_active_inbox_notes(vault)
+        inbox_targets = inspect_vault(vault)
+        allowed_special = special_inbox_paths(inbox_targets, has_inbox_notes=has_inbox)
         run_id = run_at.strftime("nightly-%Y%m%d-%H%M%S")
         worktree = nightly_worktree_path(worktrees)
         session_file = state_dir / f"{run_id}.session.json"
@@ -566,7 +683,15 @@ def execute(vault: Path, worktrees: Path, state_dir: Path, agent_command: str | 
         # the session can read it without requesting an external directory.
         context_file = worktree / INTERNAL_CONTEXT_FILE
         context_file.write_text(
-            json.dumps({"baseline": baseline, "raw_candidates": candidate_raw, "skipped_paths": skipped_paths}, ensure_ascii=False) + "\n",
+            json.dumps(
+                {
+                    "baseline": baseline,
+                    "raw_candidates": candidate_raw,
+                    "skipped_paths": skipped_paths,
+                    "inbox_targets": inbox_targets,
+                },
+                ensure_ascii=False,
+            ) + "\n",
             encoding="utf-8",
         )
         bundle: Path | None = None
@@ -586,9 +711,15 @@ def execute(vault: Path, worktrees: Path, state_dir: Path, agent_command: str | 
             changes = changed_paths(worktree, baseline, staged=True)
             assert_allowed(changes)
             assert_agent_did_not_write_reports(changes)
-            assert_skipped_notes_unchanged(changes, skipped_paths)
-            assert_raw_changes_are_in_scope(worktree, baseline, changes, candidate_raw)
-            errors = validate(worktree, sorted(set(changes + candidate_raw)) if checkpoint else changes)
+            assert_skipped_notes_unchanged(changes, skipped_paths, allowed_special)
+            assert_raw_changes_are_in_scope(worktree, baseline, changes, candidate_raw, allowed_special)
+            errors = validate(
+                worktree,
+                sorted(set(changes + candidate_raw)) if checkpoint else changes,
+                baseline=baseline,
+                inbox_targets=inbox_targets,
+                has_inbox_notes=has_inbox,
+            )
             for _ in range(2):
                 if not errors:
                     break
@@ -599,9 +730,15 @@ def execute(vault: Path, worktrees: Path, state_dir: Path, agent_command: str | 
                 changes = changed_paths(worktree, baseline, staged=True)
                 assert_allowed(changes)
                 assert_agent_did_not_write_reports(changes)
-                assert_skipped_notes_unchanged(changes, skipped_paths)
-                assert_raw_changes_are_in_scope(worktree, baseline, changes, candidate_raw)
-                errors = validate(worktree, sorted(set(changes + candidate_raw)) if checkpoint else changes)
+                assert_skipped_notes_unchanged(changes, skipped_paths, allowed_special)
+                assert_raw_changes_are_in_scope(worktree, baseline, changes, candidate_raw, allowed_special)
+                errors = validate(
+                    worktree,
+                    sorted(set(changes + candidate_raw)) if checkpoint else changes,
+                    baseline=baseline,
+                    inbox_targets=inbox_targets,
+                    has_inbox_notes=has_inbox,
+                )
             if errors:
                 raise NightlyError("validation failed:\n" + "\n".join(errors))
             if checkpoint:
