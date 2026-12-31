@@ -28,6 +28,8 @@ TASK_ESCAPE_RE = re.compile(r"([\\`*_{}\[\]()#+.!|<>^])")
 TASK_UNESCAPE_RE = re.compile(r"\\([\\`*_{}\[\]()#+.!|<>^])")
 TASK_HEADER_RE = re.compile(r"^( *)- (?:\[([ xX/?-])\] |领域：)(.*)$")
 TASK_IDENTITY_RE = re.compile(r"^(.*?) \^(n-[a-zA-Z0-9-]+)$")
+TASK_BARE_BLOCK_ID_RE = re.compile(r"^(.*?) \^([a-zA-Z0-9-]+)$")
+TASK_ONLY_BLOCK_ID_RE = re.compile(r"^\^[a-zA-Z0-9-]+$")
 TASK_ATTR_RE = re.compile(r"^\[([^:\]]+)::\s*(.*?)\]$")
 TASK_META_RE = re.compile(r"^<!-- obsb-meta (.+) -->$")
 TASK_WORK_RE = re.compile(r"^(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*(分钟|min|小时|h)$", re.I)
@@ -153,6 +155,24 @@ def unescape_task_title(value: str) -> str:
     return TASK_UNESCAPE_RE.sub(r"\1", value)
 
 
+def fnv1a_auto_id(parent_path: str, kind: str, normalized_title: str, seq: int) -> str:
+    payload = f"{parent_path}\0{kind}\0{normalized_title}\0{seq}".encode("utf-8")
+    h = 0xcbf29ce484222325
+    for b in payload:
+        h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
+    return f"n-auto-{f'{h:016x}'[:12]}"
+
+
+def _resolve_unique_id(base_id: str, used: set[str]) -> str:
+    candidate = base_id
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base_id}-{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
 def _parse_work(value: str) -> float:
     match = TASK_WORK_RE.fullmatch(value)
     if not match:
@@ -209,6 +229,19 @@ def parse_task_board(text: str) -> dict:
     all_lines = source.split("\n")
     body_lines = body_text.split("\n")
 
+    reserved_explicit: set[str] = set()
+    for raw_line in body_lines:
+        if not raw_line.strip():
+            continue
+        h = TASK_HEADER_RE.fullmatch(raw_line)
+        if not h:
+            continue
+        m = TASK_IDENTITY_RE.fullmatch(h.group(3).rstrip())
+        if m:
+            reserved_explicit.add(m.group(2))
+
+    used_ids: set[str] = set(reserved_explicit)
+    seq_counts: dict[str, int] = {}
     nodes: list[dict] = []
     by_id: dict[str, dict] = {}
     stack: list[dict] = []
@@ -260,17 +293,44 @@ def parse_task_board(text: str) -> dict:
             depth = indent_len // 2
             if depth > len(stack):
                 raise ValueError("节点缩进跳级，停止写入")
-            identity = TASK_IDENTITY_RE.fullmatch(header.group(3))
-            if not identity:
-                raise ValueError("节点缺少稳定 ID")
             kind = "area" if header.group(2) is None else "task"
+            tail = header.group(3).rstrip()
+            if not tail or TASK_ONLY_BLOCK_ID_RE.fullmatch(tail):
+                raise ValueError("节点标题不能为空")
+            identity = TASK_IDENTITY_RE.fullmatch(tail)
+            if identity:
+                raw_title = identity.group(1)
+                if not unescape_task_title(raw_title).strip():
+                    raise ValueError("节点标题不能为空")
+                node_id = identity.group(2)
+                explicit_id = True
+            else:
+                bare = TASK_BARE_BLOCK_ID_RE.fullmatch(tail)
+                if bare:
+                    raw_title = bare.group(1)
+                    if not unescape_task_title(raw_title).strip():
+                        raise ValueError("节点标题不能为空")
+                    node_id = _resolve_unique_id(f"n-{bare.group(2)}", used_ids)
+                    explicit_id = False
+                else:
+                    raw_title = tail
+                    normalized = unescape_task_title(raw_title).strip()
+                    if not normalized:
+                        raise ValueError("节点标题不能为空")
+                    parent_path = "/".join(item["id"] for item in stack[:depth])
+                    seq_key = f"{parent_path}\0{kind}\0{normalized}"
+                    seq = seq_counts.get(seq_key, 0)
+                    seq_counts[seq_key] = seq + 1
+                    node_id = _resolve_unique_id(fnv1a_auto_id(parent_path, kind, normalized, seq), used_ids)
+                    explicit_id = False
             status = "todo" if kind == "area" else TASK_STATES[header.group(2)]
             parent_id = stack[depth - 1]["id"] if depth > 0 else None
             current = {
-                "id": identity.group(2),
+                "id": node_id,
+                "explicit_id": explicit_id,
                 "parent": parent_id,
                 "kind": kind,
-                "title": unescape_task_title(identity.group(1)),
+                "title": unescape_task_title(raw_title),
                 "notes": "",
                 "status": status,
                 "importance": "medium",

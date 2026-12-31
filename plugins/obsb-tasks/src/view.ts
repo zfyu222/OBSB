@@ -280,7 +280,32 @@ export class TaskView extends ItemView {
       el(this.bannerEl, 'span', `${this.source === 'archive' ? '任务归档' : '休眠领域'} · 只读模式，恢复操作会写入当前文件`);
       return;
     }
+    const missingCount = this.plugin.store.missingIds?.().size ?? 0;
+    if (missingCount > 0) {
+      this.bannerEl.hidden = false;
+      this.bannerEl.classList.add('is-warning');
+      el(this.bannerEl, 'span', `检测到 ${missingCount} 个节点缺少稳定 ID，已兼容加载`);
+      const fixBtn = button(this.bannerEl, '补齐稳定 ID', () => this.run(async () => {
+        await this.ensurePersistedIds();
+        new Notice('已补齐稳定 ID');
+      }));
+      fixBtn.className = 'obsb-banner-action';
+      return;
+    }
     this.bannerEl.hidden = true;
+  }
+  private async ensurePersistedIds(targetId?: string): Promise<void> {
+    if (this.source !== 'current') return;
+    const missing = this.plugin.store.missingIds?.();
+    if (!missing?.size || (targetId !== undefined && !missing.has(targetId))) return;
+    await this.flush();
+    const remaining = this.plugin.store.missingIds?.();
+    if (!remaining?.size) { this.updateBanner(); return; }
+    const next = await this.plugin.store.persistMissingIds(this.board.revision);
+    this.board = next;
+    this.dirty = false;
+    if (this.draft) this.draft.revision = next.revision;
+    this.updateBanner();
   }
   private async finishTitle(id = this.inlineId): Promise<void> {
     if (id && this.inlineId !== id) return;
@@ -1309,6 +1334,7 @@ export class TaskView extends ItemView {
   }
 
   private async copyLink(n: TaskNode): Promise<void> {
+    await this.ensurePersistedIds(n.id);
     const uri = `obsidian://obsb-task?vault=${encodeURIComponent(this.app.vault.getName())}&id=${encodeURIComponent(n.id)}`;
     const title = this.draft?.value.id === n.id ? this.draft.value.title : n.title;
     await navigator.clipboard.writeText(`[${title.replace(/[\[\]]/g, '')}](${uri})`); new Notice('链接已复制，归档后仍可显式访问');
@@ -1440,9 +1466,12 @@ export class TaskView extends ItemView {
       const sleep = this.iconBtn(actions, 'moon', '休眠领域', () => this.sleep(n.id), { cls: 'obsb-drawer-btn', size: 14 });
       const hasChildren = (this.tree.children.get(n.id)?.length ?? 0) > 0;
       const archiveBranch = this.iconBtn(actions, 'archive', hasChildren ? '归档分支已完成' : '归档此任务', () => this.archive(n.id), { cls: 'obsb-drawer-btn', size: 14 });
-      this.iconBtn(actions, 'link', '复制稳定链接', () => this.copyLink(n), { cls: 'obsb-drawer-btn', size: 14 });
+      this.iconBtn(actions, 'link', '复制稳定链接', () => this.run(() => this.copyLink(n)), { cls: 'obsb-drawer-btn', size: 14 });
       const sourcePath = this.paths.get(n.id) ?? CURRENT;
-      this.iconBtn(actions, 'externalLink', '打开源文件', () => this.app.workspace.openLinkText(`${sourcePath}#^${n.id}`, sourcePath), { cls: 'obsb-drawer-btn', size: 14 });
+      this.iconBtn(actions, 'externalLink', '打开源文件', () => this.run(async () => {
+        await this.ensurePersistedIds(n.id);
+        await this.app.workspace.openLinkText(`${sourcePath}#^${n.id}`, sourcePath);
+      }), { cls: 'obsb-drawer-btn', size: 14 });
 
       const previewBody = document.createElement('div'); previewBody.className = 'obsb-task-notes markdown-rendered';
       const renderNotes = (): void => {

@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
-import { archivePlan, calendarRange, changeKinds, emptyBoard, extract, newNode, periodNodes, restore, sleepPlan, Tree, upsert, validate, validDate } from '../.test-build/model.mjs';
-import { batchFrom, boardFrom, decode, encodeBatch, encodeBoard } from '../.test-build/codec.mjs';
+import { archivePlan, calendarRange, changeKinds, emptyBoard, extract, fnv1aAutoId, newNode, periodNodes, restore, sleepPlan, Tree, upsert, validate, validDate } from '../.test-build/model.mjs';
+import { batchFrom, boardFrom, decode, encodeBatch, encodeBoard, patchMissingIds } from '../.test-build/codec.mjs';
 import { encodeBoard as legacyBoard, encodeBatch as legacyBatch } from '../.test-build/legacy-codec.mjs';
 const node = (kind = 'task', parent = null, done = false) => ({ ...newNode(kind, parent), title: '任务 [测试] ^ 标题', status: done ? 'done' : 'todo', completed: done ? new Date().toISOString() : '' });
 const board = nodes => ({ ...emptyBoard(), nodes });
@@ -95,7 +95,10 @@ test('codec roundtrips rich Markdown, unknown properties and frontmatter', () =>
   assert.deepEqual(boardFrom(decode(text)), b); assert.match(decode(text).preamble, /custom: yes/);
   assert.equal(boardFrom(decode(text.replace('任务 \\[测试\\]', '新名称'))).nodes[0].title, '新名称 ^ 标题');
   assert.throws(() => decode(`${text}\n用户节点外正文`), /缩进不正确/);
-  assert.throws(() => decode(text.replace(` ^${n.id}`, '')), /缺少稳定 ID/);
+  const missingDoc = decode(text.replace(` ^${n.id}`, ''));
+  assert.equal(missingDoc.nodes[0].id, fnv1aAutoId('', 'task', n.title.trim(), 0));
+  assert.deepEqual(missingDoc.missingIds, [missingDoc.nodes[0].id]);
+  assert.equal(missingDoc.nodes[0].notes, n.notes);
   const done = node('task', null, true), { batch } = extract(board([done]), new Set([done.id]), 'archive');
   assert.deepEqual(batchFrom(decode(encodeBatch(batch))), batch);
 });
@@ -158,6 +161,84 @@ test('new handwritten nodes accept defaults with explicit stable IDs and Markdow
   assert.equal(decoded.nodes[1].parent, 'n-game'); assert.equal(decoded.nodes[1].importance, 'medium');
   assert.equal(decoded.nodes[1].notes, '参考 [[技能设计]]');
   assert.equal(decode(encodeBoard(decoded)).nodes[1].id, 'n-skill');
+});
+
+test('cross-language FNV-1a vectors, two-phase collision avoidance, bare block IDs and lossless CRLF patchMissingIds', () => {
+  const sample = [
+    '---',
+    'nightly_maintenance: skip',
+    'obsb_tasks: 2',
+    '---',
+    '',
+    '# 当前任务',
+    '',
+    '<!-- obsb-file {"type":"current","version":1,"revision":"n-vec","format":2} -->',
+    '',
+    '- 领域：研发与生活',
+    '  - [ ] 整理周报 \\[Q4\\]',
+    '    [预计工作量:: 8h]',
+    '    > - [ ] 注释里的无 ID 任务不要识别也不要补丁',
+    '',
+    '    - [ ] 核对指标',
+    '  - [ ] 复盘',
+    '  - [ ] 复盘 ^n-explicit-review   ',
+    '  - [ ] 复盘',
+    '  - [ ] 裸块兼容 ^3f8a1c   '
+  ].join('\r\n');
+
+  const doc = decode(sample);
+  assert.deepEqual(
+    doc.nodes.map(n => [n.kind, n.title, n.id, n.parent]),
+    [
+      ['area', '研发与生活', 'n-auto-322ad967dd2a', null],
+      ['task', '整理周报 [Q4]', 'n-auto-204edfa74613', 'n-auto-322ad967dd2a'],
+      ['task', '核对指标', 'n-auto-600389b6ac0b', 'n-auto-204edfa74613'],
+      ['task', '复盘', 'n-auto-f308cc6a8495', 'n-auto-322ad967dd2a'],
+      ['task', '复盘', 'n-explicit-review', 'n-auto-322ad967dd2a'],
+      ['task', '复盘', 'n-auto-f308cd6a8495', 'n-auto-322ad967dd2a'],
+      ['task', '裸块兼容', 'n-3f8a1c', 'n-auto-322ad967dd2a']
+    ]
+  );
+  // Explicit ^n-explicit-review with trailing spaces is NOT treated as missing ID.
+  assert.deepEqual(doc.missingIds, [
+    'n-auto-322ad967dd2a',
+    'n-auto-204edfa74613',
+    'n-auto-600389b6ac0b',
+    'n-auto-f308cc6a8495',
+    'n-auto-f308cd6a8495',
+    'n-3f8a1c'
+  ]);
+
+  // Two-phase collision avoidance against later explicit IDs.
+  const colliding = sample + '\r\n- [ ] 后置显式撞名A ^n-auto-322ad967dd2a\r\n- [ ] 后置显式撞名B ^n-3f8a1c';
+  const colDoc = decode(colliding);
+  assert.equal(colDoc.nodes[0].id, 'n-auto-322ad967dd2a-2');
+  assert.equal(colDoc.nodes[6].id, 'n-3f8a1c-2');
+  assert.equal(colDoc.nodes[7].id, 'n-auto-322ad967dd2a');
+  assert.equal(colDoc.nodes[8].id, 'n-3f8a1c');
+
+  // Explicit duplicate IDs and empty titles must still fail strictly.
+  assert.throws(() => decode(encodeBoard(board([])) + '- [ ] A ^n-dup\n- [ ] B ^n-dup\n'), /重复节点 ID/);
+  for (const emptyLine of ['- [ ]    \n', '- [ ] ^n-only\n', '- [ ]    ^n-only\n', '- [ ]    ^3f8a1c\n', '- 领域：   \n']) {
+    assert.throws(() => decode(encodeBoard(board([])) + emptyLine), /标题不能为空/);
+  }
+
+  // Lossless CRLF line-level patchMissingIds: preserves CRLF, no-trailing-newline, blank lines, 8h work literal, note checklist, and replaces bare ^3f8a1c without duplicating.
+  const patched = patchMissingIds(sample, 'n-rev-patched');
+  assert.equal(patched.patched, 6);
+  assert.equal(patched.text.includes('\r\n'), true);
+  assert.equal(patched.text.endsWith('\r\n'), false);
+  assert.match(patched.text, /"revision":"n-rev-patched"/);
+  assert.match(patched.text, /\[预计工作量:: 8h\]\r\n/);
+  assert.match(patched.text, /> - \[ \] 注释里的无 ID 任务不要识别也不要补丁\r\n\r\n    - \[ \] 核对指标 \^n-auto-600389b6ac0b\r\n/);
+  assert.match(patched.text, /  - \[ \] 复盘 \^n-explicit-review   \r\n/);
+  assert.match(patched.text, /  - \[ \] 裸块兼容 \^n-3f8a1c$/);
+  assert.doesNotMatch(patched.text, /\^3f8a1c \^n-3f8a1c/);
+  assert.doesNotMatch(patched.text, /obsb-meta/);
+  const reparsed = decode(patched.text);
+  assert.equal(reparsed.missingIds, undefined);
+  assert.deepEqual(reparsed.nodes.map(n => [n.id, n.parent, n.title]), doc.nodes.map(n => [n.id, n.parent, n.title]));
+  assert.deepEqual(patchMissingIds(patched.text, 'n-noop'), { text: patched.text, patched: 0, revision: 'n-rev-patched' });
 });
 
 test('legacy documents convert without losing node fields, nested context or domain task state', () => {

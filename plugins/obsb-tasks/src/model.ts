@@ -15,6 +15,19 @@ export interface Batch {
 }
 export const uid = (): string => `n-${crypto.randomUUID()}`;
 export const now = (): string => new Date().toISOString();
+const utf8 = new TextEncoder();
+export function fnv1aAutoId(parentPath: string, kind: Kind, normalizedTitle: string, seq: number): string {
+  const bytes = utf8.encode(`${parentPath}\0${kind}\0${normalizedTitle}\0${seq}`);
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of bytes) hash = ((hash ^ BigInt(byte)) * 0x100000001b3n) & 0xffffffffffffffffn;
+  return `n-auto-${hash.toString(16).padStart(16, '0').slice(0, 12)}`;
+}
+export function resolveUniqueId(baseId: string, used: Set<string>): string {
+  let id = baseId, suffix = 2;
+  while (used.has(id)) id = `${baseId}-${suffix++}`;
+  used.add(id);
+  return id;
+}
 export function emptyBoard(): Board { return { version: 1, revision: uid(), nodes: [] }; }
 export function newNode(kind: Kind, parent: string | null = null): TaskNode {
   return { id: uid(), parent, kind, title: '', notes: '', status: 'todo', importance: 'medium',

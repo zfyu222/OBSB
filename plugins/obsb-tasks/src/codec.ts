@@ -1,7 +1,12 @@
-import { Batch, Board, TaskNode, Tree, newNode, now, validate } from './model';
+import { Batch, Board, TaskNode, Tree, fnv1aAutoId, newNode, now, resolveUniqueId, uid, validate } from './model';
 import { decode as legacyDecode, Document as LegacyDocument } from './legacy-codec';
 
 const FILE = '<!-- obsb-file ';
+const HEADER_RE = /^( *)- (?:\[([ xX/?-])\] |领域：)(.*)$/;
+const HEADER_PREFIX_RE = /^( *- (?:\[[ xX/?-]\] |领域：))(.*)$/;
+const EXPLICIT_ID_RE = /^(.*?) \^(n-[a-zA-Z0-9-]+)$/;
+const BARE_BLOCK_ID_RE = /^(.*?) \^([a-zA-Z0-9-]+)$/;
+const ONLY_BLOCK_ID_RE = /^\^[a-zA-Z0-9-]+$/;
 const json = (value: unknown): string => JSON.stringify(value).replace(/-->/g, '\\u002d\\u002d>');
 const escapeTitle = (value: string): string => value.replace(/[\\`*_{}\[\]()#+.!|<>^]/g, '\\$&');
 const unescapeTitle = (value: string): string => value.replace(/\\([\\`*_{}\[\]()#+.!|<>^])/g, '$1');
@@ -9,7 +14,12 @@ const checks: Record<TaskNode['status'], string> = { todo: ' ', doing: '/', wait
 const states: Record<string, TaskNode['status']> = { ' ': 'todo', '/': 'doing', '?': 'waiting', x: 'done', X: 'done', '-': 'cancelled' };
 const ranks = { high: '高', medium: '中', low: '低' };
 const known = new Set(['id', 'parent', 'kind', 'title', 'notes', 'status', 'importance', 'deadline', 'planned', 'estimate', 'actual', 'tags', 'created', 'updated', 'completed']);
-export interface Document extends LegacyDocument { format: 1 | 2; }
+export interface MissingIdPatch { line: number; id: string; bareBlockId?: string; }
+export interface Document extends LegacyDocument {
+  format: 1 | 2;
+  missingIds?: string[];
+  missingPatches?: MissingIdPatch[];
+}
 const preamble = (title: string): string => `---\nnightly_maintenance: skip\nobsb_tasks: 2\n---\n\n# ${title}\n\n`;
 
 function nodeText(node: TaskNode, depth: number, context: boolean): string {
@@ -73,20 +83,62 @@ export function decode(text: string): Document {
     if (current.kind === 'task' && current.status === 'done' && !current.completed) current.completed = stamp;
     (isContext ? context : nodes).push(current);
   };
+  const bodyStartLine = source.slice(0, end + 5).split('\n').length - 1;
   const lines = source.slice(end + 5).split('\n');
+  const reservedExplicit = new Set<string>();
+  for (const rawLine of lines) {
+    if (!rawLine.trim()) continue;
+    const h = HEADER_RE.exec(rawLine);
+    if (!h) continue;
+    const m = EXPLICIT_ID_RE.exec(h[3].trimEnd());
+    if (m) reservedExplicit.add(m[2]);
+  }
+  const usedIds = new Set(reservedExplicit);
+  const seqCounts = new Map<string, number>();
+  const missingIds: string[] = [];
+  const missingPatches: MissingIdPatch[] = [];
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     if (!line.trim()) continue;
-    const header = /^( *)- (?:\[([ xX/?-])\] |领域：)(.*)$/.exec(line);
+    const header = HEADER_RE.exec(line);
     if (header) {
       finish();
       if (header[1].length % 2) throw new Error(`第 ${index + 1} 行：节点缩进必须为两个空格的倍数`);
       depth = header[1].length / 2;
       if (depth > stack.length) throw new Error('节点缩进跳级，停止写入');
-      const identity = /^(.*?) \^(n-[a-zA-Z0-9-]+)$/.exec(header[3]);
-      if (!identity) throw new Error('节点缺少稳定 ID，请在任务行末添加唯一的 ^n-名称，例如 ^n-register');
-      current = { ...newNode(header[2] === undefined ? 'area' : 'task', depth ? stack[depth - 1].id : null),
-        id: identity[2], title: unescapeTitle(identity[1]), status: header[2] === undefined ? 'todo' : states[header[2]], created: stamp, updated: stamp };
+      const kind: TaskNode['kind'] = header[2] === undefined ? 'area' : 'task';
+      const tail = header[3].trimEnd();
+      if (!tail || ONLY_BLOCK_ID_RE.test(tail)) throw new Error('节点标题不能为空');
+      const explicit = EXPLICIT_ID_RE.exec(tail);
+      let nodeId: string;
+      let rawTitle: string;
+      if (explicit) {
+        rawTitle = explicit[1];
+        if (!unescapeTitle(rawTitle).trim()) throw new Error('节点标题不能为空');
+        nodeId = explicit[2];
+      } else {
+        const bare = BARE_BLOCK_ID_RE.exec(tail);
+        if (bare) {
+          rawTitle = bare[1];
+          if (!unescapeTitle(rawTitle).trim()) throw new Error('节点标题不能为空');
+          nodeId = resolveUniqueId(`n-${bare[2]}`, usedIds);
+          missingIds.push(nodeId);
+          missingPatches.push({ line: bodyStartLine + index, id: nodeId, bareBlockId: bare[2] });
+        } else {
+          rawTitle = tail;
+          const normalized = unescapeTitle(rawTitle).trim();
+          if (!normalized) throw new Error('节点标题不能为空');
+          const parentPath = stack.slice(0, depth).map(n => n.id).join('/');
+          const seqKey = `${parentPath}\0${kind}\0${normalized}`;
+          const seq = seqCounts.get(seqKey) ?? 0;
+          seqCounts.set(seqKey, seq + 1);
+          nodeId = resolveUniqueId(fnv1aAutoId(parentPath, kind, normalized, seq), usedIds);
+          missingIds.push(nodeId);
+          missingPatches.push({ line: bodyStartLine + index, id: nodeId });
+        }
+      }
+      current = { ...newNode(kind, depth ? stack[depth - 1].id : null),
+        id: nodeId, title: unescapeTitle(rawTitle), status: header[2] === undefined ? 'todo' : states[header[2]], created: stamp, updated: stamp };
       stack.length = depth; stack.push(current); noteLines = []; fields = new Set(); isContext = false; hasMeta = false;
       continue;
     }
@@ -140,7 +192,51 @@ export function decode(text: string): Document {
       typeof meta.id !== 'string' || !Number.isFinite(Date.parse(meta.time))) throw new Error('归档元数据无效');
     meta.context = context;
   }
-  return { meta, nodes, preamble: source.slice(0, start), format: 2 };
+  return {
+    meta,
+    nodes,
+    preamble: source.slice(0, start),
+    format: 2,
+    ...(missingIds.length ? { missingIds, missingPatches } : {})
+  };
+}
+export function patchMissingIds(text: string, nextRevision = uid()): { text: string; patched: number; revision: string } {
+  const doc = decode(text);
+  const currentRev = doc.meta.type === 'current' ? doc.meta.revision : doc.meta.afterRevision;
+  if (doc.format !== 2 || !doc.missingPatches?.length) {
+    return { text, patched: 0, revision: currentRev };
+  }
+  const rawLines = text.split('\n');
+  for (const patch of doc.missingPatches) {
+    const original = rawLines[patch.line];
+    const hasCR = original.endsWith('\r');
+    const content = hasCR ? original.slice(0, -1) : original;
+    const eol = hasCR ? '\r' : '';
+    const m = HEADER_PREFIX_RE.exec(content);
+    if (!m) throw new Error(`第 ${patch.line + 1} 行：无法定位待补齐 ID 的节点头`);
+    const tail = m[2].trimEnd();
+    if (patch.bareBlockId !== undefined) {
+      const bare = BARE_BLOCK_ID_RE.exec(tail);
+      if (!bare || bare[2] !== patch.bareBlockId) throw new Error(`第 ${patch.line + 1} 行：裸块 ID 状态不一致`);
+      rawLines[patch.line] = `${m[1]}${bare[1]} ^${patch.id}${eol}`;
+    } else {
+      rawLines[patch.line] = `${m[1]}${tail} ^${patch.id}${eol}`;
+    }
+  }
+  const source = text.replace(/\r\n/g, '\n');
+  const start = source.indexOf(FILE);
+  const markerLineIdx = source.slice(0, start).split('\n').length - 1;
+  const markerRaw = rawLines[markerLineIdx];
+  const markerCR = markerRaw.endsWith('\r');
+  const markerContent = markerCR ? markerRaw.slice(0, -1) : markerRaw;
+  const mStart = markerContent.indexOf(FILE);
+  const mEnd = markerContent.indexOf(' -->', mStart);
+  if (mStart < 0 || mEnd < 0) throw new Error('不是有效的 OBSB 任务文件，请勿覆盖普通笔记');
+  const rawMeta = JSON.parse(markerContent.slice(mStart + FILE.length, mEnd));
+  if (rawMeta.type === 'current') rawMeta.revision = nextRevision;
+  else rawMeta.afterRevision = nextRevision;
+  rawLines[markerLineIdx] = `${markerContent.slice(0, mStart)}${FILE}${json(rawMeta)} -->${markerContent.slice(mEnd + 4)}${markerCR ? '\r' : ''}`;
+  return { text: rawLines.join('\n'), patched: doc.missingPatches.length, revision: nextRevision };
 }
 export function boardFrom(doc: Document): Board {
   if (doc.meta.type !== 'current') throw new Error('当前文件不能是归档');

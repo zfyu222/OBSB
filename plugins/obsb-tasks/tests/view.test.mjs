@@ -1135,3 +1135,87 @@ test('own writes such as deleting a node ignore delayed modify echoes while real
     assert.match(banner.textContent, /文件有变更；操作前请刷新/);
   } finally { await view.onClose(); view.contentEl.remove(); }
 });
+
+test('missing-ID file loads without blocking, shows fix banner, and auto-persists before copyLink or open source', async () => {
+  const data = new Map();
+  const rawHandwritten = [
+    '---',
+    'nightly_maintenance: skip',
+    'obsb_tasks: 2',
+    '---',
+    '',
+    '# 当前任务',
+    '',
+    '<!-- obsb-file {"type":"current","version":1,"revision":"n-v1","format":2} -->',
+    '',
+    '- 领域：外部领域',
+    '  - [ ] 手写子任务',
+    '    [预计工作量:: 3h]',
+    '- [ ] 已有任务 ^n-known'
+  ].join('\n');
+  data.set(CURRENT, rawHandwritten);
+  const files = {
+    exists: p => data.has(p),
+    read: async p => data.get(p),
+    create: async (p, value) => { data.set(p, value); },
+    list: folder => [...data.keys()].filter(p => p.startsWith(folder + '/')),
+    compareWrite: async (p, before, after) => { if (data.get(p) !== before) throw new Error('conflict'); data.set(p, after); }
+  };
+  const store = new TaskStore(files);
+  let openedTarget = '';
+  let copiedText = '';
+  const prevClipboard = globalThis.navigator?.clipboard;
+  Object.defineProperty(globalThis.navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: async text => { copiedText = text; } }
+  });
+  const app = {
+    workspace: { openLinkText(target) { openedTarget = target; } },
+    vault: { getName: () => 'test' }
+  };
+  const plugin = { app, store }, view = new TaskView({ app }, plugin);
+  document.body.append(view.contentEl);
+  await view.onOpen();
+  try {
+    assert.equal(view.contentEl.querySelector('.obsb-empty-state'), null);
+    assert.equal(data.get(CURRENT), rawHandwritten, 'opening view must not write to disk');
+    const banner = view.contentEl.querySelector('.obsb-task-banner');
+    assert.equal(banner.hidden, false);
+    assert.match(banner.textContent, /检测到 2 个节点缺少稳定 ID/);
+
+    // Selecting missing-ID child task and clicking 打开源文件 persists line-level IDs first while keeping open draft revision valid.
+    const child = view.nodes.find(n => n.title === '手写子任务');
+    assert.ok(child && child.id.startsWith('n-auto-'));
+    await view.select(child.id);
+    find(view.contentEl, '打开源文件').click();
+    await view.actions; await tick();
+    assert.equal(openedTarget, `${CURRENT}#^${child.id}`);
+    assert.match(data.get(CURRENT), new RegExp(`手写子任务 \\^${child.id}`));
+    assert.match(data.get(CURRENT), /\[预计工作量:: 3h\]/);
+    assert.equal(banner.hidden, true);
+
+    // Subsequent edit in the still-open inspector drawer succeeds without stale revision rejection.
+    inputValue(field(view, 'notes'), '补齐后继续编辑注释', false);
+    field(view, 'notes').dispatchEvent(new dom.window.Event('blur'));
+    await view.actions; await tick();
+    assert.equal((await store.load()).nodes.find(n => n.id === child.id).notes, '补齐后继续编辑注释');
+
+    // Reloading with another handwritten line and clicking 复制稳定链接 also auto-persists before copying URI.
+    data.set(CURRENT, rawHandwritten);
+    store.invalidate();
+    await view.reload();
+    assert.equal(view.contentEl.querySelector('.obsb-task-banner').hidden, false);
+    await view.select(child.id);
+    find(view.contentEl, '复制稳定链接').click();
+    await view.actions; await tick();
+    assert.match(copiedText, new RegExp(`id=${encodeURIComponent(child.id)}`));
+    assert.match(data.get(CURRENT), new RegExp(`手写子任务 \\^${child.id}`));
+    assert.equal(view.contentEl.querySelector('.obsb-task-banner').hidden, true);
+  } finally {
+    if (prevClipboard !== undefined) {
+      Object.defineProperty(globalThis.navigator, 'clipboard', { configurable: true, value: prevClipboard });
+    }
+    await view.onClose();
+    view.contentEl.remove();
+  }
+});

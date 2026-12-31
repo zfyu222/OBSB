@@ -191,6 +191,73 @@ obsb_tasks: 1
         )
         self.assertTrue(validate_task_board_change(SAMPLE_BOARD, deleted_node))
 
+    def test_cross_language_fnv1a_vectors_collision_and_append_only_on_missing_id_board(self):
+        vector_board = "\n".join([
+            "---",
+            "nightly_maintenance: skip",
+            "obsb_tasks: 2",
+            "---",
+            "",
+            "# 当前任务",
+            "",
+            '<!-- obsb-file {"type":"current","version":1,"revision":"n-vec","format":2} -->',
+            "",
+            "- 领域：研发与生活",
+            "  - [ ] 整理周报 \\[Q4\\]",
+            "    - [ ] 核对指标",
+            "  - [ ] 复盘",
+            "  - [ ] 复盘 ^n-explicit-review   ",
+            "  - [ ] 复盘",
+            "  - [ ] 裸块兼容 ^3f8a1c   ",
+            "",
+        ])
+        parsed = parse_task_board(vector_board)
+        self.assertEqual(
+            [(n["kind"], n["title"], n["id"], n["parent"]) for n in parsed["nodes"]],
+            [
+                ("area", "研发与生活", "n-auto-322ad967dd2a", None),
+                ("task", "整理周报 [Q4]", "n-auto-204edfa74613", "n-auto-322ad967dd2a"),
+                ("task", "核对指标", "n-auto-600389b6ac0b", "n-auto-204edfa74613"),
+                ("task", "复盘", "n-auto-f308cc6a8495", "n-auto-322ad967dd2a"),
+                ("task", "复盘", "n-explicit-review", "n-auto-322ad967dd2a"),
+                ("task", "复盘", "n-auto-f308cd6a8495", "n-auto-322ad967dd2a"),
+                ("task", "裸块兼容", "n-3f8a1c", "n-auto-322ad967dd2a"),
+            ],
+        )
+
+        # Two-phase collision avoidance when explicit IDs appear later in document.
+        colliding = vector_board + "- [ ] 后置撞名A ^n-auto-322ad967dd2a\n- [ ] 后置撞名B ^n-3f8a1c\n"
+        col_parsed = parse_task_board(colliding)
+        self.assertEqual(col_parsed["nodes"][0]["id"], "n-auto-322ad967dd2a-2")
+        self.assertEqual(col_parsed["nodes"][6]["id"], "n-3f8a1c-2")
+
+        # Explicit duplicate IDs and empty titles must still raise ValueError.
+        with self.assertRaisesRegex(ValueError, "重复节点 ID"):
+            parse_task_board(vector_board + "- [ ] 重复显式 ^n-explicit-review\n")
+        for bad_line in ("- [ ]    \n", "- [ ] ^n-only\n", "- [ ]    ^n-only\n", "- [ ]    ^3f8a1c\n", "- 领域：   \n"):
+            with self.assertRaisesRegex(ValueError, "标题"):
+                parse_task_board(SAMPLE_BOARD + bad_line)
+
+        # Append-only add_task on a board containing missing-ID nodes succeeds and keeps existing lines intact.
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = self.make_vault(Path(tmp), board=vector_board, box=None)
+            info = inspect_vault(vault)
+            self.assertEqual(
+                info["task_board"]["parents"],
+                [{"id": "n-auto-322ad967dd2a", "title": "研发与生活", "kind": "area", "depth": 0, "path": []}],
+            )
+            dup = add_task(vault, title="复盘", area="研发与生活")
+            self.assertEqual(dup["status"], "duplicate")
+            self.assertEqual(dup["id"], "n-auto-f308cc6a8495")
+
+            added = add_task(vault, title="补齐单测", parent_id="n-auto-204edfa74613", deadline="2026-12-31")
+            self.assertEqual(added["status"], "added")
+            after_text = (vault / TASK_BOARD_REL).read_text(encoding="utf-8")
+            self.assertEqual(validate_task_board_change(vector_board, after_text), [])
+            self.assertIn("\n- 领域：研发与生活\n", after_text)
+            self.assertIn("\n  - [ ] 整理周报 \\[Q4\\]\n", after_text)
+            self.assertIn("\n  - [ ] 裸块兼容 ^3f8a1c   \n", after_text)
+
     def test_add_observation_creates_compatible_card_handles_dedup_and_collision(self):
         with tempfile.TemporaryDirectory() as tmp:
             vault = self.make_vault(Path(tmp))

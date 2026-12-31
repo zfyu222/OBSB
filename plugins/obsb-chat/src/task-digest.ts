@@ -49,6 +49,25 @@ export interface TaskDigest {
 }
 
 const FILE_MARKER = '<!-- obsb-file ';
+const HEADER_RE = /^( *)- (?:\[([ xX/?-])\] |领域：)(.*)$/;
+const EXPLICIT_ID_RE = /^(.*?) \^(n-[a-zA-Z0-9-]+)$/;
+const BARE_BLOCK_ID_RE = /^(.*?) \^([a-zA-Z0-9-]+)$/;
+const ONLY_BLOCK_ID_RE = /^\^[a-zA-Z0-9-]+$/;
+const utf8 = new TextEncoder();
+
+export function fnv1aAutoId(parentPath: string, kind: 'task' | 'area', normalizedTitle: string, seq: number): string {
+  const bytes = utf8.encode(`${parentPath}\0${kind}\0${normalizedTitle}\0${seq}`);
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of bytes) hash = ((hash ^ BigInt(byte)) * 0x100000001b3n) & 0xffffffffffffffffn;
+  return `n-auto-${hash.toString(16).padStart(16, '0').slice(0, 12)}`;
+}
+
+function resolveUniqueId(baseId: string, used: Set<string>): string {
+  let id = baseId, suffix = 2;
+  while (used.has(id)) id = `${baseId}-${suffix++}`;
+  used.add(id);
+  return id;
+}
 const DAY_MS = 86400000;
 const STATUS_MAP: Record<string, TaskStatus> = {
   ' ': 'todo',
@@ -221,22 +240,61 @@ export function parseUnfinishedTasks(markdown: string, today = localDateKey()): 
   let current: RawParsedNode | undefined;
   let currentDepth = 0;
   let order = 0;
+  const lines = content.split('\n');
+  const reservedExplicit = new Set<string>();
+  for (const rawLine of lines) {
+    if (!rawLine.trim()) continue;
+    const h = HEADER_RE.exec(rawLine);
+    if (!h) continue;
+    const m = EXPLICIT_ID_RE.exec(h[3].trimEnd());
+    if (m) reservedExplicit.add(m[2]);
+  }
+  const usedIds = new Set(reservedExplicit);
+  const seenExplicit = new Set<string>();
+  const seqCounts = new Map<string, number>();
 
-  for (const line of content.split('\n')) {
+  for (const line of lines) {
     if (!line.trim()) continue;
-    const header = /^( *)- (?:\[([ xX/?-])\] |领域：)(.*)$/.exec(line);
+    const header = HEADER_RE.exec(line);
     if (header) {
       if (header[1].length % 2) return emptyFail('任务缩进格式异常');
       const depth = header[1].length / 2;
       if (depth > stack.length) return emptyFail('任务层级跳级');
-      const idMatch = /^(.*?) \^(n-[a-zA-Z0-9-]+)$/.exec(header[3]);
-      if (!idMatch) return emptyFail('任务缺少稳定 ID');
+      const kind: 'task' | 'area' = header[2] === undefined ? 'area' : 'task';
+      const tail = header[3].trimEnd();
+      if (!tail || ONLY_BLOCK_ID_RE.test(tail)) return emptyFail('任务标题不能为空');
+      const idMatch = EXPLICIT_ID_RE.exec(tail);
+      let id: string;
+      let title: string;
+      if (idMatch) {
+        title = unescapeTitle(idMatch[1]);
+        if (!title.trim()) return emptyFail('任务标题不能为空');
+        if (seenExplicit.has(idMatch[2])) return emptyFail(`重复节点 ID：${idMatch[2]}`);
+        seenExplicit.add(idMatch[2]);
+        id = idMatch[2];
+      } else {
+        const bare = BARE_BLOCK_ID_RE.exec(tail);
+        if (bare) {
+          title = unescapeTitle(bare[1]);
+          if (!title.trim()) return emptyFail('任务标题不能为空');
+          id = resolveUniqueId(`n-${bare[2]}`, usedIds);
+        } else {
+          title = unescapeTitle(tail);
+          const normalized = title.trim();
+          if (!normalized) return emptyFail('任务标题不能为空');
+          const parentPath = stack.slice(0, depth).map(n => n.id).join('/');
+          const seqKey = `${parentPath}\0${kind}\0${normalized}`;
+          const seq = seqCounts.get(seqKey) ?? 0;
+          seqCounts.set(seqKey, seq + 1);
+          id = resolveUniqueId(fnv1aAutoId(parentPath, kind, normalized, seq), usedIds);
+        }
+      }
       currentDepth = depth;
       current = {
-        id: idMatch[2],
+        id,
         parentId: depth > 0 ? stack[depth - 1].id : null,
-        kind: header[2] === undefined ? 'area' : 'task',
-        title: unescapeTitle(idMatch[1]),
+        kind,
+        title,
         status: header[2] === undefined ? 'todo' : (STATUS_MAP[header[2]] ?? 'todo'),
         importance: 'medium',
         deadline: '',

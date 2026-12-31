@@ -225,6 +225,65 @@ test('parseUnfinishedTasks supports format 2 and legacy format 1, ignores notes 
   assert.equal(d1.total, 1);
   assert.equal(d1.items[0].parentTitle, '项目');
   assert.equal(d1.items[0].overdue, true);
+
+  // Cross-language FNV-1a vector (must match obsb-tasks and tools/inbox_route.py bit-for-bit).
+  const vectorMd = [
+    '---',
+    'nightly_maintenance: skip',
+    'obsb_tasks: 2',
+    '---',
+    '',
+    '# 当前任务',
+    '',
+    '<!-- obsb-file {"type":"current","version":1,"revision":"n-vec","format":2} -->',
+    '',
+    '- 领域：研发与生活',
+    '  - [ ] 整理周报 \\[Q4\\]',
+    '    - [ ] 核对指标',
+    '  - [ ] 复盘',
+    '  - [ ] 复盘 ^n-explicit-review   ',
+    '  - [ ] 复盘',
+    '  - [ ] 裸块兼容 ^3f8a1c   '
+  ].join('\n');
+  const vecDigest = parseUnfinishedTasks(vectorMd, '2026-12-29');
+  assert.equal(vecDigest.ok, true);
+  assert.deepEqual(
+    vecDigest.items.map(i => [i.title, i.id, i.parentTitle]),
+    [
+      ['整理周报 [Q4]', 'n-auto-204edfa74613', '研发与生活'],
+      ['核对指标', 'n-auto-600389b6ac0b', '整理周报 [Q4]'],
+      ['复盘', 'n-auto-f308cc6a8495', '研发与生活'],
+      ['复盘', 'n-explicit-review', '研发与生活'],
+      ['复盘', 'n-auto-f308cd6a8495', '研发与生活'],
+      ['裸块兼容', 'n-3f8a1c', '研发与生活']
+    ]
+  );
+
+  // Two-phase collision avoidance against later explicit IDs.
+  const colDigest = parseUnfinishedTasks(
+    vectorMd + '\n- [ ] 后置显式 ^n-auto-204edfa74613\n- [ ] 后置裸块撞名 ^n-3f8a1c',
+    '2026-12-29'
+  );
+  assert.equal(colDigest.ok, true);
+  assert.equal(colDigest.items[0].id, 'n-auto-204edfa74613-2');
+  assert.equal(colDigest.items[5].id, 'n-3f8a1c-2');
+
+  // Explicit duplicate IDs and empty titles must still fail.
+  const dupDigest = parseUnfinishedTasks(
+    '<!-- obsb-file {"type":"current","version":1,"revision":"r1","format":2} -->\n- [ ] A ^n-dup\n- [ ] B ^n-dup\n',
+    '2026-12-29'
+  );
+  assert.equal(dupDigest.ok, false);
+  assert.match(dupDigest.error, /重复节点 ID/);
+
+  for (const badLine of ['- [ ]   ', '- [ ] ^n-only', '- [ ]   ^3f8a1c', '- 领域：   ']) {
+    const bad = parseUnfinishedTasks(
+      `<!-- obsb-file {"type":"current","version":1,"revision":"r1","format":2} -->\n${badLine}\n`,
+      '2026-12-29'
+    );
+    assert.equal(bad.ok, false);
+    assert.match(bad.error, /标题不能为空/);
+  }
 });
 
 test('Reminders auto-seeds 09:00 and 21:00 task reminders once and silently acks when no unfinished tasks exist', async () => {

@@ -1,5 +1,5 @@
 import { Batch, Board, Tree, emptyBoard, extract, restore, uid } from './model';
-import { Document, batchFrom, boardFrom, decode, encodeBatch, encodeBoard } from './codec';
+import { Document, batchFrom, boardFrom, decode, encodeBatch, encodeBoard, patchMissingIds } from './codec';
 
 export const ROOT = 'Raw/任务管理';
 export const CURRENT = `${ROOT}/当前任务.md`;
@@ -28,11 +28,13 @@ export class TaskStore {
   private queue: Promise<unknown> = Promise.resolve();
   private recovered = false;
   private cached?: { raw: string; board: Board; doc: Document };
+  private unpersistedIds = new Set<string>();
   constructor(private files: Files) {}
   private serial<T>(job: () => Promise<T>): Promise<T> {
     const next = this.queue.then(job); this.queue = next.catch(() => {}); return next;
   }
   invalidate(): void { this.cached = undefined; this.recovered = false; }
+  missingIds(): ReadonlySet<string> { return this.unpersistedIds; }
   async matchesRevision(expected: string): Promise<boolean> {
     if (!this.files.exists(CURRENT)) return false;
     const raw = await this.files.read(CURRENT);
@@ -65,7 +67,8 @@ export class TaskStore {
     return this.serial(async () => {
       if (!this.files.exists(CURRENT)) await this.files.create(CURRENT, encodeBoard(emptyBoard()));
       if (!this.recovered) { await this.recover(); this.recovered = true; }
-      const { raw, board } = await this.read();
+      const { raw, board, doc } = await this.read();
+      this.unpersistedIds = new Set(doc.missingIds ?? []);
       return this.snapshot(board, raw);
     });
   }
@@ -74,6 +77,24 @@ export class TaskStore {
     if (this.cached?.raw === raw) return this.cached;
     const doc = decode(raw), board = boardFrom(doc);
     this.cached = { raw, board, doc }; return this.cached;
+  }
+  async persistMissingIds(expected: string): Promise<Board> {
+    return this.serial(async () => {
+      if (!this.recovered) { await this.recover(); this.recovered = true; }
+      const { raw, board, doc } = await this.read();
+      const currentSnap = await this.snapshot(board, raw);
+      if (currentSnap.revision !== expected) throw new Error('任务文件已被其他窗口或设备修改，请重新加载后再操作');
+      if (doc.format !== 2 || !doc.missingPatches?.length) {
+        this.unpersistedIds = new Set();
+        return currentSnap;
+      }
+      const patched = patchMissingIds(raw, uid());
+      await this.write(CURRENT, raw, patched.text, doc.format);
+      this.cached = undefined;
+      const after = await this.read();
+      this.unpersistedIds = new Set(after.doc.missingIds ?? []);
+      return this.snapshot(after.board, after.raw);
+    });
   }
   async change(expected: string, edit: (board: Board) => Board): Promise<Board> {
     return this.serial(async () => {
@@ -84,7 +105,8 @@ export class TaskStore {
       if (next.revision === board.revision) next.revision = uid();
       const after = encodeBoard(next, doc.preamble);
       await this.write(CURRENT, raw, after, doc.format);
-      this.cached = undefined; return this.snapshot({ ...next, nodes: new Tree(next.nodes).order }, after);
+      this.cached = undefined; this.unpersistedIds = new Set();
+      return this.snapshot({ ...next, nodes: new Tree(next.nodes).order }, after);
     });
   }
   async removeToBatch(expected: string, ids: Set<string>, kind: Batch['kind']): Promise<Batch> {
@@ -105,6 +127,7 @@ export class TaskStore {
       await this.files.compareWrite(TRANSACTION, priorJournal, pendingJournal);
       try {
         await this.write(CURRENT, raw, encodeBoard(next, doc.preamble), doc.format);
+        this.unpersistedIds = new Set();
         batch.state = 'committed';
         await this.files.compareWrite(path, prepared, encodeBatch(batch));
         await this.files.compareWrite(TRANSACTION, pendingJournal, journal(''));

@@ -139,3 +139,56 @@ test('legacy pending archive recovers across format upgrade with original source
   assert.equal(decode(files.data.get(path)).format, 2); assert.equal(decode(files.data.get(path)).meta.state, 'committed');
   assert.ok([...files.data.keys()].some(p => p.startsWith(BACKUP + '/')));
 });
+
+test('missing-ID board loads read-only with zero writes; persistMissingIds and edits enforce LiveSync CAS', async () => {
+  const files = new MemoryFiles();
+  const rawBoard = [
+    '---',
+    'nightly_maintenance: skip',
+    'obsb_tasks: 2',
+    '---',
+    '',
+    '# 当前任务',
+    '',
+    '<!-- obsb-file {"type":"current","version":1,"revision":"n-hand","format":2} -->',
+    '',
+    '- 领域：手写领域',
+    '  - [ ] 手写任务',
+    '    [预计工作量:: 2h]',
+    '',
+    '  - [ ] 裸块任务 ^ab12cd   '
+  ].join('\n');
+  files.data.set(CURRENT, rawBoard);
+
+  let writes = 0;
+  const origCompare = files.compareWrite.bind(files);
+  files.compareWrite = async (p, before, after) => { writes++; return origCompare(p, before, after); };
+
+  const store = new TaskStore(files);
+  const loaded = await store.load();
+  assert.equal(writes, 0, 'load() must remain 100% read-only');
+  assert.equal(files.data.get(CURRENT), rawBoard);
+  assert.equal(loaded.nodes.length, 3);
+  assert.equal(store.missingIds().size, 3);
+
+  // Concurrent LiveSync arrival right before persistMissingIds must abort without overwriting external edits.
+  files.mutate = (p, io) => {
+    if (p === CURRENT) {
+      io.data.set(p, io.data.get(p) + '\n- [ ] 远端同步到达 ^n-remote\n');
+      files.mutate = undefined;
+    }
+  };
+  await assert.rejects(store.persistMissingIds(loaded.revision), /conflict/);
+  assert.match(files.data.get(CURRENT), /远端同步到达 \^n-remote/);
+
+  // Reload and persist via surgical line-level CAS patch.
+  const reloaded = await store.load();
+  assert.equal(reloaded.nodes.length, 4);
+  assert.equal(store.missingIds().size, 3);
+  const persisted = await store.persistMissingIds(reloaded.revision);
+  assert.equal(store.missingIds().size, 0);
+  assert.equal(await store.matchesRevision(persisted.revision), true);
+  const patchedText = files.data.get(CURRENT);
+  assert.match(patchedText, /\[预计工作量:: 2h\]\n\n  - \[ \] 裸块任务 \^n-ab12cd\n/);
+  assert.doesNotMatch(patchedText, /\^ab12cd \^n-ab12cd/);
+});
